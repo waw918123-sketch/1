@@ -1,0 +1,20 @@
+{
+  "version": "1.0",
+  "direction": "en-zh",
+  "terms": [
+    {
+      "source": "",
+      "target": "",
+      "required": true,
+      "forbidden_target": [],
+      "scope": "global",
+      "source_locator": {
+        "source_id": "",
+        "pdf_page": null,
+        "quote": ""
+      },
+      "note": ""
+    }
+  ],
+  "protected_exact": []
+}

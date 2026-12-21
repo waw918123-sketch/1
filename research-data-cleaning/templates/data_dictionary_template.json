@@ -1,0 +1,38 @@
+{
+  "schema_version": "research-data-cleaning/dictionary/v1",
+  "dataset_name": "REPLACE_WITH_DATASET_NAME",
+  "source_type": "published_aggregate_table_transcription",
+  "primary_key_columns": [],
+  "notes": "用于固化字段语义、单位、有效范围、哨兵编码与允许动作；与规则配置 rules.json 一一对应。",
+  "fields": [
+    {
+      "name": "sample_id",
+      "raw_aliases": ["Sample ID", "SAMPLE_ID", "样品编号"],
+      "description": "样品或研究条目的唯一标识",
+      "semantic_role": "primary_key",
+      "data_type": "string",
+      "unit": null,
+      "nullable": false,
+      "allowed_values": null,
+      "physical_min": null,
+      "physical_max": null,
+      "missing_codes": [],
+      "zero_meaning": "not_applicable"
+    },
+    {
+      "name": "value",
+      "raw_aliases": ["conc", "浓度", "measured_value"],
+      "description": "实测或文献汇总数值",
+      "semantic_role": "metric",
+      "data_type": "decimal",
+      "unit": "mg/L",
+      "unit_column": "unit",
+      "nullable": true,
+      "allowed_values": null,
+      "physical_min": 0,
+      "physical_max": null,
+      "missing_codes": ["NA", "ND", "<LOD", "-999"],
+      "zero_meaning": "true_measured_zero"
+    }
+  ]
+}

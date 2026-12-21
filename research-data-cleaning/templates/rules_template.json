@@ -1,0 +1,108 @@
+{
+  "schema_version": "research-data-cleaning/rules/v1",
+  "case_id": "REPLACE_WITH_CASE_ID",
+  "seed": 0,
+  "input": {
+    "path": "/input/raw_table.csv",
+    "encoding": "auto",
+    "delimiter": "auto",
+    "header_row_1based": "auto",
+    "drop_preamble_rows": true,
+    "drop_fully_blank_rows": true,
+    "expected_sha256": null,
+    "ragged_row_policy": "quarantine"
+  },
+  "output": {
+    "dir": "/app/output",
+    "table_filename": "cleaned_table.csv",
+    "quarantine_filename": "quarantine_rows.csv",
+    "preserve_raw_columns": true,
+    "raw_column_suffix": "__raw",
+    "status_column_suffix": "__qc_status",
+    "emit_utf8_bom": false
+  },
+  "header_mapping": {},
+  "global_cleaning": {
+    "unicode_nfkc": false,
+    "strip_whitespace": true,
+    "strip_invisible_chars": true,
+    "collapse_internal_whitespace": false,
+    "preserve_missing_as_null": true,
+    "never_impute_missing": true,
+    "sentinel_values": {
+      "missing": ["", "NA", "N/A", "NULL", "None", "NaN", "NR", "?", "-", "--", "—", "."],
+      "not_detected": ["ND", "N.D.", "not detected", "未检出", "未检测"],
+      "below_detection": ["BDL", "BLQ", "<LOD", "<LOQ", "below LOD", "below LOQ", "低于检出限", "低于定量限"],
+      "not_applicable": ["N/AP", "not applicable", "不适用"],
+      "sentinel_numeric": ["-999", "-9999", "-99999", "9999", "99999"]
+    }
+  },
+  "columns": {
+    "example_sample_id": {
+      "type": "string",
+      "normalize_case": "upper",
+      "strip_whitespace": true,
+      "collapse_internal_whitespace": true,
+      "value_map": {},
+      "required": true
+    },
+    "example_metric": {
+      "type": "decimal",
+      "decimal_format": "auto",
+      "parse_unicode_minus": true,
+      "parse_parenthesized_negative": false,
+      "parse_percent_as": "preserve",
+      "target_unit": "mg/L",
+      "unit_column": "example_unit",
+      "unit_conversion_strict": true,
+      "allow_embedded_unit": true,
+      "significant_digits": null,
+      "decimal_places": null,
+      "rounding": "ROUND_HALF_EVEN",
+      "physical_min": 0,
+      "physical_max": null,
+      "outlier_action": "flag",
+      "outlier_rationale": "按字典物理上下限判定；不静默删除或填补真实极值。",
+      "sentinel_numeric_override": []
+    },
+    "example_date": {
+      "type": "date",
+      "input_formats": ["%Y-%m-%d", "%Y/%m/%d"],
+      "ambiguous_slash_order": "error",
+      "output_format": "%Y-%m-%d",
+      "timezone": null
+    }
+  },
+  "unit_conversions": {
+    "g/L->mg/L": "1000",
+    "mg/L->mg/L": "1",
+    "ug/L->mg/L": "0.001",
+    "μg/L->mg/L": "0.001",
+    "μg/mL->mg/L": "1",
+    "ug/mL->mg/L": "1",
+    "ng/mL->mg/L": "0.001",
+    "ng/L->mg/L": "0.000001"
+  },
+  "deduplication": {
+    "enabled": true,
+    "primary_key": [],
+    "key_normalization": {
+      "strip_whitespace": true,
+      "collapse_internal_whitespace": true,
+      "lowercase": true,
+      "unicode_nfkc": true,
+      "strip_punctuation": false
+    },
+    "exact_row_policy": "keep_first",
+    "key_conflict_policy": "quarantine_conflicts",
+    "keep_strategy": "most_complete",
+    "completeness_tiebreaker": "first",
+    "priority_column": null,
+    "notes": "仅当真实主键与批次/条件/时间维度一致时判重；若同一主键数值冲突，默认隔离待人工复核，禁止静默丢弃。"
+  },
+  "quality_checks": {
+    "fail_on_sentinel_leakage": true,
+    "check_row_conservation": true,
+    "record_cell_change_log": true
+  }
+}

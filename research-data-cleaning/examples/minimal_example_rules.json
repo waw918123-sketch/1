@@ -1,0 +1,62 @@
+{
+  "schema_version": "research-data-cleaning/rules/v1",
+  "case_id": "minimal_example_only",
+  "seed": 0,
+  "input": {
+    "path": "minimal_example_input.csv",
+    "encoding": "auto",
+    "delimiter": "auto",
+    "header_row_1based": "auto",
+    "drop_preamble_rows": true,
+    "drop_fully_blank_rows": true,
+    "ragged_row_policy": "quarantine"
+  },
+  "output": {
+    "dir": "./example_out",
+    "table_filename": "cleaned_table.csv",
+    "quarantine_filename": "quarantine_rows.csv",
+    "preserve_raw_columns": true
+  },
+  "global_cleaning": {
+    "strip_whitespace": true,
+    "strip_invisible_chars": true,
+    "never_impute_missing": true
+  },
+  "columns": {
+    "sample_id": {
+      "type": "string",
+      "normalize_case": "upper"
+    },
+    "sample_date": {
+      "type": "date",
+      "ambiguous_slash_order": "error",
+      "output_format": "%Y-%m-%d"
+    },
+    "conc": {
+      "type": "decimal",
+      "unit_column": "unit",
+      "target_unit": "mg/L",
+      "unit_conversion_strict": true,
+      "physical_min": 0,
+      "outlier_action": "flag",
+      "outlier_rationale": "浓度不应为负"
+    },
+    "ph": {
+      "type": "decimal",
+      "physical_min": 0,
+      "physical_max": 14,
+      "outlier_action": "flag",
+      "outlier_rationale": "pH 超出常规 [0,14] 范围，标记保留待复核"
+    }
+  },
+  "unit_conversions": {
+    "mg/L->mg/L": "1",
+    "μg/mL->mg/L": "1"
+  },
+  "deduplication": {
+    "enabled": true,
+    "primary_key": ["sample_id", "sample_date"],
+    "exact_row_policy": "keep_first",
+    "key_conflict_policy": "quarantine_conflicts"
+  }
+}

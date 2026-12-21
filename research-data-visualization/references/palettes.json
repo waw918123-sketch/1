@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0",
+  "categorical": {
+    "okabe_ito": {
+      "label": "Okabe-Ito (Universal Colorblind-Safe)",
+      "reference": "Okabe & Ito (2008), Color Universal Design",
+      "colors": ["#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7", "#56B4E9", "#F0E442", "#000000"],
+      "recommended_max_classes": 8,
+      "notes": "科研发表首选无序分类色板，兼顾红/绿色盲与灰度打印；若需极高白底对比，前 6 色避免浅黄。"
+    },
+    "tol_bright": {
+      "label": "Paul Tol Bright",
+      "reference": "Paul Tol (2021), Colour Schemes",
+      "colors": ["#4477AA", "#EE6677", "#228833", "#CCBB44", "#66CCEE", "#AA3377", "#BBBBBB"],
+      "recommended_max_classes": 7,
+      "notes": "色觉障碍友好、低刺眼度，适合线条与分组散点。"
+    },
+    "tol_muted": {
+      "label": "Paul Tol Muted",
+      "reference": "Paul Tol (2021), Colour Schemes",
+      "colors": ["#332288", "#88CCEE", "#44AA99", "#117733", "#999933", "#DDCC77", "#CC6677", "#882255", "#AA4499"],
+      "recommended_max_classes": 9,
+      "notes": "最多支持 9 组分类，柔和色调适合多分组箱线/填充图。"
+    }
+  },
+  "sequential": {
+    "viridis": {
+      "label": "Viridis (Perceptually Uniform)",
+      "reference": "van der Walt & Smith (2015)",
+      "stops": ["#440154", "#3B528B", "#21918C", "#5EC962", "#FDE725"],
+      "notes": "亮度单调递增，色盲与灰度均可靠。"
+    },
+    "cividis": {
+      "label": "Cividis (CVD-Optimized Sequential)",
+      "reference": "Nuñez et al. (2018), PLoS ONE",
+      "stops": ["#00204C", "#31446B", "#666970", "#958F78", "#CBAF6B", "#FFEA46"],
+      "notes": "专为红/绿色盲及灰度打印优化的蓝-黄单调亮度连续色标。"
+    }
+  },
+  "diverging": {
+    "rdbu_cvd": {
+      "label": "Blue-White-Red Diverging (Colorblind-Safe)",
+      "reference": "ColorBrewer RdBu / Tol BuRd inspired",
+      "stops": ["#2166AC", "#67A9CF", "#F7F7F7", "#EF8A62", "#B2182B"],
+      "notes": "适合相关矩阵（-1 至 +1）与偏离基准值对比，中心为中性浅灰白。"
+    },
+    "puor_cvd": {
+      "label": "Purple-White-Orange Diverging",
+      "reference": "ColorBrewer PuOr inspired",
+      "stops": ["#542788", "#998EC3", "#F7F7F7", "#F1A340", "#B35806"],
+      "notes": "避免红绿对比，适合需要极端色盲安全性的发散型热图。"
+    }
+  },
+  "banned": ["jet", "rainbow", "hsv", "gist_rainbow", "spectral_rainbow"]
+}

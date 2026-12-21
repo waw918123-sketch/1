@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "figure_id": "fig_main",
+  "title": "示例科研图标题（请替换为真实科学问题）",
+  "subtitle": "",
+  "language": "zh-en",
+  "source": {
+    "path": "/input/data.csv",
+    "format": "auto",
+    "table": null,
+    "sql": null,
+    "expected_sha256": null,
+    "missing_tokens": ["", "NA", "N/A", "NaN", "null", "NULL", "None", "ND", "nd", "-999", "-9999"],
+    "units": {}
+  },
+  "journal": "nature",
+  "column_layout": "double",
+  "palette": "okabe_ito",
+  "diverging_palette": "rdbu_cvd",
+  "sequential_palette": "viridis",
+  "formats": ["svg", "png", "pdf"],
+  "dpi": 300,
+  "panel_labels": true,
+  "show_grid": true,
+  "alpha": 0.78,
+  "font_family": "auto",
+  "statistical_notes": {
+    "error_bar": "ci95",
+    "multiple_testing": "bh_fdr",
+    "alpha_level": 0.05
+  },
+  "panels": [
+    {
+      "panel_id": "A",
+      "chart_type": "scatter_regression",
+      "title": "变量相关性与线性拟合",
+      "x": "x_col",
+      "y": "y_col",
+      "hue": "group_col",
+      "x_label": "X 变量",
+      "y_label": "Y 变量",
+      "x_unit": "",
+      "y_unit": "",
+      "x_scale": "linear",
+      "y_scale": "linear",
+      "rationale": "两个连续变量的关系适合散点图叠加 OLS 拟合线与 95% 置信带。",
+      "rejected_alternatives": [
+        {"chart_type": "bar", "reason": "柱状图丢失个体分布与连续关系信息。"},
+        {"chart_type": "pie", "reason": "饼图无法表达连续变量的协变趋势。"}
+      ]
+    }
+  ],
+  "notes": {
+    "data_provenance": "待填入真实数据来源说明与样本口径。",
+    "limitations": []
+  }
+}

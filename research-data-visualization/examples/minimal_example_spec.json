@@ -1,0 +1,71 @@
+{
+  "schema_version": "1.0",
+  "figure_id": "fig_example_demo",
+  "title": "【示例】不同催化剂条件下产率随反应时间的变化",
+  "subtitle": "Synthesized minimal example — NOT a formal evaluation case",
+  "language": "zh-en",
+  "source": {
+    "path": "examples/minimal_example_input.csv",
+    "format": "csv",
+    "table": null,
+    "sql": null,
+    "expected_sha256": null,
+    "missing_tokens": ["", "NA", "N/A", "NaN", "null", "NULL", "ND", "-999"],
+    "units": {"temperature_C": "°C", "yield_pct": "%", "time_h": "h"}
+  },
+  "journal": "nature",
+  "column_layout": "double",
+  "palette": "okabe_ito",
+  "diverging_palette": "rdbu_cvd",
+  "sequential_palette": "viridis",
+  "formats": ["svg", "png", "pdf"],
+  "dpi": 300,
+  "panel_labels": true,
+  "show_grid": true,
+  "alpha": 0.82,
+  "font_family": "auto",
+  "statistical_notes": {
+    "error_bar": "ci95",
+    "multiple_testing": "bh_fdr",
+    "alpha_level": 0.05
+  },
+  "panels": [
+    {
+      "panel_id": "A",
+      "chart_type": "line_trend",
+      "title": "产率随时间演变（95% CI）",
+      "x": "time_h",
+      "y": "yield_pct",
+      "hue": "group",
+      "x_label": "反应时间",
+      "y_label": "产率",
+      "x_unit": "h",
+      "y_unit": "%",
+      "x_scale": "linear",
+      "y_scale": "linear",
+      "rationale": "有序时间轴与连续指标适合折线图展示趋势斜率。",
+      "rejected_alternatives": [
+        {"chart_type": "pie", "reason": "饼图无法表达时序演变。"},
+        {"chart_type": "grouped_bar", "reason": "并列柱图削弱时间连续趋势感知。"}
+      ]
+    },
+    {
+      "panel_id": "B",
+      "chart_type": "box_jitter",
+      "title": "各催化剂组总体产率分布",
+      "x": "group",
+      "y": "yield_pct",
+      "x_label": "分组",
+      "y_label": "产率",
+      "y_unit": "%",
+      "rationale": "小样本分组（n=6/组）叠加全部个体散点避免箱线图隐藏分布。",
+      "rejected_alternatives": [
+        {"chart_type": "dynamite_bar", "reason": "仅画均值柱+误差棒会遮蔽样本离散度。"}
+      ]
+    }
+  ],
+  "notes": {
+    "data_provenance": "仅用于演示接口的合成最小示例数据，非正式测试案例。",
+    "limitations": ["每组仅 6 条合成记录，仅用于演示工作流与输出格式。"]
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "plan_version": "1.0",
+  "case_id": "EXAMPLE-SYNTHETIC-001",
+  "input": {
+    "source_type": "csv",
+    "path": "examples/minimal_example_data.csv",
+    "expected_sha256": null
+  },
+  "settings": {
+    "alpha": 0.05,
+    "ci_level": 0.95,
+    "multiple_comparison_method": "holm",
+    "outlier_method": "iqr",
+    "outlier_action": "flag",
+    "duplicate_policy": "exact_dedup",
+    "primary_key_columns": [],
+    "random_seed": 42,
+    "bootstrap_iterations": 500
+  },
+  "field_dictionary": {
+    "conc_mg_L": {
+      "role": "numeric_outcome",
+      "unit": "mg/L",
+      "sentinel_numeric": [-999]
+    },
+    "dose": {
+      "role": "numeric_predictor",
+      "unit": "UNKNOWN_NEEDS_CONFIRMATION"
+    },
+    "group": {
+      "role": "categorical_group"
+    }
+  },
+  "analyses": [
+    {
+      "id": "desc_conc",
+      "type": "descriptive",
+      "columns": ["conc_mg_L"]
+    },
+    {
+      "id": "cmp_conc_group",
+      "type": "group_comparison",
+      "outcome": "conc_mg_L",
+      "group": "group"
+    },
+    {
+      "id": "corr_dose_conc",
+      "type": "correlation",
+      "x": "dose",
+      "y": "conc_mg_L"
+    }
+  ]
+}

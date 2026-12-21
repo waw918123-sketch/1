@@ -1,0 +1,70 @@
+{
+  "plan_version": "1.0",
+  "case_id": "REPLACE_WITH_CASE_ID",
+  "input": {
+    "source_type": "csv_or_sqlite",
+    "path": "/input/data.csv",
+    "expected_sha256": "REPLACE_WITH_INSPECTION_SHA256",
+    "sqlite_table": null,
+    "sql_query": null,
+    "encoding": "auto",
+    "delimiter": "auto"
+  },
+  "settings": {
+    "alpha": 0.05,
+    "ci_level": 0.95,
+    "multiple_comparison_method": "holm",
+    "outlier_method": "iqr",
+    "outlier_action": "flag",
+    "duplicate_policy": "exact_dedup",
+    "primary_key_columns": [],
+    "random_seed": 42,
+    "bootstrap_iterations": 2000
+  },
+  "field_dictionary": {
+    "outcome_col": {
+      "role": "numeric_outcome",
+      "unit": "REPLACE_OR_UNKNOWN",
+      "description": "主要连续观测指标",
+      "missing_tokens": ["", "NA", "N/A", "null", "NULL", "NaN", "nan", ".", "-"],
+      "sentinel_numeric": [-999, -9999]
+    },
+    "group_col": {
+      "role": "categorical_group",
+      "unit": null,
+      "description": "分组变量"
+    }
+  },
+  "analyses": [
+    {
+      "id": "desc_overall",
+      "type": "descriptive",
+      "columns": ["outcome_col"]
+    },
+    {
+      "id": "cmp_by_group",
+      "type": "group_comparison",
+      "outcome": "outcome_col",
+      "group": "group_col",
+      "paired": false
+    },
+    {
+      "id": "corr_xy",
+      "type": "correlation",
+      "x": "predictor_col",
+      "y": "outcome_col"
+    },
+    {
+      "id": "ols_main",
+      "type": "regression",
+      "features": ["predictor_col"],
+      "target": "outcome_col"
+    },
+    {
+      "id": "chi2_main",
+      "type": "contingency",
+      "row": "group_col",
+      "col": "status_col"
+    }
+  ]
+}

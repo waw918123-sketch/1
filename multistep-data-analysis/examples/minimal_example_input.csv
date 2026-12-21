@@ -1,0 +1,10 @@
+sample_id,group,x_temp,conc,response
+E01,ctrl,20,0,12.5
+E02,ctrl,22,5.1,15.2
+E03,ctrl,24,ND,16.8
+E04,ctrl,26,7.4,18.9
+E05,treat,20,10.2,24.1
+E06,treat,22,11.5,26.8
+E07,treat,24,-999,28.4
+E08,treat,26,13.1,30.2
+E08,treat,26,13.1,30.2

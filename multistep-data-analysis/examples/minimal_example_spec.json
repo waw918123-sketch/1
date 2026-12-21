@@ -1,0 +1,33 @@
+{
+  "schema_version": "multistep-data-analysis/spec/v1",
+  "case_id": "EXAMPLE-ONLY-NOT-OFFICIAL",
+  "seed": 0,
+  "input": {
+    "path": "minimal_example_input.csv",
+    "kind": "tabular",
+    "encoding": "auto",
+    "delimiter": "auto"
+  },
+  "cleaning": {
+    "primary_key": ["sample_id"],
+    "keep_zero_as_numeric": true,
+    "never_impute_missing": true
+  },
+  "analysis": {
+    "group_column": "group",
+    "target_column": "response",
+    "feature_columns": ["x_temp", "conc"],
+    "alpha": 0.05,
+    "p_adjust_method": "bh"
+  },
+  "visualization": {
+    "enabled": true,
+    "max_histograms": 2,
+    "max_boxplots": 2,
+    "heatmap": true
+  },
+  "output": {
+    "dir": "./example_out",
+    "report_title": "最小合成示例报告（非正式案例）"
+  }
+}

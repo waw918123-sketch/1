@@ -1,0 +1,19 @@
+{
+  "schema_version": "multistep-data-analysis/dictionary/v1",
+  "dataset_name": "<dataset_name>",
+  "source": "<source_file_or_sqlite_table>",
+  "primary_key": [],
+  "fields": [
+    {
+      "raw_name": "<raw_col>",
+      "canonical_name": "<std_col>",
+      "role": "identifier | group | feature | target | timestamp | metadata",
+      "dtype": "float | int | string | category | date",
+      "unit": "<unit_or_null>",
+      "physical_min": null,
+      "physical_max": null,
+      "missing_codes": ["NA", "ND", "-999"],
+      "description": "<字段语义与来源说明>"
+    }
+  ]
+}

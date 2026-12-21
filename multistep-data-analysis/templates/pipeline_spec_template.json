@@ -1,0 +1,48 @@
+{
+  "schema_version": "multistep-data-analysis/spec/v1",
+  "case_id": "<replace_with_case_json_case_id>",
+  "seed": 0,
+  "input": {
+    "path": "/input/data.csv",
+    "kind": "auto",
+    "sqlite_table": null,
+    "encoding": "auto",
+    "delimiter": "auto",
+    "expected_sha256": null,
+    "header_mapping": {}
+  },
+  "cleaning": {
+    "strip_whitespace": true,
+    "sentinel_tokens": ["", "NA", "N/A", "NULL", "None", "nan", "NaN", "ND", "N.D.", "未检出", "<LOD", "<LOQ", "-999", "-9999"],
+    "keep_zero_as_numeric": true,
+    "primary_key": [],
+    "exact_dedup_policy": "keep_first_flag",
+    "key_conflict_policy": "quarantine_conflicts",
+    "outlier_methods": ["iqr", "mad"],
+    "outlier_policy": "flag_and_keep",
+    "never_impute_missing": true
+  },
+  "sql_queries": [],
+  "analysis": {
+    "numeric_columns": "auto",
+    "group_column": null,
+    "target_column": null,
+    "feature_columns": [],
+    "categorical_pairs": [],
+    "alpha": 0.05,
+    "p_adjust_method": "bh",
+    "max_corr_columns": 12
+  },
+  "visualization": {
+    "enabled": true,
+    "max_histograms": 4,
+    "max_boxplots": 4,
+    "scatter_pairs": [],
+    "heatmap": true,
+    "error_bar": "sd"
+  },
+  "output": {
+    "dir": "/app/output",
+    "report_title": "科研多步骤数据分析报告"
+  }
+}

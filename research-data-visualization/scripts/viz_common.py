@@ -131,16 +131,90 @@ def list_sqlite_tables(db_path: Path) -> List[Dict[str, Any]]:
 
 
 def detect_text_encoding(path: Path) -> Tuple[str, bool]:
-    """探测文本文件编码（优先 UTF-8-SIG / UTF-8 / GB18030 / Latin-1）。"""
+    """探测文本文件编码（支持 UTF-8-SIG / UTF-8 / UTF-16 LE/BE / UTF-32 / GB18030 / Latin-1）。"""
+    enc, has_bom, _ = detect_text_encoding_detail(path)
+    return enc, has_bom
+
+
+def detect_text_encoding_detail(path: Path) -> Tuple[str, bool, List[str]]:
+    """探测文本编码并返回 (encoding, has_bom, warnings)，显式披露无 BOM 猜测与乱码/替换字符。"""
     raw = path.read_bytes()
-    has_bom = raw.startswith(b"\xef\xbb\xbf")
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+    warnings: List[str] = []
+    if not raw:
+        return "utf-8", False, warnings
+
+    # 1. 精确 BOM 识别（UTF-32 优先于 UTF-16 LE）
+    if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
+        return "utf-32", True, warnings
+    if raw.startswith(b"\xef\xbb\xbf"):
+        enc, has_bom = "utf-8-sig", True
         try:
-            raw.decode(enc)
-            return enc, has_bom
+            text = raw.decode(enc)
+            if "\ufffd" in text:
+                warnings.append(f"文件含 {text.count(chr(0xFFFD))} 个 Unicode 替换字符（U+FFFD），可能存在历史编码损坏。")
+            return enc, has_bom, warnings
+        except UnicodeDecodeError:
+            warnings.append("文件包含 UTF-8 BOM 但正文字节非法，尝试严格回退探测。")
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        bom_label = "utf-16-le" if raw.startswith(b"\xff\xfe") else "utf-16-be"
+        try:
+            text = raw.decode("utf-16")
+            if "\ufffd" in text:
+                warnings.append(f"{bom_label} 解码后含 {text.count(chr(0xFFFD))} 个 U+FFFD 替换字符。")
+            return "utf-16", True, warnings
+        except UnicodeDecodeError:
+            warnings.append(f"检测到 {bom_label} BOM 但严格解码失败，尝试替换模式。")
+            return "utf-16", True, warnings
+
+    # 2. 无 BOM UTF-16 LE/BE 启发式探测（采样前 4096 字节偶/奇位 NUL 比例）
+    sample = raw[:4096]
+    if len(sample) >= 4 and b"\x00" in sample:
+        evens = sample[0::2]
+        odds = sample[1::2]
+        even_nul = evens.count(0) / max(1, len(evens))
+        odd_nul = odds.count(0) / max(1, len(odds))
+        guess = None
+        if odd_nul > 0.25 and even_nul < 0.08:
+            guess = "utf-16-le"
+        elif even_nul > 0.25 and odd_nul < 0.08:
+            guess = "utf-16-be"
+        if guess:
+            try:
+                text = raw.decode(guess)
+                warnings.append(f"无 BOM 自动识别为 {guess}，建议下游复核中文/符号显示。")
+                if "\ufffd" in text:
+                    warnings.append(f"{guess} 解码后含 {text.count(chr(0xFFFD))} 个 U+FFFD 替换字符。")
+                return guess, False, warnings
+            except UnicodeDecodeError:
+                pass
+
+    # 3. 常规无 BOM 严格探测链
+    for enc in ("utf-8", "gb18030"):
+        try:
+            text = raw.decode(enc)
+            if enc == "gb18030":
+                warnings.append("检测到非 UTF-8 文本，已按 GB18030 严格解码。")
+            if "\ufffd" in text:
+                warnings.append(f"{enc} 文本包含 {text.count(chr(0xFFFD))} 个既有 U+FFFD 替换字符，请核查原始源。")
+            return enc, False, warnings
         except UnicodeDecodeError:
             continue
-    return "latin-1", has_bom
+
+    # 4. 兜底：保留原始可读字节并诚实披露潜在乱码
+    warnings.append("UTF-8/UTF-16/GB18030 严格解码均失败，已回退 latin-1 读取；可能含损坏字节或乱码。")
+    return "latin-1", False, warnings
+
+
+def decode_text_safe(path: Path) -> Tuple[str, Dict[str, Any]]:
+    """安全解码文本文件并返回 (text, meta)。"""
+    enc, has_bom, enc_warnings = detect_text_encoding_detail(path)
+    raw = path.read_bytes()
+    try:
+        text = raw.decode(enc)
+    except UnicodeDecodeError:
+        text = raw.decode(enc, errors="replace")
+        enc_warnings.append(f"{enc} 解码时发生字节替换（errors='replace'），存在 {text.count(chr(0xFFFD))} 个 U+FFFD。")
+    return text, {"encoding": enc, "has_bom": has_bom, "encoding_warnings": enc_warnings}
 
 
 def load_table(
@@ -198,10 +272,9 @@ def load_table(
         return columns, rows, meta
 
     if actual_fmt == "json":
-        enc, has_bom = detect_text_encoding(path)
-        meta["encoding"] = enc
-        meta["has_bom"] = has_bom
-        obj = json.loads(path.read_text(encoding=enc))
+        text, enc_meta = decode_text_safe(path)
+        meta.update(enc_meta)
+        obj = json.loads(text)
         if isinstance(obj, dict):
             for key in ("data", "rows", "records", "items"):
                 if isinstance(obj.get(key), list):
@@ -227,10 +300,8 @@ def load_table(
         raise ValueError(f"JSON 结构无法解析为二维表: {path}")
 
     # CSV / TSV
-    enc, has_bom = detect_text_encoding(path)
-    meta["encoding"] = enc
-    meta["has_bom"] = has_bom
-    text = path.read_text(encoding=enc)
+    text, enc_meta = decode_text_safe(path)
+    meta.update(enc_meta)
     lines = text.splitlines()
     if not lines:
         meta["row_count"] = 0
@@ -951,3 +1022,144 @@ def format_tick(val: float) -> str:
     if abs(val - round(val)) < 1e-9:
         return str(int(round(val)))
     return f"{val:.3g}"
+
+
+_UNIT_SUFFIX_MAP = {
+    "mpa": "MPa", "kpa": "kPa", "pa": "Pa", "gpa": "GPa",
+    "kgm3": "kg/m³", "kg_m3": "kg/m³", "gm3": "g/m³", "g_l": "g/L", "mg_l": "mg/L", "ug_ml": "μg/mL",
+    "mm": "mm", "cm": "cm", "m": "m", "nm": "nm", "um": "μm",
+    "kg": "kg", "g": "g", "mg": "mg", "ug": "μg",
+    "ml": "mL", "l": "L", "mol_l": "mol/L",
+    "c": "°C", "degc": "°C", "k": "K",
+    "pct": "%", "percent": "%",
+    "h": "h", "hr": "h", "min": "min", "s": "s", "day": "days", "days": "days",
+    "hz": "Hz", "v": "V", "a": "A", "w": "W",
+}
+
+
+def infer_unit_from_colname(col: str) -> str:
+    """仅从列名显式括号/后缀提取单位，绝不凭空编造单位。"""
+    if not col:
+        return ""
+    m = re.search(r"[\(\[（]([^\)\]）]{1,18})[\)\]）]", col)
+    if m:
+        raw = m.group(1).strip()
+        if raw.lower() in ("dimensionless", "unitless", "无量纲"):
+            return "dimensionless"
+        return raw
+    if col.endswith("%"):
+        return "%"
+    low = col.lower()
+    for suf, std_unit in _UNIT_SUFFIX_MAP.items():
+        if low.endswith("_" + suf) or low.endswith("-" + suf):
+            return std_unit
+    return ""
+
+
+def pairwise_welch_fdr(group_values: Dict[str, List[float]], max_groups: int = 6) -> List[Dict[str, Any]]:
+    """多组间两两 Welch t 检验并进行 Benjamini-Hochberg FDR 多重比较校正。"""
+    names = [g for g, vals in group_values.items() if len(vals) >= 2]
+    if len(names) < 2 or len(names) > max_groups:
+        return []
+    pairs: List[Dict[str, Any]] = []
+    raw_ps: List[float] = []
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            ga, gb = names[i], names[j]
+            res = welch_t_test(group_values[ga], group_values[gb])
+            if not res.get("valid"):
+                continue
+            p_raw = float(res["p"])
+            raw_ps.append(p_raw)
+            pairs.append({
+                "group_a": ga,
+                "group_b": gb,
+                "n_a": len(group_values[ga]),
+                "n_b": len(group_values[gb]),
+                "t": res["t"],
+                "df": res["df"],
+                "p_raw": round(p_raw, 12),
+            })
+    if not pairs:
+        return []
+    q_vals = bh_fdr(raw_ps)
+    for item, q in zip(pairs, q_vals):
+        item["q_fdr"] = q
+        item["stars"] = sig_stars(q)
+    return pairs
+
+
+def probe_fonts() -> Dict[str, Any]:
+    """探测系统与 matplotlib 可用的中文字体和西文字体，避免中文方块乱码。"""
+    import importlib.util
+    cjk_hints = ["noto sans cjk", "source han", "microsoft yahei", "msyh", "simhei", "simsun", "pingfang", "wenquanyi", "wqy", "droid sans fallback", "heiti", "kaiti"]
+    latin_hints = ["dejavu sans", "arial", "helvetica", "liberation sans", "times new roman", "calibri"]
+    detected_cjk: List[str] = []
+    detected_latin: List[str] = []
+    mpl_fonts: List[str] = []
+
+    if importlib.util.find_spec("matplotlib") is not None:
+        try:
+            from matplotlib import font_manager
+            mpl_fonts = sorted({f.name for f in font_manager.fontManager.ttflist})
+            for fn in mpl_fonts:
+                low = fn.lower()
+                if any(h in low for h in cjk_hints) and fn not in detected_cjk:
+                    detected_cjk.append(fn)
+                if any(h in low for h in latin_hints) and fn not in detected_latin:
+                    detected_latin.append(fn)
+        except Exception:
+            pass
+
+    if not detected_cjk:
+        for d in (Path("C:/Windows/Fonts"), Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), Path("/System/Library/Fonts")):
+            if not d.exists():
+                continue
+            try:
+                for fp in d.rglob("*"):
+                    if fp.suffix.lower() not in (".ttf", ".ttc", ".otf"):
+                        continue
+                    low = fp.stem.lower()
+                    if any(h.replace(" ", "") in low.replace(" ", "").replace("-", "") for h in cjk_hints):
+                        if fp.stem not in detected_cjk:
+                            detected_cjk.append(fp.stem)
+                    elif any(h.replace(" ", "") in low.replace(" ", "").replace("-", "") for h in latin_hints):
+                        if fp.stem not in detected_latin:
+                            detected_latin.append(fp.stem)
+            except OSError:
+                continue
+
+    return {
+        "has_cjk_font": len(detected_cjk) > 0,
+        "detected_cjk_fonts": detected_cjk[:8],
+        "detected_latin_fonts": detected_latin[:8],
+    }
+
+
+def audit_svg_font_sizes(svg_text: str, width_mm: float, min_font_pt: float) -> Dict[str, Any]:
+    """核验 SVG 缩放到目标期刊物理栏宽（mm）后的实际最小印刷字号（pt）。"""
+    m_vb = re.search(r'viewBox="\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*"', svg_text)
+    if not m_vb:
+        return {"status": "warn", "reason": "未找到 viewBox，无法换算物理印刷字号。"}
+    vb_w = float(m_vb.group(1))
+    if vb_w <= 0 or width_mm <= 0:
+        return {"status": "warn", "reason": "viewBox 或 width_mm 非正数。"}
+    pt_per_unit = (width_mm * 72.0 / 25.4) / vb_w
+    sizes = [float(x) for x in re.findall(r'font-size="([\d.]+)"', svg_text)]
+    if not sizes:
+        return {"status": "warn", "reason": "未检测到 font-size 属性。"}
+    pts = [s * pt_per_unit for s in sizes]
+    min_actual = round(min(pts), 2)
+    max_actual = round(max(pts), 2)
+    below = sum(1 for p in pts if p < min_font_pt - 1e-6)
+    return {
+        "status": "pass" if below == 0 else "warn",
+        "width_mm": width_mm,
+        "viewbox_width": vb_w,
+        "pt_per_unit": round(pt_per_unit, 4),
+        "journal_min_font_pt": min_font_pt,
+        "min_font_pt_actual": min_actual,
+        "max_font_pt_actual": max_actual,
+        "below_floor_count": below,
+        "text_elements_checked": len(sizes),
+    }

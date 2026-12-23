@@ -68,7 +68,7 @@ def build_spec_from_inspection(
             panel["x"] = rec["x"]
             panel["x_label"] = rec["x"]
             panel["y_label"] = "频数 / 密度"
-            panel["x_unit"] = ""
+            panel["x_unit"] = rec.get("x_unit") or vc.infer_unit_from_colname(rec["x"])
             panel["y_unit"] = "count"
             panel["x_scale"] = "linear"
             panel["y_scale"] = "linear"
@@ -79,8 +79,8 @@ def build_spec_from_inspection(
                 panel["hue"] = rec["hue"]
             panel["x_label"] = rec["x"]
             panel["y_label"] = rec["y"]
-            panel["x_unit"] = ""
-            panel["y_unit"] = ""
+            panel["x_unit"] = rec.get("x_unit") or vc.infer_unit_from_colname(rec["x"])
+            panel["y_unit"] = rec.get("y_unit") or vc.infer_unit_from_colname(rec["y"])
             panel["x_scale"] = "linear"
             panel["y_scale"] = "linear"
             if ct == "summary_bar":
@@ -125,11 +125,47 @@ def build_spec_from_inspection(
         },
         "panels": panels,
         "notes": {
-            "data_provenance": f"源文件：{src['path']}（SHA256: {src.get('sha256', '')[:12]}...）",
-            "limitations": [],
+            "data_provenance": f"源文件：{src['path']}（编码：{src.get('encoding', 'sqlite')}，SHA256: {src.get('sha256', '')[:12]}...）",
+            "limitations": list(src.get("encoding_warnings", [])),
         },
     }
     return spec
+
+
+def parse_task_hints(input_dir: Path) -> Dict[str, Any]:
+    """从 /input/case.json 与 task.md 读取期刊/栏宽/误差棒提示（仅作配置偏好，绝不猜数据）。"""
+    hints: Dict[str, Any] = {"journal": "nature", "layout": "double", "error_bar": "ci95", "palette": "okabe_ito"}
+    texts: List[str] = []
+    for fname in ("case.json", "task.md"):
+        fp = input_dir / fname
+        if fp.exists():
+            try:
+                t, _ = vc.decode_text_safe(fp)
+                texts.append(t)
+            except Exception:
+                continue
+    blob = "\n".join(texts).lower()
+    import re
+    for jkey, pattern in (
+        ("science", r"\bscience\b(?!\s+(?:playground|benchmark|visualization|data|analysis))|aaas"),
+        ("cell", r"\bcell\s+(?:press|journal|format|单栏|双栏)|\bcell\b(?=\s*期刊)"),
+        ("pnas", r"\bpnas\b"),
+        ("acs", r"\bacs\b|american chemical society"),
+        ("ieee", r"\bieee\b"),
+        ("cn_core", r"中文核心|中文期刊|国标"),
+    ):
+        if re.search(pattern, blob):
+            hints["journal"] = jkey
+            break
+    if "单栏" in blob or "single column" in blob or "single-column" in blob:
+        hints["layout"] = "single"
+    if "standard error" in blob or "标准误" in blob:
+        hints["error_bar"] = "se"
+    elif "standard deviation" in blob or "标准差" in blob:
+        hints["error_bar"] = "sd"
+    elif "interquartile" in blob or "四分位距" in blob:
+        hints["error_bar"] = "iqr"
+    return hints
 
 
 def audit_spec(spec: Dict[str, Any], skill_dir: Optional[Path] = None) -> Dict[str, Any]:

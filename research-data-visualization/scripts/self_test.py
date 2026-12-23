@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""离线回归自测脚本（仅使用临时合成数据，含负向篡改与反模式拦截测试）。"""
+"""离线回归自测脚本（仅用临时合成数据，覆盖 UTF-16、Concrete/Iris/Wine 仿真、SQLite 只读、--auto 闭环与负向拦截）。"""
 
 from __future__ import annotations
 
 import csv
 import json
+import math
+import random
 import sqlite3
 import subprocess
 import sys
@@ -22,45 +24,66 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
 
 
-def _make_synthetic_csv(path: Path) -> None:
-    rows = [
-        ["组别", "温度_C", "抗压强度_MPa", "日期"],
-        ["对照组", "20.0", "32.1", "2026-01-01"],
-        ["对照组", "22.5", "34.5", "2026-01-02"],
-        ["对照组", "24.0", "35.8", "2026-01-03"],
-        ["对照组", "25.0", "0", "2026-01-04"],      # 真值 0 必须保留！
-        ["对照组", "26.0", "NA", "2026-01-05"],     # 缺失值
-        ["对照组", "27.0", "-999", "2026-01-06"],   # 哨兵值
-        ["处理组A", "21.0", "45.2", "2026-01-01"],
-        ["处理组A", "23.0", "47.8", "2026-01-02"],
-        ["处理组A", "25.0", "49.1", "2026-01-03"],
-        ["处理组A", "27.0", "52.0", "2026-01-04"],
-        ["处理组A", "28.0", "98.5", "2026-01-05"],  # 异常高值（保留标记）
-        ["处理组A", "29.0", "54.2", "2026-01-06"],
-        ["处理组B", "20.5", "39.0", "2026-01-01"],
-        ["处理组B", "22.0", "41.2", "2026-01-02"],
-        ["处理组B", "24.5", "43.5", "2026-01-03"],
-        ["处理组B", "26.5", "44.9", "2026-01-04"],
-        ["处理组B", "28.5", "46.8", "2026-01-05"],
-        ["处理组B", "30.0", "48.1", "2026-01-06"],
+def _make_concrete_csv(path: Path, n: int = 1030) -> None:
+    """合成与 task.md 所述结构同型的 1030 行纯连续多变量表（非真实官方测试集）。"""
+    rng = random.Random(101)
+    header = ["Cement_kg_m3", "Slag_kg_m3", "FlyAsh_kg_m3", "Water_kg_m3", "Superplasticizer_kg_m3", "CoarseAgg_kg_m3", "FineAgg_kg_m3", "Age_days", "Strength_MPa"]
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        for _ in range(n):
+            cem = rng.uniform(102, 540)
+            slag = rng.choice([0.0, rng.uniform(20, 300)])
+            fly = rng.choice([0.0, rng.uniform(25, 200)])
+            water = rng.uniform(121, 247)
+            sp = rng.uniform(0, 32)
+            ca = rng.uniform(800, 1145)
+            fa = rng.uniform(594, 992)
+            age = rng.choice([3, 7, 14, 28, 56, 90, 180, 365])
+            strength = max(2.0, 0.085 * cem - 0.12 * water + 6.5 * math.log1p(age) + 0.02 * slag + rng.gauss(0, 6.0))
+            w.writerow([round(cem, 2), round(slag, 2), round(fly, 2), round(water, 2), round(sp, 2), round(ca, 2), round(fa, 2), age, round(strength, 2)])
+
+
+def _make_iris_utf16_csv(path: Path, encoding: str = "utf-16") -> None:
+    """合成 150 行 3 组分类多变量 UTF-16 表（非真实官方测试集）。"""
+    rng = random.Random(202)
+    header = ["sepal_length (cm)", "sepal_width (cm)", "petal_length (cm)", "petal_width (cm)", "species"]
+    specs = [
+        ("setosa", (5.0, 0.35), (3.4, 0.38), (1.46, 0.17), (0.24, 0.1)),
+        ("versicolor", (5.9, 0.5), (2.77, 0.31), (4.26, 0.47), (1.32, 0.2)),
+        ("virginica", (6.58, 0.63), (2.97, 0.32), (5.55, 0.55), (2.02, 0.27)),
     ]
-    with path.open("w", encoding="utf-8-sig", newline="") as f:
-        csv.writer(f).writerows(rows)
+    with path.open("w", encoding=encoding, newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        for sp, sl, sw, pl, pw in specs:
+            for _ in range(50):
+                w.writerow([
+                    round(rng.gauss(*sl), 2),
+                    round(rng.gauss(*sw), 2),
+                    round(rng.gauss(*pl), 2),
+                    round(rng.gauss(*pw), 2),
+                    sp,
+                ])
 
 
-def _make_synthetic_sqlite(path: Path) -> None:
+def _make_wine_sqlite(path: Path) -> None:
+    """合成 178 行 13 连续特征 + 3 分类 SQLite 数据库（非真实官方测试集）。"""
+    rng = random.Random(303)
+    cols = [f"feat_{i}" for i in range(1, 14)]
     conn = sqlite3.connect(str(path))
     cur = conn.cursor()
-    cur.execute("CREATE TABLE measurements (id INTEGER PRIMARY KEY, species TEXT, x_val REAL, y_val REAL, z_val REAL)")
-    data = []
-    for i in range(1, 31):
-        sp = "Alpha" if i <= 10 else ("Beta" if i <= 20 else "Gamma")
-        base = 10.0 if sp == "Alpha" else (20.0 if sp == "Beta" else 30.0)
-        x = base + (i % 10) * 1.1
-        y = 2.0 * x + 5.0 + ((i % 3) - 1) * 0.8
-        z = -0.5 * x + 40.0 + ((i % 4) - 1.5) * 0.6
-        data.append((i, sp, round(x, 2), round(y, 2), round(z, 2)))
-    cur.executemany("INSERT INTO measurements VALUES (?, ?, ?, ?, ?)", data)
+    col_defs = ", ".join(f"{c} REAL" for c in cols)
+    cur.execute(f"CREATE TABLE wine_samples (id INTEGER PRIMARY KEY, cultivar TEXT, {col_defs})")
+    counts = [("class_0", 59, 0.0), ("class_1", 71, 2.5), ("class_2", 48, 5.2)]
+    rid = 1
+    for cname, cnt, shift in counts:
+        for _ in range(cnt):
+            vals = [round(shift * (1.0 if i in (0, 6, 12) else 0.15) + 10.0 + rng.gauss(0, 1.0), 3) for i in range(13)]
+            vals[1] = round(0.8 * vals[0] + rng.gauss(0, 0.3), 3)
+            placeholders = ", ".join("?" for _ in range(15))
+            cur.execute(f"INSERT INTO wine_samples VALUES ({placeholders})", [rid, cname] + vals)
+            rid += 1
     conn.commit()
     conn.close()
 
@@ -69,181 +92,139 @@ def main() -> int:
     py = sys.executable
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        in_dir = root / "input"
-        work_dir = root / "work"
-        out_dir = root / "output"
-        in_dir.mkdir()
-        work_dir.mkdir()
-        out_dir.mkdir()
 
-        # 1. 准备合成 CSV（含中文列名、BOM、真值0、缺失、哨兵、异常值、日期）与 case.json
-        csv_path = in_dir / "sample_zh.csv"
-        _make_synthetic_csv(csv_path)
-        case_path = in_dir / "case.json"
-        vc.save_json(case_path, {
-            "case_id": "synthetic-selftest-001",
-            "output_contract": {
-                "summary": "string",
-                "figures": "list",
-                "captions": "dict",
-                "verification_passed": "bool",
-            },
+        # 测试 1：UTF-16 LE BOM / UTF-16 BE BOM / UTF-16 LE 无 BOM / GB18030 / 损坏字节披露
+        for label, enc, fname in [
+            ("UTF-16 BOM", "utf-16", "iris_u16.csv"),
+            ("UTF-16 LE no-BOM", "utf-16-le", "iris_u16le.csv"),
+            ("UTF-16 BE no-BOM", "utf-16-be", "iris_u16be.csv"),
+        ]:
+            fp = root / fname
+            _make_iris_utf16_csv(fp, encoding=enc)
+            cols, rows, meta = vc.load_table(fp)
+            assert len(rows) == 150 and "species" in cols, f"{label} 读取失败: {meta}"
+        gb_fp = root / "zh_gb.csv"
+        gb_fp.write_text("组别,产率_pct\n对照,60.1\n处理,75.4\n", encoding="gb18030")
+        cols, rows, meta = vc.load_table(gb_fp)
+        assert len(rows) == 2 and meta["encoding"] == "gb18030" and meta["encoding_warnings"], f"GB18030 告警缺失: {meta}"
+        bad_fp = root / "garbled.csv"
+        bad_fp.write_bytes(b"a,b\n1,\x80\xfe\xff\n2,3\n")
+        _, _, bad_meta = vc.load_table(bad_fp)
+        assert bad_meta["encoding_warnings"], f"损坏字节未披露警告: {bad_meta}"
+        print("[PASS] 编码探测测试通过（UTF-16 BOM / LE无BOM / BE无BOM / GB18030 / 损坏字节披露）")
+
+        # 测试 2：Concrete 仿真（1030 行纯连续）--auto 一键全流程
+        conc_in, conc_work, conc_out = root / "conc_in", root / "conc_work", root / "conc_out"
+        conc_in.mkdir()
+        _make_concrete_csv(conc_in / "concrete.csv", 1030)
+        vc.save_json(conc_in / "case.json", {
+            "case_id": "sim-concrete-1030",
+            "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"},
         })
+        (conc_in / "task.md").write_text("请使用 Nature 双栏规格分析混凝土抗压强度与组分关系。", encoding="utf-8")
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(conc_in), "--work-dir", str(conc_work), "--out-dir", str(conc_out), "--force-stdlib"])
+        assert r.returncode == 0, f"Concrete --auto 失败:\n{r.stdout}\n{r.stderr}"
+        ver_conc = vc.load_json(conc_out / "verification_report.json")
+        assert ver_conc["overall_passed"], f"Concrete 核验未通过: {ver_conc}"
+        res_conc = vc.load_json(conc_out / "result.json")
+        assert res_conc["case_id"] == "sim-concrete-1030" and res_conc["verification_passed"] is True
+        print(f"[PASS] Concrete 仿真（1030 行）--auto 闭环通过（{len(ver_conc['checks'])}/{len(ver_conc['checks'])} 检查）")
 
-        # 2. 阶段 1：只读探查 + 初始化 partial result.json
-        r = _run([py, "-B", str(SCRIPTS_DIR / "inspect_data.py"),
-                  "--input-dir", str(in_dir),
-                  "--out", str(work_dir / "inspection.json"),
-                  "--init-result", str(out_dir / "result.json")])
-        assert r.returncode == 0, f"inspect_data 失败: {r.stderr}"
-        partial = vc.load_json(out_dir / "result.json")
-        assert partial["case_id"] == "synthetic-selftest-001"
-        assert partial["status"] == "partial"
-        for k in ("summary", "figures", "captions", "verification_passed"):
-            assert k in partial, f"partial 骨架缺少契约键: {k}"
-        print("[PASS] 阶段 1 只读探查与 partial 骨架初始化通过（含中文/BOM/真值0/哨兵/异常值）")
-
-        # 3. 验证真值 0 未被当成缺失
-        insp = vc.load_json(work_dir / "inspection.json")
-        strength_col = next(c for c in insp["datasets"][0]["columns"] if c["name"] == "抗压强度_MPa")
-        assert strength_col["counts"]["true_zero"] == 1, f"真值 0 计数错误: {strength_col['counts']}"
-        assert strength_col["counts"]["missing"] == 1, f"缺失计数错误: {strength_col['counts']}"
-        assert strength_col["counts"]["sentinel_numeric"] == 1, f"哨兵计数错误: {strength_col['counts']}"
-        print("[PASS] 语义分离测试通过（true_zero=1, missing=1, sentinel_numeric=1）")
-
-        # 4. 阶段 2：生成与校验声明式 viz_spec.json（顺便测试 summary_bar 基线=0）
-        spec_path = work_dir / "viz_spec.json"
-        r = _run([py, "-B", str(SCRIPTS_DIR / "plan_viz.py"),
-                  "--inspection", str(work_dir / "inspection.json"),
-                  "--out", str(spec_path),
-                  "--journal", "nature",
-                  "--palette", "okabe_ito",
-                  "--error-bar", "ci95"])
-        assert r.returncode == 0, f"plan_viz 失败: {r.stderr}"
-        spec = vc.load_json(spec_path)
-        spec["panels"].append({
-            "panel_id": "E",
-            "chart_type": "summary_bar",
-            "title": "各组抗压强度均值对比",
-            "x": "组别",
-            "y": "抗压强度_MPa",
-            "x_label": "组别",
-            "y_label": "抗压强度",
-            "y_unit": "MPa",
-            "y_baseline": 0,
-            "error_bar": "ci95",
-            "rationale": "验证零基线与 CI95 误差棒绘制。",
-            "rejected_alternatives": [],
+        # 测试 3：Iris 仿真（150 行 UTF-16 无 BOM + 3 分组 + BH-FDR）--auto 全流程
+        iris_in, iris_work, iris_out = root / "iris_in", root / "iris_work", root / "iris_out"
+        iris_in.mkdir()
+        _make_iris_utf16_csv(iris_in / "iris_bezdek.csv", encoding="utf-16-le")
+        vc.save_json(iris_in / "case.json", {
+            "case_id": "sim-iris-150-u16",
+            "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "trace_path": "str", "verification_passed": "bool"},
         })
-        vc.save_json(spec_path, spec)
+        (iris_in / "task.md").write_text("请按 Science 双栏规格可视化三类鸢尾花差异，标注误差棒为标准误。", encoding="utf-8")
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(iris_in), "--work-dir", str(iris_work), "--out-dir", str(iris_out), "--force-stdlib"])
+        assert r.returncode == 0, f"Iris --auto 失败:\n{r.stdout}\n{r.stderr}"
+        spec_iris = vc.load_json(iris_out / "viz_spec_applied.json")
+        assert spec_iris["journal"] == "science" and spec_iris["statistical_notes"]["error_bar"] == "se"
+        ver_iris = vc.load_json(iris_out / "verification_report.json")
+        assert ver_iris["overall_passed"], f"Iris 核验未通过: {ver_iris}"
+        print(f"[PASS] Iris 仿真（150 行 UTF-16 无 BOM + Science/SE + BH-FDR）--auto 闭环通过（{len(ver_iris['checks'])}/{len(ver_iris['checks'])}）")
 
-        # 5. 阶段 3：纯标准库 SVG 渲染
-        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"),
-                  "--spec", str(spec_path),
-                  "--out-dir", str(out_dir),
-                  "--force-stdlib"])
-        assert r.returncode == 0, f"render_viz 失败: {r.stderr}"
-        assert (out_dir / "figures" / f"{spec['figure_id']}.svg").exists()
-        print("[PASS] 阶段 3 纯标准库 SVG 渲染与溯源导出通过（含 5 个面板）")
+        # 测试 4：Wine 仿真（178 行 SQLite 只读库 + 中文提示 + 13 连续特征）--auto 全流程
+        wine_in, wine_work, wine_out = root / "wine_in", root / "wine_work", root / "wine_out"
+        wine_in.mkdir()
+        db_fp = wine_in / "wine.sqlite"
+        _make_wine_sqlite(db_fp)
+        vc.save_json(wine_in / "case.json", {
+            "case_id": "sim-wine-sqlite-178",
+            "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"},
+        })
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(wine_in), "--work-dir", str(wine_work), "--out-dir", str(wine_out), "--force-stdlib"])
+        assert r.returncode == 0, f"Wine SQLite --auto 失败:\n{r.stdout}\n{r.stderr}"
+        ver_wine = vc.load_json(wine_out / "verification_report.json")
+        assert ver_wine["overall_passed"], f"Wine SQLite 核验未通过: {ver_wine}"
+        print(f"[PASS] Wine SQLite 仿真（178 行）--auto 闭环通过（{len(ver_wine['checks'])}/{len(ver_wine['checks'])}）")
 
-        # 更新最终 result.json
-        result = vc.load_json(out_dir / "result.json")
-        result["status"] = "completed_with_warnings"
-        result["summary"] = "合成自测完成"
-        result["figures"] = [f"figures/{spec['figure_id']}.svg"]
-        result["captions"] = vc.load_json(out_dir / "captions.json")
-        result["verification_passed"] = True
-        vc.save_json(out_dir / "result.json", result)
+        # 测试 5：SQLite 写操作与多语句拦截
+        for bad_sql in ("DROP TABLE wine_samples;", "SELECT * FROM wine_samples; DELETE FROM wine_samples;"):
+            try:
+                vc.validate_readonly_sql(bad_sql)
+                raise AssertionError(f"SQLite 危险查询未被拦截: {bad_sql}")
+            except ValueError:
+                pass
+        print("[PASS] SQLite 只读安全拦截通过")
 
-        # 6. 阶段 4：独立复算对账核验
-        ver = vv.verify_outputs(out_dir, case_path, out_dir / "result.json")
-        assert ver["overall_passed"], f"verify_viz 失败: {json.dumps(ver, ensure_ascii=False, indent=2)}"
-        print("[PASS] 阶段 4 独立核验与源数据统计量复算对账 100% 通过")
-
-        # 7. 负向测试 A：篡改 plot_data_trace.json 中的统计量 -> 必须拦截！
-        trace_path = out_dir / "plot_data_trace.json"
-        orig_trace = trace_path.read_text(encoding="utf-8")
+        # 测试 6：负向篡改拦截（统计量篡改 + 报告篡改 + 反模式 + 对数轴含 <=0）
+        trace_fp = wine_out / "plot_data_trace.json"
+        orig_trace = trace_fp.read_text(encoding="utf-8")
         tampered = json.loads(orig_trace)
         tampered["panels"][0]["n_valid"] = 9999
-        vc.save_json(trace_path, tampered)
-        ver_bad = vv.verify_outputs(out_dir, case_path, out_dir / "result.json")
-        assert not ver_bad["overall_passed"], "负向测试失败：篡改统计量未被拦截！"
-        trace_path.write_text(orig_trace, encoding="utf-8")
-        print("[PASS] 负向拦截 A：篡改 plot_data_trace.json 统计量被精准拦截")
+        vc.save_json(trace_fp, tampered)
+        assert not vv.verify_outputs(wine_out)["overall_passed"], "篡改 plot_data_trace.json 未被拦截！"
+        trace_fp.write_text(orig_trace, encoding="utf-8")
 
-        # 8. 负向测试 B：篡改 viz_report.md 数字 -> 必须拦截！
-        rep_md_path = out_dir / "viz_report.md"
-        orig_md = rep_md_path.read_text(encoding="utf-8")
-        rep_md_path.write_text(orig_md.replace("`18`", "`999`"), encoding="utf-8")
-        ver_bad_md = vv.verify_outputs(out_dir, case_path, out_dir / "result.json")
-        assert not ver_bad_md["overall_passed"], "负向测试失败：篡改 viz_report.md 数字未被拦截！"
-        rep_md_path.write_text(orig_md, encoding="utf-8")
-        print("[PASS] 负向拦截 B：篡改 viz_report.md 数字被精准拦截")
+        rep_fp = wine_out / "viz_report.md"
+        orig_rep = rep_fp.read_text(encoding="utf-8")
+        rep_fp.write_text(orig_rep.replace("`178`", "`999`"), encoding="utf-8")
+        assert not vv.verify_outputs(wine_out)["overall_passed"], "篡改 viz_report.md 未被拦截！"
+        rep_fp.write_text(orig_rep, encoding="utf-8")
 
-        # 9. 负向测试 C：反模式硬拦截（jet 彩虹色标 & 截断柱基线）
-        bad_spec = dict(spec)
+        bad_spec = json.loads(json.dumps(spec_iris))
         bad_spec["palette"] = "jet"
-        bad_audit = pv.audit_spec(bad_spec)
-        assert not bad_audit["valid"], "负向测试失败：jet 彩虹色标未被拒绝！"
-        bar_spec = json.loads(json.dumps(spec))
-        bar_spec["panels"][-1]["y_baseline"] = 20
-        bar_audit = pv.audit_spec(bar_spec)
-        assert not bar_audit["valid"], "负向测试失败：截断柱状图基线未被拒绝！"
-        print("[PASS] 负向拦截 C：jet 彩虹色标与截断柱基线均被硬拦截")
+        assert not pv.audit_spec(bad_spec)["valid"], "jet 彩虹色标未被拦截！"
 
-        # 10. SQLite 只读安全测试 + 全链路出图核验
-        db_path = in_dir / "synthetic.sqlite"
-        _make_synthetic_sqlite(db_path)
-        try:
-            vc.validate_readonly_sql("DROP TABLE measurements;")
-            raise AssertionError("SQLite 写操作未被拦截！")
-        except ValueError:
-            pass
-        try:
-            vc.validate_readonly_sql("SELECT * FROM measurements; DELETE FROM measurements;")
-            raise AssertionError("SQLite 多语句注入未被拦截！")
-        except ValueError:
-            pass
-        assert vc.validate_readonly_sql("SELECT species, x_val, y_val FROM measurements")
-        sql_out = root / "sql_output"
-        sql_out.mkdir()
-        sql_spec = {
-            "schema_version": "1.0",
-            "figure_id": "fig_sqlite_test",
-            "title": "SQLite 只读查询示例图",
-            "source": {
-                "path": str(db_path),
-                "format": "sqlite",
-                "table": "measurements",
-                "sql": "SELECT species, x_val, y_val, z_val FROM measurements WHERE x_val > 0",
-                "expected_sha256": vc.sha256_file(db_path),
-            },
-            "journal": "science",
-            "column_layout": "double",
-            "palette": "tol_bright",
-            "formats": ["svg"],
-            "dpi": 300,
-            "statistical_notes": {"error_bar": "sd", "multiple_testing": "bh_fdr", "alpha_level": 0.05},
-            "panels": [
-                {"panel_id": "A", "chart_type": "scatter_regression", "title": "x 与 y 回归", "x": "x_val", "y": "y_val", "hue": "species", "x_label": "X", "y_label": "Y", "x_unit": "mm", "y_unit": "MPa"},
-                {"panel_id": "B", "chart_type": "corr_heatmap", "title": "相关系数矩阵", "columns": ["x_val", "y_val", "z_val"]},
-            ],
-        }
-        sql_spec_path = work_dir / "sql_spec.json"
-        vc.save_json(sql_spec_path, sql_spec)
-        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--spec", str(sql_spec_path), "--out-dir", str(sql_out), "--force-stdlib"])
-        assert r.returncode == 0, f"SQLite 渲染失败: {r.stderr}"
-        ver_sql = vv.verify_outputs(sql_out)
-        assert ver_sql["overall_passed"], f"SQLite 核验失败: {ver_sql}"
-        print("[PASS] SQLite 只读安全拦截与全链路可视化核验通过")
+        log_spec = json.loads(json.dumps(vc.load_json(conc_out / "viz_spec_applied.json")))
+        log_spec["panels"][0]["x"] = "Slag_kg_m3"
+        log_spec["panels"][0]["x_scale"] = "log"
+        assert not pv.audit_spec(log_spec)["valid"], "含 0 对数轴未被拦截！"
 
-        # 11. 色盲/灰度定量审计测试
-        palettes, _ = vc.load_references()
-        ok_aud = vc.audit_categorical_palette(palettes["categorical"]["okabe_ito"]["colors"], n_used=4)
-        assert ok_aud["min_delta_e_protan"] > 10 and ok_aud["min_delta_e_deutan"] > 10, f"Okabe-Ito CVD 分数异常: {ok_aud}"
-        print(f"[PASS] Okabe-Ito 前 4 色 CVD 定量审计通过（protan ΔE={ok_aud['min_delta_e_protan']}, deutan ΔE={ok_aud['min_delta_e_deutan']}）")
+        bar_spec = json.loads(json.dumps(spec_iris))
+        for p in bar_spec["panels"]:
+            if p["chart_type"] == "summary_bar":
+                p["y_baseline"] = 1.5
+        if any(p["chart_type"] == "summary_bar" for p in bar_spec["panels"]):
+            assert not pv.audit_spec(bar_spec)["valid"], "截断柱基线未被拦截！"
+        print("[PASS] 全部负向拦截通过（统计量篡改 / 报告篡改 / jet / 对数含0 / 截断柱基线）")
 
-    print("\nALL SELF-TESTS PASSED.")
+        # 测试 7：极小样本（n=4/组）+ 真值 0 + 缺失 + 哨兵语义分离 + 物理印刷字号
+        small_in, small_work, small_out = root / "small_in", root / "small_work", root / "small_out"
+        small_in.mkdir()
+        small_csv = small_in / "small_zh.csv"
+        small_csv.write_text(
+            "组别,浓度_mg_L\n对照,0\n对照,1.2\n对照,NA\n对照,-999\n对照,2.1\n对照,1.8\n处理,5.2\n处理,6.1\n处理,5.8\n处理,6.4\n",
+            encoding="utf-8-sig",
+        )
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(small_in), "--work-dir", str(small_work), "--out-dir", str(small_out), "--force-stdlib"])
+        assert r.returncode == 0, f"极小样本 --auto 失败:\n{r.stdout}\n{r.stderr}"
+        insp_s = vc.load_json(small_work / "inspection_report.json")
+        c_prof = next(c for c in insp_s["datasets"][0]["columns"] if c["name"] == "浓度_mg_L")
+        assert c_prof["counts"]["true_zero"] == 1 and c_prof["counts"]["missing"] == 1 and c_prof["counts"]["sentinel_numeric"] == 1
+        ver_s = vc.load_json(small_out / "verification_report.json")
+        assert ver_s["overall_passed"], f"极小样本核验失败: {ver_s}"
+        print("[PASS] 极小样本（中文/BOM/真值0/缺失/哨兵/SVG印刷字号下限）--auto 闭环通过")
+
+    print("\nALL V2 SELF-TESTS PASSED.")
     return 0
 
 

@@ -77,7 +77,11 @@ def verify_outputs(
             bad_hashes.append(rel)
     add_check("output_hashes_match", len(bad_hashes) == 0, f"哈希不匹配: {bad_hashes}" if bad_hashes else f"已校验 {len(manifest.get('output_hashes', {}))} 个输出文件")
 
-    # 3. 图件文件合法性（SVG XML / PNG DPI / PDF 字体）
+    # 3. 图件文件合法性（SVG XML + 物理最小字号 / PNG DPI / PDF 字体）
+    _, journals_ref = vc.load_references()
+    jspec_ref = journals_ref.get("journals", {}).get(spec.get("journal", "nature"), {})
+    min_pt_floor = float(jspec_ref.get("min_font_pt", 5.0))
+    width_mm_ref = float(jspec_ref.get("widths_mm", {}).get(spec.get("column_layout", "double"), 183))
     fig_files = list(report.get("exported_files", {}).values())
     add_check("figure_exported", len(fig_files) > 0, f"导出图件数={len(fig_files)}")
     svg_ok = False
@@ -98,6 +102,12 @@ def verify_outputs(
                     f"svg_integrity_{fp.name}",
                     svg_ok,
                     f"width={root.attrib.get('width')}, height={root.attrib.get('height')}, has_nan={has_bad_nan}, panels_ok={panel_ids_ok}",
+                )
+                font_audit = vc.audit_svg_font_sizes(raw_svg, width_mm_ref, min_pt_floor)
+                add_check(
+                    f"svg_font_floor_{fp.name}",
+                    font_audit.get("status") == "pass",
+                    str(font_audit),
                 )
             except Exception as exc:
                 add_check(f"svg_integrity_{fp.name}", False, f"SVG XML 解析失败: {exc}")
@@ -146,6 +156,18 @@ def verify_outputs(
                 for k in ("n", "mean", "median", "sd", "ci95_low", "ci95_high"):
                     if not _close(tg.get(k), gst.get(k)):
                         stat_mismatches.append(f"{pid}.group_stats.{g}.{k} 不一致")
+            tr_exp = recomp.get("test_result", {})
+            tr_got = tp.get("test_result", {})
+            if tr_exp.get("valid") and not _close(tr_got.get("p"), tr_exp.get("p")):
+                stat_mismatches.append(f"{pid}.test_result.p 不一致")
+            pw_exp = recomp.get("pairwise_tests", [])
+            pw_got = tp.get("pairwise_tests", [])
+            if len(pw_exp) != len(pw_got):
+                stat_mismatches.append(f"{pid}.pairwise_tests 数量不一致")
+            else:
+                for pa, pb in zip(pw_got, pw_exp):
+                    if not _close(pa.get("q_fdr"), pb.get("q_fdr")):
+                        stat_mismatches.append(f"{pid}.pairwise_tests.{pb['group_a']}_vs_{pb['group_b']}.q_fdr 不一致")
         elif ct == "histogram":
             for k in ("n", "mean", "median", "outlier_count_iqr"):
                 if not _close(tp.get("stats", {}).get(k), recomp.get("stats", {}).get(k)):
@@ -205,7 +227,13 @@ def verify_outputs(
     ]
     add_check("report_md_json_consistency", all(md_checks), f"md_checks={md_checks}")
 
-    # 9. result.json 与 case.json output_contract 核验
+    # 9. 编码告警披露检查
+    src_enc_warns = trace.get("source", {}).get("encoding_warnings", [])
+    rep_limits = " ".join(report.get("limitations", []))
+    enc_disc_ok = all((w in rep_limits) for w in src_enc_warns) if src_enc_warns else True
+    add_check("encoding_warnings_disclosed", enc_disc_ok, f"warnings={len(src_enc_warns)}, disclosed={enc_disc_ok}")
+
+    # 10. result.json 与 case.json output_contract 核验
     if case_json and case_json.exists() and result_json and result_json.exists():
         cdata = vc.load_json(case_json)
         rdata = vc.load_json(result_json)

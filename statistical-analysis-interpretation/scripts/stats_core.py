@@ -1140,6 +1140,59 @@ def paired_t_test(
     return res
 
 
+def _mwu_exact_two_sided_p(n1: int, n2: int, u_obs: float) -> Optional[float]:
+    """无结小样本 Mann-Whitney U 精确双侧 p 值（DP 计数）。"""
+    if n1 < 1 or n2 < 1 or n1 * n2 > 400:
+        return None
+    u_int = int(round(u_obs))
+    if abs(u_obs - u_int) > 1e-9:
+        return None
+    max_u = n1 * n2
+    if math.comb(n1 + n2, n1) > 200000:
+        return None
+    # dp[k][s] = 从前 i 个位置选出 k 个属于组 1，且 U1 恰好为 s 的方案数
+    dp = [[0] * (max_u + 1) for _ in range(n1 + 1)]
+    dp[0][0] = 1
+    for i in range(n1 + n2):
+        # 倒序更新避免覆盖
+        k_hi = min(i + 1, n1)
+        for k in range(k_hi, 0, -1):
+            # 第 i+1 个位置(0-based i)若归入组1，贡献的逆序数为 (i + 1 - k)
+            add = i + 1 - k
+            if add < 0 or add > max_u:
+                continue
+            prev_row = dp[k - 1]
+            cur_row = dp[k]
+            for s in range(add, max_u + 1):
+                if prev_row[s - add]:
+                    cur_row[s] += prev_row[s - add]
+    total = sum(dp[n1])
+    if total <= 0:
+        return None
+    u_lo = min(u_int, max_u - u_int)
+    tail = sum(dp[n1][: u_lo + 1])
+    # 对称分布，双侧 p = 2 * P(U <= min(u, max_u - u))，上限为 1.0
+    return min(1.0, (2.0 * tail) / total)
+
+
+def _wilcoxon_exact_two_sided_p(n: int, w_min: float) -> Optional[float]:
+    """无结小样本 Wilcoxon 符号秩精确双侧 p 值（DP 计数，n <= 25）。"""
+    if n < 1 or n > 25:
+        return None
+    w_int = int(round(w_min))
+    if abs(w_min - w_int) > 1e-9:
+        return None
+    max_w = n * (n + 1) // 2
+    dp = [0] * (max_w + 1)
+    dp[0] = 1
+    for r in range(1, n + 1):
+        for s in range(max_w, r - 1, -1):
+            dp[s] += dp[s - r]
+    total = 1 << n
+    tail = sum(dp[: min(w_int, max_w - w_int) + 1])
+    return min(1.0, (2.0 * tail) / total)
+
+
 def mann_whitney_u(
     g1: Sequence[float],
     g2: Sequence[float],
@@ -1168,7 +1221,15 @@ def mann_whitney_u(
     # 连续性校正
     z_stat = (abs(diff_u) - 0.5) / sd_u if abs(diff_u) > 0.5 else 0.0
     z_signed = math.copysign(z_stat, diff_u)
-    p_val = min(1.0, 2.0 * norm_sf(abs(z_stat)))
+    p_asymp = min(1.0, 2.0 * norm_sf(abs(z_stat)))
+
+    exact_p = None
+    p_method = "asymptotic_tie_continuity_corrected"
+    if len(ties) == 0 and n1 * n2 <= 400:
+        exact_p = _mwu_exact_two_sided_p(n1, n2, u1)
+    p_val = exact_p if exact_p is not None else p_asymp
+    if exact_p is not None:
+        p_method = "exact_dp_no_ties"
 
     # 效应量：秩二列相关 r_rb 与 Cliff's delta（二者满足 r_rb = 2*U1/(n1*n2) - 1 = Cliff's delta）
     r_rb = (2.0 * u1) / (n1 * n2) - 1.0
@@ -1193,9 +1254,12 @@ def mann_whitney_u(
         pw = sorted(a - b for a in x1 for b in x2)
         hl_shift = quantile(pw, 0.5)
 
-    note = "采用含结校正与连续性校正的正态近似 p 值。"
-    if min(n1, n2) < 10:
-        note += " 样本较小（min(n)<10），正态近似可能略有偏差，建议人工核对精确置换 p 值。"
+    if exact_p is not None:
+        note = "无结小样本，已使用精确分布（DP）计算双侧 p 值（与 SciPy method='exact' 一致）。"
+    else:
+        note = "采用含结校正与连续性校正的正态近似 p 值。"
+        if min(n1, n2) < 10:
+            note += " 样本较小且存在结值，建议人工复核精确置换 p 值。"
     return {
         "test": "Mann-Whitney U (Wilcoxon rank-sum)",
         "status": "ok",
@@ -1211,6 +1275,8 @@ def mann_whitney_u(
         "U2": u2,
         "z_statistic": z_signed,
         "p_value": p_val,
+        "p_value_asymptotic": p_asymp,
+        "p_method": p_method,
         "tie_groups": len(ties),
         "ci_level": ci_level,
         "effect_size": {
@@ -1265,9 +1331,18 @@ def wilcoxon_signed_rank(
     diff_w = w_pos - mu_w
     z_abs = (abs(diff_w) - 0.5) / sd_w if abs(diff_w) > 0.5 else 0.0
     z_signed = math.copysign(z_abs, diff_w)
-    p_val = min(1.0, 2.0 * norm_sf(z_abs))
+    p_asymp = min(1.0, 2.0 * norm_sf(z_abs))
+    w_min = min(w_pos, w_neg)
+    exact_p = _wilcoxon_exact_two_sided_p(n, w_min) if (len(ties) == 0 and n <= 25) else None
+    p_val = exact_p if exact_p is not None else p_asymp
+    p_method = "exact_dp_no_ties" if exact_p is not None else "asymptotic_tie_continuity_corrected"
     r_rb = (w_pos - w_neg) / w_sum
     med_diff = quantile(sorted(raw_diffs), 0.5)
+    note = (
+        "无结小样本，已采用精确分布（DP）计算双侧 p 值；已显式报告差值为 0 被剔除的对数。"
+        if exact_p is not None
+        else "含结校正与连续性校正的正态近似；已显式报告差值为 0 被剔除的对数。"
+    )
     return {
         "test": "Wilcoxon signed-rank",
         "status": "ok",
@@ -1277,16 +1352,18 @@ def wilcoxon_signed_rank(
         "n_effective": n,
         "W_pos": w_pos,
         "W_neg": w_neg,
-        "W_min": min(w_pos, w_neg),
+        "W_min": w_min,
         "z_statistic": z_signed,
         "p_value": p_val,
+        "p_value_asymptotic": p_asymp,
+        "p_method": p_method,
         "median_diff": med_diff,
         "effect_size": {
             "name": "Matched-pairs rank-biserial correlation",
             "value": r_rb,
             "magnitude": interpret_r(r_rb),
         },
-        "note": "含结校正与连续性校正的正态近似；已显式报告差值为 0 被剔除的对数。",
+        "note": note,
     }
 
 
@@ -1609,6 +1686,47 @@ def ols_regression(
     # 简易 Breusch-Pagan 异方差检验（残差平方对拟合值回归）
     resid_sq = [e * e for e in resids]
     bp_corr = correlation_pearson(preds, resid_sq)
+
+    # 方差膨胀因子（VIF）多重共线性诊断（>=2 个自变量）
+    vif_map: Dict[str, Any] = {}
+    if p_feat >= 2:
+        feat_cols = [[clean_x[i][j + 1] for i in range(n)] for j in range(p_feat)]
+        for j, fname in enumerate(feature_names):
+            other_idx = [m for m in range(p_feat) if m != j]
+            other_x = [[feat_cols[m][i] for m in other_idx] for i in range(n)]
+            y_j = feat_cols[j]
+            # 内层回归（不递归计算 VIF）
+            oj_n = len(y_j)
+            oj_k = len(other_idx) + 1
+            ox = [[1.0] + r for r in other_x]
+            oxtx = [[0.0] * oj_k for _ in range(oj_k)]
+            oxty = [0.0] * oj_k
+            for i in range(oj_n):
+                xi = ox[i]
+                yi = y_j[i]
+                for rr in range(oj_k):
+                    oxty[rr] += xi[rr] * yi
+                    for cc in range(rr, oj_k):
+                        oxtx[rr][cc] += xi[rr] * xi[cc]
+            for rr in range(oj_k):
+                for cc in range(rr):
+                    oxtx[rr][cc] = oxtx[cc][rr]
+            oinv = _invert_matrix(oxtx)
+            if oinv is None:
+                vif_map[fname] = {"vif": math.inf, "status": "collinear_singular"}
+                continue
+            obeta = [math.fsum(oinv[rr][cc] * oxty[cc] for cc in range(oj_k)) for rr in range(oj_k)]
+            ym = mean_val(y_j)
+            sst_j = math.fsum((yi - ym) ** 2 for yi in y_j)
+            sse_j = math.fsum((y_j[i] - math.fsum(ox[i][cc] * obeta[cc] for cc in range(oj_k))) ** 2 for i in range(oj_n))
+            r2_j = (1.0 - sse_j / sst_j) if sst_j > 0.0 else 1.0
+            if r2_j >= 1.0 - 1e-12:
+                vif_map[fname] = {"vif": math.inf, "r2_other": r2_j, "status": "severe_collinearity"}
+            else:
+                vif_val = 1.0 / (1.0 - r2_j)
+                status = "high_collinearity" if vif_val >= 10.0 else ("moderate_collinearity" if vif_val >= 5.0 else "ok")
+                vif_map[fname] = {"vif": vif_val, "r2_other": r2_j, "status": status}
+
     return {
         "test": "OLS linear regression",
         "status": "ok",
@@ -1623,10 +1741,52 @@ def ols_regression(
         "f_p_value": f_p,
         "ci_level": ci_level,
         "coefficients": coefs,
+        "vif": vif_map,
+        "fitted": preds,
+        "residuals": resids,
         "diagnostics": {
             "residual_normality": resid_normality,
             "heteroscedasticity_proxy_corr_pred_resid2": bp_corr,
         },
+    }
+
+
+def correlation_matrix(
+    columns_map: Dict[str, Sequence[Optional[float]]],
+    ci_level: float = 0.95,
+) -> Dict[str, Any]:
+    """计算成对 Pearson r 与 Spearman ρ 相关矩阵。"""
+    names = list(columns_map.keys())
+    k = len(names)
+    pearson_mat: List[List[Optional[float]]] = [[None] * k for _ in range(k)]
+    spearman_mat: List[List[Optional[float]]] = [[None] * k for _ in range(k)]
+    p_mat: List[List[Optional[float]]] = [[None] * k for _ in range(k)]
+    n_mat: List[List[int]] = [[0] * k for _ in range(k)]
+    for i in range(k):
+        for j in range(i, k):
+            if i == j:
+                xs = _clean_floats([v for v in columns_map[names[i]] if v is not None])
+                pearson_mat[i][i] = 1.0 if xs else None
+                spearman_mat[i][i] = 1.0 if xs else None
+                p_mat[i][i] = 0.0 if xs else None
+                n_mat[i][i] = len(xs)
+                continue
+            pe = correlation_pearson(columns_map[names[i]], columns_map[names[j]], ci_level=ci_level)
+            sp = correlation_spearman(columns_map[names[i]], columns_map[names[j]], ci_level=ci_level)
+            r_val = pe.get("r")
+            rho_val = sp.get("rho")
+            pv = pe.get("p_value")
+            nn = int(pe.get("n", 0))
+            pearson_mat[i][j] = pearson_mat[j][i] = r_val
+            spearman_mat[i][j] = spearman_mat[j][i] = rho_val
+            p_mat[i][j] = p_mat[j][i] = pv
+            n_mat[i][j] = n_mat[j][i] = nn
+    return {
+        "labels": names,
+        "pearson_r": pearson_mat,
+        "spearman_rho": spearman_mat,
+        "pearson_p": p_mat,
+        "pairwise_n": n_mat,
     }
 
 

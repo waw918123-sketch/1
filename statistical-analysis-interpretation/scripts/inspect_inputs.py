@@ -54,6 +54,16 @@ def detect_encoding(path: Path) -> Tuple[str, bool, str]:
         return "utf-8-sig", True, raw.decode("utf-8-sig", errors="replace")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return "utf-16", True, raw.decode("utf-16", errors="replace")
+    # 无 BOM 的 UTF-16 启发式检测（隔字节出现大量 0x00）
+    sample = raw[:400]
+    if len(sample) >= 4 and sample.count(b"\x00") > len(sample) * 0.2:
+        even_nulls = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+        odd_nulls = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+        enc_guess = "utf-16-be" if even_nulls > odd_nulls else "utf-16-le"
+        try:
+            return enc_guess, False, raw.decode(enc_guess)
+        except UnicodeDecodeError:
+            pass
     for enc in ("utf-8", "gb18030", "latin-1"):
         try:
             text = raw.decode(enc)

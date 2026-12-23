@@ -248,6 +248,29 @@ def verify_directory(
         "报告关键行数与统计数字与 analysis_results.json 一致" if not report_mismatches else "; ".join(report_mismatches),
     )
 
+    # 6b. 图表文件存在性核验
+    chart_missing: List[str] = []
+    chart_rec_path = out_dir / "chart_recommendations.json"
+    if chart_rec_path.exists():
+        try:
+            crec = json.loads(chart_rec_path.read_text(encoding="utf-8"))
+            items = crec.get("charts", []) if isinstance(crec, dict) else (crec if isinstance(crec, list) else [])
+            for ch in items:
+                files = ch.get("files") or {}
+                if files:
+                    for _, relp in files.items():
+                        if not (out_dir / relp).exists():
+                            chart_missing.append(relp)
+                elif ch.get("svg_path") and not (out_dir / ch["svg_path"]).exists():
+                    chart_missing.append(ch["svg_path"])
+        except Exception as exc:
+            chart_missing.append(f"parse_error:{exc}")
+    add_check(
+        "chart_files_exist",
+        len(chart_missing) == 0,
+        "全部登记图表文件均存在" if not chart_missing else f"缺失图表文件: {chart_missing}",
+    )
+
     # 7. SQLite 查询只读审计
     bad_sql: List[str] = []
     for entry in sql_log:

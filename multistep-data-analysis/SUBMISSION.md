@@ -1,41 +1,39 @@
-# SUBMISSION — 科研多步骤数据分析 Skill（`agent-6aefb2fd`）
+# SUBMISSION — 科研多步骤数据分析 Skill v2（`agent-6aefb2fd`）
 
 ## 好任务
 
-真实科研数据分析很少是一步到位的单文件编程题，而是跨多环节的编排链条：**导入与字段对齐（含表格与 SQLite 数据库） → 清洗与异常审计 → 统计分析与前提校验 → 图表选型与可视化 → 数字回填报告与复算核验**。任意一步口径走偏（例如把“未检测”或 `-999` 当真值、静默删掉异常值、不校验正态性与方差齐性就硬套 t 检验/ANOVA、未做多重比较校正、SQLite 误执行写操作、或报告数字与结果表对不上），都会让整份分析失真，迫使科研人员返工重算。
+真实科研数据分析很少是一步到位的单文件编程题，而是跨多环节的编排链条：**导入与字段对齐（含 UTF-16/GBK 表格与多表 SQLite 数据库） → 清洗与异常审计 → 统计分析与前提校验 → 图表选型与多格式导出 → 数字回填报告与复算核验**。任意一步口径走偏（例如把“未检测”或 `-999` 当真值、把整数类别编码当连续变量乱算、静默删掉异常值、不校验正态性与方差齐性就硬套 t 检验/ANOVA、未做多重比较校正、SQLite 误执行写操作、只有无位图预览的图、或报告数字与结果表对不上），都会导致分析失真或返工。
 
-本项目针对上述高频痛点，交付一套 **纯 Python 3 标准库实现（零第三方依赖）、全链路 `step_ledger.jsonl` 留痕、SQLite 强制只读安全隔离、假设前提驱动、报告同源回填并经独立复算核验** 的可复用 Skill。
+本项目交付一套 **纯 Python 3 标准库核心（零强制第三方依赖）、一键 `--auto` 全链路编排、双/多后端 PNG+PDF+SVG 图表导出、SQLite 多表强制只读审计、假设前提驱动、报告同源回填并经独立复算核验** 的可复用 Skill。
 
 ## 好作品
 
-- **目录结构**（全部为 UTF-8 纯文本，无二进制文件与符号链接）：
-  - `SKILL.md`：Agent 入口与五阶段标准工作流，含动态 `SKILL_DIR` 探测、64/900s/16384 预算控制与绝对红线。
-  - `scripts/step_ingest.py`：只读探查 CSV/TSV/TXT 与 SQLite 数据库（SHA256、编码/BOM、字段画像、schema/外键），尽早生成保留原始 `case_id` 和全部 `output_contract` 键的诚实 `partial` `result.json` 骨架。
-  - `scripts/stat_math.py`：纯标准库统计数学库（不完全 Beta/Gamma 特殊函数、描述统计、Jarque-Bera 正态性、Brown-Forsythe Levene 方差齐性、Welch/Student t、Mann-Whitney U、ANOVA/Welch ANOVA、Kruskal-Wallis H、Pearson/Spearman、BH-FDR/Holm 多重校正、OLS 回归与 VIF、列联表卡方/Cramér's V/2x2 Fisher 精确检验）。
-  - `scripts/svg_charts.py`：纯标准库矢量 SVG 图表渲染器（直方图、分组箱线图、散点+OLS 回归线、相关性热力图），显式标注 `n` 与误差/分位数定义。
-  - `scripts/step_pipeline.py`：声明式配置驱动执行引擎，输出 `cleaned_data.csv`、`cleaning_report.json`、`sql_audit.json`、`stats_summary.json`、`chart_recommendations.json`、`figures/*.svg`、`report_claims_index.json`、`analysis_report.md`、`run_manifest.json` 与 `step_ledger.jsonl`。
-  - `scripts/verify_pipeline.py`：独立复算对账核验（输入不可变性、输出 SHA256、行守恒、从原始输入独立重算 `n`/`mean`/`median`/`sd`、报告数字一致性、无 NaN/Inf、SVG 合法性、步骤台账完整性与 `output_contract` 全键检查）。
-  - `scripts/self_test.py`：离线回归自测（合成脏 CSV + 合成 SQLite + 边界用例 + 幂等复跑 + 4 类负向篡改拦截）。
-  - `references/`、`templates/`、`examples/`：配置规范、统计决策规则、图表选型指南、异常处理手册、交付核对清单、可复用模板与明确标注的最小示例。
+- **v2 核心升级**（基于 v1 迭代，全部文件为 UTF-8 纯文本，无二进制文件与符号链接）：
+  1. **真实 PNG + PDF + SVG 双/多后端渲染（`scripts/svg_charts.py`）**：自动按 `matplotlib`（300dpi PNG + 矢量 PDF + SVG，含 CJK 中文字体回退）→ `cairosvg` → `rsvg-convert` → `PIL/Pillow`（原生渲染高清 PNG + PDF + 矢量 SVG）→ `svg_only` 优雅降级，均不可用时在 `result.json` 诚实披露限制。
+  2. **`--auto` 一键多步骤编排模式（`scripts/step_pipeline.py`）**：单条命令串联「schema/UTF-16/BOM 盘点 → 智能角色识别 → 零静默删行清洗 → 多表 SQLite 只读审计 → 全套统计检验与前提校验 → 多格式出图 → 同源报告回填 → `result.json`（保留原 `case_id` 与全部 `output_contract` 字段）→ `verify_pipeline.py` 独立复算」，大幅节省评测 64 次请求预算。
+  3. **智能角色推断（`scripts/step_ingest.py`）**：自动识别并隔离 `identifier`/序号 ID 与低基数整数类别编码（如 `class`/`label`/`species`/`wine_class`），防止把类别编号误作连续变量送进均值/相关/OLS 回归。
+  4. **多表 SQLite 只读盘点**：强制 `mode=ro` URI + `PRAGMA query_only=ON` + SQL 白名单，自动列出全部用户表、视图、行数、外键、字段统计与分组汇总样例，并输出 `multi_table_summary.json`。
+  5. **瘦身 `SKILL.md`**：精简为三步高效率工作流（优先 `--auto`，再按 `task.md` 补充定制 SQL 与解释）。
+- **目录结构**：
+  - `SKILL.md`、`SUBMISSION.md`、`GITHUB_URL.txt`
+  - `scripts/`：`stat_math.py`、`step_ingest.py`、`svg_charts.py`、`step_pipeline.py`、`verify_pipeline.py`、`self_test.py`
+  - `references/`、`templates/`、`examples/`（明确标注为合成示例，非正式测试案例）
 - **适用条件与限制**：
-  - 适用于任何 Python 3.9+ 环境（无需安装 pandas/numpy/scipy/matplotlib），直接支持 CSV/TSV/TXT 与 SQLite 数据库。
-  - 遵循严格零填补与异常保留策略（不静默丢行、不对缺失/哨兵插补）；对于需要 PNG/PDF 预览的场景，若容器已装有可选渲染工具可额外导出。
-  - 不负责复杂因果推断建模、深度学习训练、数据库运维权限治理或出版级排版。
+  - 适用于任何 Python 3.9+ 环境；无任何绘图库时仍可输出高质量矢量 SVG 并诚实标注限制。
+  - 严格零填补、零静默删行；不负责复杂因果推断建模、深度学习训练或出版级版式精修。
 - **快速复跑方式**：
   ```bash
   python3 -B scripts/self_test.py
-  python3 -B scripts/step_ingest.py --input-dir <input_dir> --out work/inspection_report.json --init-result out/result.json
-  python3 -B scripts/step_pipeline.py --spec work/pipeline_spec.json --out-dir out
-  python3 -B scripts/verify_pipeline.py --out-dir out --case-json <input_dir>/case.json --result-json out/result.json
+  python3 -B scripts/step_pipeline.py --auto --input-dir <input_dir> --out-dir <out_dir>
   ```
 
 ## 好效果
 
 - **相比基础 Agent 的新增价值（机制层面）**：
-  1. **全链路步骤台账与零依赖稳定性**：`step_ledger.jsonl` 逐步记录输入/输出 SHA256、行数与耗时；零第三方依赖避免评测容器缺库崩盘。
-  2. **SQLite 强制只读安全审计**：连接层 `mode=ro` + `PRAGMA query_only = ON` + 语句层只读白名单三重防护，自动记录查询结果哈希并拦截写/DDL/多语句拼接。
-  3. **前提校验驱动统计分析**：同步产出参数与非参数检验、效应量、多重比较校正（BH-FDR/Holm）与 OLS 共线性 VIF 诊断，消除“拍脑袋选检验”与假阳性风险。
-  4. **同源报告与独立反向复算**：报告数字由结构化 JSON 回填至 `report_claims_index.json`，再由 `verify_pipeline.py` 从原始输入独立重算 `n`/`mean`/`median`/`sd` 对账。
-- **离线自测验证结果（合成样例，非正式评测基准分数）**：
-  - 本地运行 `python -B scripts/self_test.py` 全部断言通过：覆盖 `stat_math` 精确性、脏 CSV 端到端全链路、SQLite 只读审计与写操作拦截、OLS 共线性 VIF 警告、空表/单行/零方差边界、幂等复跑，以及 4 类负向篡改拦截（篡改报告哈希、篡改统计值、删减 `output_contract` 键、篡改原始输入）。
-  - 正式 3 个科研案例的对照得分与增益以平台官方 DeepSeek Harness 评测结果为准，本文档不虚构任何基准分数。
+  1. **一键 `--auto` + 独立复算闭环**：减少多轮手写胶水脚本造成的口径漂移、路径错误与预算耗尽。
+  2. **多格式可预览图表（PNG + PDF + SVG）**：同时满足机器可读矢量核验与人工/视觉复核预览需求，并校验 PNG/PDF/SVG 文件魔数。
+  3. **防类别编码误算 + 假设前提并列留证**：参数与非参数检验、效应量、BH-FDR/Holm 与 VIF 共线性诊断全部同源产出。
+  4. **SQLite 多表只读安全保障 + 报告数字溯源**：自动盘点全部表结构、拦截写/DDL/多语句拼接，并通过 `report_claims_index.json` 与 `verify_pipeline.py` 反向复算对账。
+- **离线高压回归验证（仅使用临时合成数据，非正式评测基准分数）**：
+  - 本地运行 `python3 -B scripts/self_test.py` 全部通过，覆盖：`stat_math` 精确性、脏 CSV 端到端、`UTF-16-LE` BOM 编码探测、PNG+PDF+SVG 真实导出与魔数校验、1030×9 模拟 Concrete 回归共线性高压测试、150×4 模拟 Iris 字符串类别测试、178×13 模拟 Wine 整数类别编码防误算测试、SQLite 多表只读盘点与写操作拦截、空表/单行/零方差边界、幂等复跑及 4 类负向篡改拦截。
+  - 正式 3 个科研案例的对照得分与增益结论以平台官方 DeepSeek Harness 评测结果为准，本文档不虚构任何未来分数。

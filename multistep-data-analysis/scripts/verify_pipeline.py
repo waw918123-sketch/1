@@ -1,4 +1,4 @@
-"""阶段 6：独立对账核验脚本（纯 Python 3 标准库）。
+"""阶段 6：独立对账核验脚本 v2（纯 Python 3 标准库）。
 
 从原始输入文件/SQLite 只读重算关键指标，反向校验：
 1. 输入文件未被篡改（SHA256 与 run_manifest.json 一致）
@@ -6,8 +6,8 @@
 3. 行守恒（输入行数 == 清洗输出行数，零静默丢行）
 4. 核心统计量独立复算（n / mean / median / sd）与 stats_summary.json 对账一致
 5. analysis_report.md 中关键指标与结构化 JSON（report_claims_index.json）一致
-6. 无 NaN / Infinity 脏值泄漏
-7. 所有 SVG 图表文件非空且包含合法 <svg> / </svg>
+6. 无 NaN / Infinity 脏值泄漏（含 multi_table_summary.json / sql_audit.json 若存在）
+7. 所有图表文件（SVG / PNG / PDF）真实存在、非空且魔数有效
 8. step_ledger.jsonl 合法且记录完整
 9. 若提供 case.json 与 result.json，核验原始 case_id 与全部 output_contract 键齐全
 """
@@ -46,6 +46,26 @@ def _has_nan_inf(obj: Any) -> bool:
     if isinstance(obj, list):
         return any(_has_nan_inf(v) for v in obj)
     return False
+
+
+def _validate_chart_file(path: Path, fmt: str) -> str | None:
+    if not path.exists():
+        return f"missing:{path.name}"
+    if path.stat().st_size == 0:
+        return f"empty:{path.name}"
+    if fmt == "svg":
+        txt = path.read_text(encoding="utf-8", errors="replace")
+        if "<svg" not in txt or "</svg>" not in txt or "nan" in txt.lower():
+            return f"invalid_svg:{path.name}"
+    elif fmt == "png":
+        head = path.read_bytes()[:8]
+        if head != b"\x89PNG\r\n\x1a\n":
+            return f"invalid_png_magic:{path.name}"
+    elif fmt == "pdf":
+        head = path.read_bytes()[:5]
+        if head != b"%PDF-":
+            return f"invalid_pdf_magic:{path.name}"
+    return None
 
 
 def verify_output(
@@ -153,24 +173,27 @@ def verify_output(
 
     # 6. 无 NaN / Infinity
     bad_json = []
-    for name, obj in (("cleaning", cleaning), ("stats", stats), ("charts", charts)):
+    json_targets: list[tuple[str, Any]] = [("cleaning", cleaning), ("stats", stats), ("charts", charts)]
+    for opt_name in ("sql_audit.json", "multi_table_summary.json"):
+        op = out_dir / opt_name
+        if op.exists():
+            json_targets.append((opt_name, json.loads(op.read_text(encoding="utf-8"))))
+    for name, obj in json_targets:
         if _has_nan_inf(obj):
             bad_json.append(name)
     record("no_nan_or_inf", not bad_json, {"files_with_non_finite": bad_json})
 
-    # 7. SVG 图表有效性
-    bad_svgs: list[str] = []
+    # 7. 图表有效性（SVG / PNG / PDF 全格式魔数校验）
+    bad_charts: list[str] = []
     for ch in charts.get("charts", []):
         if ch.get("skipped"):
             continue
-        p = Path(ch["path"])
-        if not p.exists():
-            bad_svgs.append(f"missing:{p.name}")
-            continue
-        txt = p.read_text(encoding="utf-8", errors="replace")
-        if "<svg" not in txt or "</svg>" not in txt or "nan" in txt.lower():
-            bad_svgs.append(f"invalid:{p.name}")
-    record("svg_charts_valid", not bad_svgs, {"bad_svgs": bad_svgs})
+        files_map = ch.get("files") or {"svg": ch["path"]}
+        for fmt, fp in files_map.items():
+            err = _validate_chart_file(Path(fp), fmt)
+            if err:
+                bad_charts.append(err)
+    record("charts_valid_all_formats", not bad_charts, {"bad_charts": bad_charts, "formats_exported": charts.get("formats_exported")})
 
     # 8. step_ledger.jsonl 完整性
     ledger_path = out_dir / "step_ledger.jsonl"
@@ -208,7 +231,7 @@ def verify_output(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="科研多步骤数据分析独立核验脚本")
+    parser = argparse.ArgumentParser(description="科研多步骤数据分析独立核验脚本 v2")
     parser.add_argument("--out-dir", required=True, help="输出目录（如 /app/output）")
     parser.add_argument("--case-json", default=None, help="可选：/input/case.json 路径")
     parser.add_argument("--result-json", default=None, help="可选：/app/output/result.json 路径")

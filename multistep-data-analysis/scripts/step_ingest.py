@@ -1,4 +1,4 @@
-"""阶段 1：只读输入探查、SQLite 只读 schema 盘点与 result.json 骨架初始化。
+"""阶段 1：只读输入探查、UTF-16/多编码探测、SQLite 多表只读盘点、字段角色推断与骨架初始化。
 
 纯 Python 3 标准库实现（零第三方依赖），绝不修改输入目录任何文件。
 支持 CSV / TSV / TXT / JSON 以及 SQLite（.db/.sqlite/.sqlite3）。
@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -24,10 +25,20 @@ MISSING_TOKENS = {
 }
 CENSORED_TOKENS = {"<lod", "<loq", "bdl", "blq", "below detection"}
 SENTINEL_NUM_STRS = {"-999", "-9999", "99999", "-999.0", "-9999.0"}
-ENCODINGS_TO_TRY = ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1")
+ENCODINGS_TO_TRY = ("utf-8-sig", "utf-8", "utf-16", "utf-16-le", "utf-16-be", "gb18030", "gbk", "latin-1")
 TABULAR_EXTS = {".csv", ".tsv", ".txt"}
 SQLITE_EXTS = {".db", ".sqlite", ".sqlite3"}
-OPTIONAL_LIBS = ("pandas", "numpy", "scipy", "matplotlib", "openpyxl", "pdfplumber", "statsmodels")
+OPTIONAL_LIBS = ("pandas", "numpy", "scipy", "matplotlib", "PIL", "cairosvg", "openpyxl", "pdfplumber", "statsmodels")
+
+ID_NAME_RE = re.compile(r"(^|_)(id|idx|index|row_?id|sample_?id|record_?id|seq|serial|uid|uuid|key|编号|序号)$", re.I)
+GROUP_NAME_RE = re.compile(
+    r"(^|_)(class|classes|label|labels|group|grp|species|cultivar|variety|category|cat|type|grade|cohort|batch|arm|treatment|treat|strata|status|flag|target_?class|wine_?class|分组|类别|标签|品类|品种)$",
+    re.I,
+)
+TARGET_NAME_RE = re.compile(
+    r"(strength|compressive|target|response|yield|score|outcome|price|cost|rate|loss|error|property|conc|concentration|pressure|temp|output|预测|目标|强度|响应|得分)",
+    re.I,
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -49,16 +60,45 @@ def open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _looks_utf16_no_bom(raw: bytes) -> str | None:
+    """启发式探测无 BOM 的 UTF-16LE / UTF-16BE（常见于 Excel 导出）。"""
+    sample = raw[:400]
+    if len(sample) < 4 or len(sample) % 2 != 0:
+        return None
+    even_nul = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+    odd_nul = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+    pairs = len(sample) // 2
+    if odd_nul >= pairs * 0.4 and even_nul <= pairs * 0.05:
+        return "utf-16-le"
+    if even_nul >= pairs * 0.4 and odd_nul <= pairs * 0.05:
+        return "utf-16-be"
+    return None
+
+
 def decode_bytes(raw: bytes) -> dict[str, Any]:
     bom = None
+    candidates: list[str] = []
     if raw.startswith(b"\xef\xbb\xbf"):
         bom = "utf-8-sig"
+        candidates.append("utf-8-sig")
+    elif raw.startswith(b"\xff\xfe\x00\x00"):
+        bom = "utf-32-le"
+        candidates.append("utf-32")
+    elif raw.startswith(b"\x00\x00\xfe\xff"):
+        bom = "utf-32-be"
+        candidates.append("utf-32")
     elif raw.startswith(b"\xff\xfe"):
         bom = "utf-16-le"
+        candidates.append("utf-16")
     elif raw.startswith(b"\xfe\xff"):
         bom = "utf-16-be"
+        candidates.append("utf-16")
+    else:
+        guessed_u16 = _looks_utf16_no_bom(raw)
+        if guessed_u16:
+            candidates.append(guessed_u16)
 
-    candidates = ([bom] if bom else []) + list(ENCODINGS_TO_TRY)
+    candidates.extend(ENCODINGS_TO_TRY)
     seen: set[str] = set()
     for enc in candidates:
         if enc in seen:
@@ -66,6 +106,8 @@ def decode_bytes(raw: bytes) -> dict[str, Any]:
         seen.add(enc)
         try:
             text = raw.decode(enc)
+            if "\x00" in text and enc in ("utf-8", "utf-8-sig", "latin-1"):
+                continue
             return {
                 "encoding": enc,
                 "bom_detected": bom,
@@ -117,6 +159,143 @@ def classify_value_token(raw: str) -> str:
         return "numeric"
     except ValueError:
         return "text"
+
+
+def _is_integer_like_series(values: list[str]) -> bool:
+    if not values:
+        return False
+    for v in values:
+        sv = v.strip()
+        try:
+            fv = float(sv)
+            if not fv.is_integer():
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def infer_column_roles(headers: list[str], rows: list[list[str]], sentinel_set: set[str] | None = None) -> dict[str, Any]:
+    """通用、领域无关的字段角色推断（严防把 ID 或整数类别编码当连续变量乱算）。"""
+    sents = sentinel_set if sentinel_set is not None else (MISSING_TOKENS | CENSORED_TOKENS | SENTINEL_NUM_STRS)
+    n_rows = len(rows)
+    identifiers: list[str] = []
+    group_candidates: list[tuple[int, str, int]] = []  # (priority, col, n_unique)
+    categorical_cols: list[str] = []
+    numeric_cols: list[str] = []
+    date_or_text: list[str] = []
+    col_reasons: dict[str, str] = {}
+
+    for ci, col in enumerate(headers):
+        raw_vals = [r[ci].strip() if ci < len(r) else "" for r in rows]
+        valid = [
+            v for v in raw_vals
+            if v.lower() not in sents and not (v.startswith(("<", ">", "≤", "≥")) and any(c.isdigit() for c in v))
+        ]
+        if not valid:
+            date_or_text.append(col)
+            col_reasons[col] = "all_missing"
+            continue
+
+        uniq_map: dict[str, int] = {}
+        num_ok = 0
+        text_cnt = 0
+        for v in valid:
+            uniq_map[v] = uniq_map.get(v, 0) + 1
+            try:
+                fv = float(v.replace(",", "")) if ("," in v and v.count(".") <= 1 and len(v.split(",")[-1]) == 3) else float(v)
+                if fv == fv and fv not in (float("inf"), float("-inf")):
+                    num_ok += 1
+                else:
+                    text_cnt += 1
+            except ValueError:
+                text_cnt += 1
+
+        n_valid = len(valid)
+        n_uniq = len(uniq_map)
+        min_grp_cnt = min(uniq_map.values()) if uniq_map else 0
+        all_numeric = (num_ok == n_valid and text_cnt == 0)
+        all_int = all_numeric and _is_integer_like_series(valid)
+        is_id_name = bool(ID_NAME_RE.search(col))
+        is_grp_name = bool(GROUP_NAME_RE.search(col))
+
+        # 1. 标识符判断（优先于数值）
+        if is_id_name and (n_uniq >= max(2, int(n_valid * 0.9)) or not all_numeric):
+            identifiers.append(col)
+            col_reasons[col] = "identifier_name_and_high_cardinality"
+            continue
+        if n_rows >= 10 and all_int and n_uniq == n_valid:
+            # 严格等差步长为 1 的完整递增序号列视为 ID
+            try:
+                iv = [int(round(float(x))) for x in valid]
+                if all(iv[k] - iv[k - 1] == 1 for k in range(1, len(iv))):
+                    identifiers.append(col)
+                    col_reasons[col] = "sequential_integer_id"
+                    continue
+            except ValueError:
+                pass
+        if not all_numeric and n_rows >= 10 and n_uniq >= int(n_valid * 0.95):
+            identifiers.append(col)
+            col_reasons[col] = "high_cardinality_text_id"
+            continue
+
+        # 2. 低基数分组 / 类别编码判断（防止把 1/2/3 类标签当连续特征！）
+        if 2 <= n_uniq <= 12 and min_grp_cnt >= 2:
+            if not all_numeric:
+                categorical_cols.append(col)
+                prio = 3 if is_grp_name else 2
+                group_candidates.append((prio, col, n_uniq))
+                col_reasons[col] = "low_cardinality_categorical"
+                continue
+            if all_int and is_grp_name:
+                categorical_cols.append(col)
+                group_candidates.append((3, col, n_uniq))
+                col_reasons[col] = "integer_encoded_group_by_name"
+                continue
+
+        # 3. 连续数值列
+        if all_numeric or (num_ok > 0 and text_cnt == 0):
+            numeric_cols.append(col)
+            col_reasons[col] = "continuous_numeric"
+        elif 2 <= n_uniq <= 20:
+            categorical_cols.append(col)
+            col_reasons[col] = "categorical_fallback"
+        else:
+            date_or_text.append(col)
+            col_reasons[col] = "text_or_mixed"
+
+    # 选主分组列
+    group_candidates.sort(key=lambda x: (-x[0], x[2], x[1]))
+    group_col = group_candidates[0][1] if group_candidates else None
+
+    # 选回归目标列：优先命名匹配，否则仅在没有明显分类任务或连续列>=3时选最后一个连续数值列
+    target_col = None
+    target_named = [c for c in numeric_cols if TARGET_NAME_RE.search(c)]
+    if target_named:
+        target_col = target_named[-1]
+    elif numeric_cols and (group_col is None or len(numeric_cols) >= 3):
+        target_col = numeric_cols[-1]
+
+    feature_cols = [c for c in numeric_cols if c != target_col]
+
+    # 列联表候选（最多取 2 对低基数类别列）
+    cat_pairs: list[list[str]] = []
+    for i in range(len(categorical_cols)):
+        for j in range(i + 1, len(categorical_cols)):
+            if len(cat_pairs) < 2:
+                cat_pairs.append([categorical_cols[i], categorical_cols[j]])
+
+    return {
+        "identifiers": identifiers,
+        "group_column": group_col,
+        "categorical_columns": categorical_cols,
+        "numeric_columns": numeric_cols,
+        "target_column": target_col,
+        "feature_columns": feature_cols,
+        "categorical_pairs": cat_pairs,
+        "other_columns": date_or_text,
+        "role_reasons": col_reasons,
+    }
 
 
 def profile_columns(headers: list[str], rows: list[list[str]]) -> list[dict[str, Any]]:
@@ -181,6 +360,7 @@ def inspect_tabular(path: Path) -> dict[str, Any]:
             "row_count": 0,
             "headers": [],
             "columns": [],
+            "inferred_roles": {},
             "ragged_row_count": 0,
             "exact_duplicate_rows": 0,
             "warnings": ["empty_file"] + ([dec["warning"]] if dec["warning"] else []),
@@ -217,6 +397,7 @@ def inspect_tabular(path: Path) -> dict[str, Any]:
         "row_count": len(data_rows),
         "headers": headers,
         "columns": profile_columns(headers, data_rows),
+        "inferred_roles": infer_column_roles(headers, data_rows),
         "ragged_row_count": ragged,
         "exact_duplicate_rows": dup_rows,
         "warnings": warnings,
@@ -232,6 +413,7 @@ def inspect_sqlite(path: Path, sample_limit: int = 2000) -> dict[str, Any]:
         "sha256": sha256_file(path),
         "tables": [],
         "views": [],
+        "recommended_primary_table": None,
         "warnings": [],
     }
     try:
@@ -240,8 +422,11 @@ def inspect_sqlite(path: Path, sample_limit: int = 2000) -> dict[str, Any]:
         info["warnings"].append(f"sqlite_open_failed:{type(exc).__name__}:{exc}")
         return info
     try:
-        cur = conn.execute("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name")
+        cur = conn.execute(
+            "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
         objects = cur.fetchall()
+        best_score = (-1, -1)
         for obj in objects:
             name, obj_type, ddl = obj["name"], obj["type"], obj["sql"]
             if obj_type == "view":
@@ -250,15 +435,16 @@ def inspect_sqlite(path: Path, sample_limit: int = 2000) -> dict[str, Any]:
             safe_name = name.replace('"', '""')
             col_rows = conn.execute(f'PRAGMA table_info("{safe_name}")').fetchall()
             fk_rows = conn.execute(f'PRAGMA foreign_key_list("{safe_name}")').fetchall()
-            cnt = conn.execute(f'SELECT COUNT(*) FROM "{safe_name}"').fetchone()[0]
+            cnt = int(conn.execute(f'SELECT COUNT(*) FROM "{safe_name}"').fetchone()[0])
             headers = [c["name"] for c in col_rows]
             sample_rows = [
                 ["" if v is None else str(v) for v in r]
                 for r in conn.execute(f'SELECT * FROM "{safe_name}" LIMIT ?', (sample_limit,)).fetchall()
             ]
+            roles = infer_column_roles(headers, sample_rows)
             info["tables"].append({
                 "name": name,
-                "row_count": int(cnt),
+                "row_count": cnt,
                 "headers": headers,
                 "declared_schema": [
                     {"cid": c["cid"], "name": c["name"], "type": c["type"], "notnull": bool(c["notnull"]), "pk": int(c["pk"])}
@@ -267,7 +453,14 @@ def inspect_sqlite(path: Path, sample_limit: int = 2000) -> dict[str, Any]:
                 "foreign_keys": [dict(fk) for fk in fk_rows],
                 "columns_profiled_from_rows": len(sample_rows),
                 "columns": profile_columns(headers, sample_rows),
+                "inferred_roles": roles,
             })
+            # 优先选含数值列且行数最多、非字典/元数据表作为主分析表
+            is_meta = 0 if re.search(r"(meta|dict|schema|lookup|legend|info|readme)", name, re.I) else 1
+            score = (is_meta if roles["numeric_columns"] else -1, cnt)
+            if score > best_score:
+                best_score = score
+                info["recommended_primary_table"] = name
             if cnt > sample_limit:
                 info["warnings"].append(f"table_{name}_profiled_first_{sample_limit}_of_{cnt}")
     except Exception as exc:
@@ -311,6 +504,7 @@ def inspect_directory(input_dir: Path) -> dict[str, Any]:
                     "case_json_sha256": sha256_file(p),
                     "case_id": data.get("case_id"),
                     "output_contract_keys": extract_contract_keys(data.get("output_contract")),
+                    "output_contract_raw": data.get("output_contract"),
                     "top_keys": sorted(data.keys()),
                 }
                 files_info.append({"kind": "case_json", "rel_path": rel, "path": str(p), "sha256": case_meta["case_json_sha256"], "size_bytes": p.stat().st_size})
@@ -339,7 +533,7 @@ def inspect_directory(input_dir: Path) -> dict[str, Any]:
 
     available_libs = {lib: (importlib.util.find_spec(lib) is not None) for lib in OPTIONAL_LIBS}
     return {
-        "schema_version": "multistep-data-analysis/inspection/v1",
+        "schema_version": "multistep-data-analysis/inspection/v2",
         "input_dir": str(input_dir),
         "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
         "case": case_meta,

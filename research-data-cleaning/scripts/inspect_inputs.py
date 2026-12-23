@@ -63,10 +63,14 @@ MISSING_TOKENS = {
     "sentinel_numeric": {"-999", "-999.0", "-999.00", "-9999", "-9999.0", "-99999", "-99", "-99.0", "-888", "-777", "9999", "9999.0", "99999", "999999", "-999999"},
 }
 
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 INVISIBLE_CHARS_RE = re.compile(r"[\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u2060\u3000\ufeff]")
 UNICODE_MINUS_CHARS = ("\u2212", "\u2013", "\u2014", "\uff0d")
 INEQUALITY_RE = re.compile(r"^(<=|>=|≤|≥|<|>|＜|＞)\s*([+\-−]?\d[\d,.\s]*(?:[eE][+\-]?\d+)?)\s*(.*)$")
 UNCERTAINTY_RE = re.compile(r"^([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*(?:±|\+/-|\+-)\s*(\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*(.*)$")
+INTERVAL_BRACKET_RE = re.compile(r"^\[\s*([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*[,;，；]\s*([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*\]\s*(.*)$")
+RANGE_DASH_RE = re.compile(r"^([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*(?:–|—|to|TO|~|～|-(?=\s*[+\-−]?\d))\s*([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*(.*)$")
+MEAN_SD_PAREN_RE = re.compile(r"^([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*\(\s*(\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*\)\s*(.*)$")
 SCI_UNICODE_RE = re.compile(r"^([+\-−]?\d+(?:[.,]\d+)?)\s*[×xX*]\s*10\^?([+\-−]?\d+)\s*(.*)$")
 EMBEDDED_UNIT_RE = re.compile(r"^([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*([a-zA-Zµμ°%‰/²³^·\-][a-zA-Z0-9µμ°%‰/²³^·\-_]*)$")
 PAREN_NEG_RE = re.compile(r"^\(\s*(\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*\)$")
@@ -103,8 +107,36 @@ def count_mojibake_hits(text: str) -> int:
     return sum(len(p.findall(sample)) for p in MOJIBAKE_PATTERNS)
 
 
+def detect_utf16_no_bom(raw: bytes) -> tuple[str | None, float, float]:
+    """基于偶/奇字节 NUL 比例启发式识别无 BOM 的 UTF-16LE / UTF-16BE。"""
+    sample = raw[:4000]
+    if len(sample) < 4 or len(raw) % 2 != 0:
+        return None, 0.0, 0.0
+    pairs = len(sample) // 2
+    even_zeros = sum(1 for i in range(0, pairs * 2, 2) if sample[i] == 0) / pairs
+    odd_zeros = sum(1 for i in range(1, pairs * 2, 2) if sample[i] == 0) / pairs
+    if odd_zeros >= 0.25 and even_zeros <= 0.05:
+        return "utf-16-le", even_zeros, odd_zeros
+    if even_zeros >= 0.25 and odd_zeros <= 0.05:
+        return "utf-16-be", even_zeros, odd_zeros
+    return None, even_zeros, odd_zeros
+
+
+def build_post_decode_audit(text: str, even_z: float, odd_z: float, hint: str | None) -> dict[str, Any]:
+    return {
+        "null_byte_ratio_even": round(even_z, 4),
+        "null_byte_ratio_odd": round(odd_z, 4),
+        "utf16_no_bom_hint": hint,
+        "control_chars": len(CONTROL_CHAR_RE.findall(text)),
+        "invisible_or_nbsp_chars": len(INVISIBLE_CHARS_RE.findall(text)),
+        "fullwidth_chars": sum(1 for ch in text if "\uff01" <= ch <= "\uff5e"),
+        "replacement_chars": text.count("\ufffd"),
+        "mojibake_hits": count_mojibake_hits(text),
+    }
+
+
 def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
-    """尝试严格解码并给出编码判定、BOM 与乱码线索。"""
+    """尝试严格解码并给出编码判定、BOM、无 BOM UTF-16 启发式与解码后审计。"""
     bom = None
     if raw.startswith(b"\xef\xbb\xbf"):
         bom = "UTF-8-BOM"
@@ -117,6 +149,8 @@ def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
     elif raw.startswith(b"\xfe\xff"):
         bom = "UTF-16-BE-BOM"
 
+    utf16_hint, even_z, odd_z = detect_utf16_no_bom(raw) if bom is None else (None, 0.0, 0.0)
+
     if not raw:
         return {
             "encoding": "utf-8",
@@ -125,41 +159,48 @@ def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
             "strict": True,
             "mojibake_hits": 0,
             "replacement_chars": 0,
+            "post_decode_audit": build_post_decode_audit("", 0.0, 0.0, None),
             "warnings": ["empty_file"],
         }
 
     candidates = []
-    ordered_encodings = CANDIDATE_ENCODINGS[:]
+    ordered_encodings = ["utf-8-sig", "utf-8", "utf-16-le", "utf-16-be", "gb18030", "gbk", "big5", "cp1252", "latin-1"]
     if bom == "UTF-8-BOM":
         ordered_encodings = ["utf-8-sig"] + [e for e in ordered_encodings if e != "utf-8-sig"]
     elif bom in ("UTF-16-LE-BOM", "UTF-16-BE-BOM"):
         ordered_encodings = ["utf-16"] + [e for e in ordered_encodings if e != "utf-16"]
+    elif utf16_hint:
+        ordered_encodings = [utf16_hint] + [e for e in ordered_encodings if e != utf16_hint]
 
     for enc in ordered_encodings:
         try:
             text = raw.decode(enc, errors="strict")
         except (UnicodeDecodeError, LookupError):
             continue
-        # 过滤掉纯 ASCII 被误判为 utf-16 等异常结果
-        if enc == "utf-16" and bom is None and "\x00" not in raw[:200].decode("latin-1"):
+        if enc in ("utf-16-le", "utf-16-be") and bom is None and utf16_hint != enc:
             continue
-        ctrl_count = sum(1 for ch in text[:20000] if ord(ch) < 32 and ch not in "\t\r\n")
-        if ctrl_count > max(2, len(text[:20000]) * 0.01):
+        if enc == "utf-16" and bom is None and utf16_hint is None:
+            continue
+        sample = text[:20000]
+        ctrl_count = len(CONTROL_CHAR_RE.findall(sample))
+        # 允许少量注入的单字符控制故障（如数据清洗场景），仅在严重失配时排除编码
+        if ctrl_count > max(12, len(sample) * 0.02):
             continue
         moji = count_mojibake_hits(text)
         repl = text.count("\ufffd")
-        # 优先 utf-8(-sig)，其次 CJK 兼容编码，避免 latin-1 抢占
         pref_penalty = {
             "utf-8-sig": 0 if bom == "UTF-8-BOM" else 0.1,
             "utf-8": 0.05,
-            "utf-16": 0.2 if bom else 3.0,
+            "utf-16": 0.02 if bom else 3.0,
+            "utf-16-le": 0.15 if utf16_hint == "utf-16-le" else 3.5,
+            "utf-16-be": 0.15 if utf16_hint == "utf-16-be" else 3.5,
             "gb18030": 1.0,
             "gbk": 1.1,
             "big5": 1.3,
             "cp1252": 2.0,
             "latin-1": 4.0,
         }.get(enc, 5.0)
-        score = moji * 10 + repl * 20 + ctrl_count * 5 + pref_penalty
+        score = moji * 10 + repl * 20 + ctrl_count * 2 + pref_penalty
         candidates.append((score, enc, text, moji, repl))
 
     warnings: list[str] = []
@@ -168,10 +209,19 @@ def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
         _, enc, text, moji, repl = candidates[0]
         if enc == "utf-8-sig" and bom != "UTF-8-BOM":
             enc = "utf-8"
+        if enc == "utf-16" and bom == "UTF-16-LE-BOM":
+            enc = "utf-16-le-bom"
+        elif enc == "utf-16" and bom == "UTF-16-BE-BOM":
+            enc = "utf-16-be-bom"
+        audit = build_post_decode_audit(text, even_z, odd_z, utf16_hint)
+        if utf16_hint and enc in ("utf-16-le", "utf-16-be"):
+            warnings.append(f"utf16_no_bom_detected={enc}")
         if moji > 0:
             warnings.append(f"suspected_mojibake_hits={moji}")
         if repl > 0:
             warnings.append(f"replacement_chars={repl}")
+        if audit["control_chars"] > 0:
+            warnings.append(f"control_chars_detected={audit['control_chars']}")
         if bom:
             warnings.append(f"bom_detected={bom}")
         return {
@@ -181,12 +231,14 @@ def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
             "strict": True,
             "mojibake_hits": moji,
             "replacement_chars": repl,
+            "post_decode_audit": audit,
             "warnings": warnings,
         }
 
     # 所有严格解码都失败时，以 replace 方式降级并明确报警
     text = raw.decode("utf-8", errors="replace")
     repl = text.count("\ufffd")
+    audit = build_post_decode_audit(text, even_z, odd_z, utf16_hint)
     warnings.append("strict_decode_failed_fallback_utf8_replace")
     warnings.append(f"replacement_chars={repl}")
     return {
@@ -194,8 +246,9 @@ def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
         "bom": bom,
         "text": text,
         "strict": False,
-        "mojibake_hits": count_mojibake_hits(text),
+        "mojibake_hits": audit["mojibake_hits"],
         "replacement_chars": repl,
+        "post_decode_audit": audit,
         "warnings": warnings,
     }
 
@@ -267,6 +320,8 @@ def inspect_cell_value(raw: str) -> dict[str, Any]:
     flags: list[str] = []
     if raw != raw.strip():
         flags.append("leading_trailing_ws")
+    if CONTROL_CHAR_RE.search(raw):
+        flags.append("control_chars")
     if INVISIBLE_CHARS_RE.search(raw):
         flags.append("invisible_or_nbsp")
     if any(ch in raw for ch in UNICODE_MINUS_CHARS):
@@ -280,6 +335,7 @@ def inspect_cell_value(raw: str) -> dict[str, Any]:
 
     # 归一化副本仅用于探测格式，不修改原始值
     probe = unicodedata.normalize("NFKC", raw).strip()
+    probe = CONTROL_CHAR_RE.sub("", probe)
     probe = INVISIBLE_CHARS_RE.sub("", probe)
     for ch in UNICODE_MINUS_CHARS:
         probe = probe.replace(ch, "-")
@@ -297,6 +353,25 @@ def inspect_cell_value(raw: str) -> dict[str, Any]:
     if m_unc:
         flags.append("value_with_uncertainty")
         return {"kind": "uncertainty_expr", "flags": flags, "numeric": None}
+
+    m_iv = INTERVAL_BRACKET_RE.match(probe)
+    if m_iv:
+        flags.append("interval_bracket")
+        return {"kind": "interval_expr", "flags": flags, "numeric": None}
+
+    m_msd = MEAN_SD_PAREN_RE.match(probe)
+    if m_msd:
+        flags.append("mean_sd_paren")
+        return {"kind": "mean_sd_expr", "flags": flags, "numeric": None}
+
+    for dname, pat in DATE_PATTERNS.items():
+        if pat.match(probe):
+            return {"kind": f"date:{dname}", "flags": flags, "numeric": None}
+
+    m_rng = RANGE_DASH_RE.match(probe)
+    if m_rng:
+        flags.append("range_expr")
+        return {"kind": "range_expr", "flags": flags, "numeric": None}
 
     m_sci = SCI_UNICODE_RE.match(probe)
     if m_sci:
@@ -326,7 +401,7 @@ def inspect_cell_value(raw: str) -> dict[str, Any]:
             d = Decimal(probe)
             if d == 0:
                 return {"kind": "true_zero", "flags": flags, "numeric": d}
-            kind = "numeric_dirty" if any(f in flags for f in ("unicode_minus", "fullwidth_chars", "invisible_or_nbsp", "leading_trailing_ws")) else "numeric_clean"
+            kind = "numeric_dirty" if any(f in flags for f in ("control_chars", "unicode_minus", "fullwidth_chars", "invisible_or_nbsp", "leading_trailing_ws")) else "numeric_clean"
             return {"kind": kind, "flags": flags, "numeric": d}
         except InvalidOperation:
             pass
@@ -334,11 +409,12 @@ def inspect_cell_value(raw: str) -> dict[str, Any]:
     m_unit = EMBEDDED_UNIT_RE.match(probe)
     if m_unit:
         flags.append("embedded_unit")
+        try:
+            if Decimal(m_unit.group(1).replace(",", "")) == 0:
+                return {"kind": "true_zero_with_unit", "flags": flags, "numeric": Decimal("0")}
+        except InvalidOperation:
+            pass
         return {"kind": "numeric_with_unit", "flags": flags, "numeric": None}
-
-    for dname, pat in DATE_PATTERNS.items():
-        if pat.match(probe):
-            return {"kind": f"date:{dname}", "flags": flags, "numeric": None}
 
     return {"kind": "text", "flags": flags, "numeric": None}
 
@@ -512,6 +588,7 @@ def inspect_table_file(path: Path, max_sample_values: int = 6) -> dict[str, Any]
         "status": "ok" if not ragged_rows and dec["strict"] else "ok_with_warnings",
         "encoding": dec["encoding"],
         "bom": dec["bom"],
+        "post_decode_audit": dec.get("post_decode_audit", {}),
         "line_endings": line_endings,
         "delimiter": delimiter,
         "delimiter_repr": repr(delimiter),

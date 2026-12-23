@@ -31,8 +31,12 @@
   - `nullify`：仅在工单明确要求将物理不可能值置空时使用（保留 `__raw` 原值）
   - `quarantine_row`：移入 `quarantine_rows.csv` 待复核
   - `cap`：按上下限盖帽并记录原值与依据（仅在工单明确允许时启用）
-- **单位换算原则**：
-  - 仅使用字典/工单明确给出的换算系数（如 `g/L->mg/L: "1000"`，`μg/mL->mg/L: "1"`，`ng/mL->mg/L: "0.001"`）。
-  - 单位不明或缺失（如 `ppm` 未注明质量/体积基准）且 `unit_conversion_strict: true` 时，自动隔离并报错，禁止猜测。
+- **单位换算原则（线性 / 仿射 / 非线性阻断）**：
+  - 线性系数：`"g/L->mg/L": "1000"`，`"μg/mL->mg/L": "1"`，`"ng/mL->mg/L": "0.001"`。
+  - 仿射规则（偏移量仅作用于均值/区间端点，不作用于 SD/误差；负比例自动反转端点）：`"C->K": {"scale": "1", "offset": "273.15"}`。
+  - 非线性阻断：`"pH->H+": {"nonlinear": true, "note": "对数尺度禁止仿射转换"}`（拒绝盲转并标记 `non_affine_blocked`）。
+  - 单位不明或缺失（如 `ppm` 未注明基准）且 `unit_conversion_strict: true` 时，自动隔离并报错，禁止猜测。
+- **`--auto` 一键模式**：`python3 scripts/clean_pipeline.py --auto --input-dir /input --work-dir /app/work --out-dir /app/output`，自动探测、生成 `rules.json` 草案、清洗、生成 `result.json`（保留原 `case_id` 与全部 `output_contract` 字段）并执行 `verify_consistency.py`。
+- **顺序无关去重**：`deduplication.order_invariant` 默认 `true`，按主键字典序和规范化行签名确定代表行，冲突组写入确定性 `group_id` 与逐列 `column_diffs`。
 - **日期格式**：
   - `ambiguous_slash_order` 默认 `"error"`：遇到 `03/04/2024` 且字典/工单未声明 DMY/MDY 顺序时，拒绝猜测并标为 `date_ambiguous`。

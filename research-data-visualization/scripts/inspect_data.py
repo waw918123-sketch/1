@@ -85,20 +85,48 @@ def _best_corr_pairs(rows: List[Dict[str, Any]], num_names: List[str], target: O
 
 
 def _rank_anova_features(rows: List[Dict[str, Any]], cat_col: str, num_names: List[str]) -> List[Tuple[str, float]]:
-    """按单因素 ANOVA F 值排序数值特征，优先展示组间区分度最强的变量。"""
+    """按单因素 ANOVA F 值排序数值特征，优先展示组间区分度最强的变量（忽略 NULL/空分组，绝不伪造 'None' 组）。"""
     ranked: List[Tuple[str, float]] = []
     for name in num_names:
         grouped: Dict[str, List[float]] = {}
         for r in rows:
-            g = str(r.get(cat_col, "")).strip()
+            raw_g = r.get(cat_col)
+            if vc.is_missing_group_value(raw_g):
+                continue
+            g = str(raw_g).strip()
             k, v = vc.classify_value(r.get(name))
-            if g and k in ("numeric", "true_zero") and v is not None:
+            if k in ("numeric", "true_zero") and v is not None:
                 grouped.setdefault(g, []).append(v)
         res = vc.one_way_anova(list(grouped.values()))
         score = float(res["f"]) if res.get("valid") else -1.0
         ranked.append((name, score))
     ranked.sort(key=lambda t: t[1], reverse=True)
     return ranked
+
+
+def detect_ambiguities(columns_profile: List[Dict[str, Any]], rows: List[Dict[str, Any]]) -> List[str]:
+    """显式披露多候选目标/多分组/宽表重复测量形态等歧义，防止静默盲猜。"""
+    import re
+    amb: List[str] = []
+    numeric_cols = [c["name"] for c in columns_profile if c["kind"] == "numeric"]
+    cat_cols = [c["name"] for c in columns_profile if c["kind"] in ("categorical", "numeric_categorical") and 2 <= c["unique_count"] <= 8]
+    if len(cat_cols) > 1:
+        amb.append(f"存在多个候选分组列 {cat_cols}，需对照 task.md 显式确认主分组列。")
+    hint_targets = [n for n in numeric_cols if any(h in n.lower() for h in TARGET_NAME_HINTS)]
+    if len(numeric_cols) >= 3 and len(hint_targets) == 0:
+        amb.append(f"存在 {len(numeric_cols)} 个数值列且无显式目标列名关键词，X/Y 选择可能存在歧义；建议核对 task.md 后在 viz_spec.json 明确指定。")
+    elif len(hint_targets) > 1:
+        amb.append(f"存在多个疑似目标列 {hint_targets}，需核对 task.md 确认因变量。")
+    # 宽表检测：3+ 列呈 prefix+数字 模式（如 day_1, day_2, day_3 或 2020, 2021, 2022）
+    wide_groups: Dict[str, List[str]] = {}
+    for n in numeric_cols:
+        m = re.match(r"^([A-Za-z\u4e00-\u9fff_]*?)(\d+)$", n)
+        if m:
+            wide_groups.setdefault(m.group(1) or "<year_or_num>", []).append(n)
+    for pref, cols in wide_groups.items():
+        if len(cols) >= 3:
+            amb.append(f"检测到疑似宽表重复测量列 {cols[:6]}，如需时序/分组趋势图请先用 viz_common.wide_to_long() 无损转长表。")
+    return amb
 
 
 def recommend_charts(
@@ -264,8 +292,12 @@ def profile_dataset(path: Path, table: Optional[str] = None) -> Dict[str, Any]:
             entry["has_non_positive"] = info.get("has_non_positive", False)
             if stats.get("outlier_count_iqr", 0) > 0:
                 anomalies.append(f"列 `{col}` 检测到 {stats['outlier_count_iqr']} 个 Tukey 1.5×IQR 异常候选值（默认保留标记）。")
+            if info["counts"]["true_zero"] > 0:
+                anomalies.append(f"列 `{col}` 含 {info['counts']['true_zero']} 个真实零值（true_zero，已受保护保留，绝不当作缺失）。")
             if info["counts"]["missing"] > 0:
-                anomalies.append(f"列 `{col}` 含 {info['counts']['missing']} 个缺失值。")
+                anomalies.append(f"列 `{col}` 含 {info['counts']['missing']} 个缺失/空单元格（绝不转成 0）。")
+            if info["counts"]["not_detected"] > 0:
+                anomalies.append(f"列 `{col}` 含 {info['counts']['not_detected']} 个未检出（ND/BDL/LOD）记录。")
             if info["counts"]["sentinel_numeric"] > 0:
                 anomalies.append(f"列 `{col}` 含 {info['counts']['sentinel_numeric']} 个哨兵值（如 -999/-9999）。")
             if info["counts"]["below_detection"] > 0:
@@ -287,6 +319,7 @@ def profile_dataset(path: Path, table: Optional[str] = None) -> Dict[str, Any]:
     if row_count == 0:
         anomalies.append("数据表为空（0 行）。")
 
+    ambiguities = detect_ambiguities(col_profiles, rows)
     return {
         "source": meta,
         "row_count": row_count,
@@ -294,6 +327,7 @@ def profile_dataset(path: Path, table: Optional[str] = None) -> Dict[str, Any]:
         "duplicate_rows": dup_count,
         "columns": col_profiles,
         "anomalies": anomalies,
+        "ambiguities": ambiguities,
         "recommended_charts": recommend_charts(col_profiles, row_count, rows=rows),
     }
 

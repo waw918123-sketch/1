@@ -16,10 +16,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DEFAULT_MISSING_TOKENS = {
-    "", "na", "n/a", "nan", "null", "none", "nil", "-", "--", "—", "missing", "缺失",
+    "", "na", "n/a", "#n/a", "#div/0!", "#value!", "#ref!", "nan", "null", "none",
+    "nil", "-", "--", "—", ".", "?", "missing", "缺失", "空白",
 }
-NOT_DETECTED_TOKENS = {"nd", "n.d.", "not detected", "未检出"}
+NOT_DETECTED_TOKENS = {"nd", "n.d.", "n/d", "not detected", "未检出", "bdl", "blq", "lod", "<lod"}
 SENTINEL_NUMBERS = {-999.0, -9999.0, -99999.0, 99999.0}
+_TRUE_ZERO_RE = re.compile(r"^[+-]?0+(?:\.0+)?(?:[eE][+-]?\d+)?$")
 CENSORED_RE = re.compile(r"^\s*([<>≤≥]=?)\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$")
 DATE_RE = re.compile(
     r"^\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\s*$"
@@ -329,9 +331,27 @@ def load_table(
     return columns, rows, meta
 
 
+def is_missing_group_value(raw: Any, missing_tokens: Optional[Iterable[str]] = None) -> bool:
+    """判断分组/分类单元格是否缺失；确保 SQLite NULL/JSON null/空串绝不被 str(None) 变成假分组 'None'。"""
+    if raw is None:
+        return True
+    if isinstance(raw, float) and (math.isnan(raw) or math.isinf(raw)):
+        return True
+    s = str(raw).strip()
+    if not s:
+        return True
+    # 保护真实数字 0 作为有效分类标签
+    if _TRUE_ZERO_RE.match(s):
+        return False
+    tokens = {t.strip().lower() for t in (missing_tokens or DEFAULT_MISSING_TOKENS)}
+    low = s.lower()
+    return low in tokens or low in NOT_DETECTED_TOKENS
+
+
 def classify_value(raw: Any, missing_tokens: Optional[Iterable[str]] = None) -> Tuple[str, Optional[float]]:
     """语义分类单个单元格值，严格分离缺失、ND、删失、哨兵、真值 0 与数值。"""
     tokens = {t.strip().lower() for t in (missing_tokens or DEFAULT_MISSING_TOKENS)}
+    # 绝对红线：即使外部 missing_tokens 误含 '0'，也不得将真实数值 0 吞为缺失
     if raw is None:
         return "missing", None
     if isinstance(raw, bool):
@@ -346,9 +366,13 @@ def classify_value(raw: Any, missing_tokens: Optional[Iterable[str]] = None) -> 
             return "true_zero", 0.0
         return "numeric", val
     s = str(raw).strip()
-    # 兼容 Unicode 负号与千分位逗号
-    s_norm = s.replace("\u2212", "-").replace("\u00a0", " ")
+    # 兼容 Unicode 负号与千分位逗号；空/纯空白单元格永远视为 missing（即使自定义 missing_tokens 漏了 ""）
+    s_norm = s.replace("\u2212", "-").replace("\u00a0", " ").strip()
+    if not s_norm:
+        return "missing", None
     low = s_norm.lower()
+    if _TRUE_ZERO_RE.match(s_norm):
+        return "true_zero", 0.0
     if low in NOT_DETECTED_TOKENS:
         return "not_detected", None
     if low in tokens:
@@ -437,7 +461,12 @@ def infer_column_kind(
             "max": max(vals) if vals else None,
             "has_non_positive": any(v <= 0 for v in vals),
         }
-    uniq_vals = [str(row.get(col)).strip() for row in rows if classify_value(row.get(col), missing_tokens)[0] not in ("missing", "not_detected", "sentinel_numeric")]
+    uniq_vals = [
+        str(row.get(col)).strip()
+        for row in rows
+        if not is_missing_group_value(row.get(col), missing_tokens)
+        and classify_value(row.get(col), missing_tokens)[0] != "sentinel_numeric"
+    ]
     uniq = len(set(uniq_vals))
     if uniq > max(20, int(0.8 * non_missing)):
         kind = "id_like"
@@ -659,16 +688,16 @@ def spearman_corr(xs: Sequence[float], ys: Sequence[float]) -> Dict[str, Any]:
 
 
 def ols_regression(xs: Sequence[float], ys: Sequence[float]) -> Dict[str, Any]:
-    """简单线性回归 OLS（含斜率、截距、R²、双尾 p 值与置信带参数）。"""
+    """简单线性回归 OLS（含斜率、截距、R²、双尾 p 值与自由度充足性置信带标记）。"""
     n = len(xs)
     if n < 3 or len(ys) != n:
-        return {"n": n, "valid": False}
+        return {"n": n, "valid": False, "ci_band_status": f"undefined (insufficient df: n={n} < 3)"}
     mx = sum(xs) / n
     my = sum(ys) / n
     sxx = sum((x - mx) ** 2 for x in xs)
     syy = sum((y - my) ** 2 for y in ys)
     if sxx == 0:
-        return {"n": n, "valid": False, "reason": "X 方差为 0"}
+        return {"n": n, "valid": False, "reason": "X 方差为 0", "ci_band_status": "undefined (zero X variance)"}
     sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
     slope = sxy / sxx
     intercept = my - slope * mx
@@ -678,13 +707,17 @@ def ols_regression(xs: Sequence[float], ys: Sequence[float]) -> Dict[str, Any]:
     se_slope = s_err / math.sqrt(sxx)
     if se_slope == 0:
         t_stat = float("inf") if slope != 0 else 0.0
+        ci_band_status = "degenerate (zero residual variance)"
     else:
         t_stat = slope / se_slope
+        ci_band_status = "ok"
     p_slope = student_t_sf(t_stat, n - 2)
     t_crit = t_critical_95(n - 2)
     return {
         "n": n,
+        "df": n - 2,
         "valid": True,
+        "ci_band_status": ci_band_status,
         "slope": round(slope, 6),
         "intercept": round(intercept, 6),
         "r2": round(max(0.0, min(1.0, r2)), 6),
@@ -761,6 +794,179 @@ def bh_fdr(p_values: Sequence[float]) -> List[float]:
         running_min = min(running_min, adj)
         q_vals[idx] = round(running_min, 12)
     return q_vals
+
+
+def holm_adjust(p_values: Sequence[float]) -> List[float]:
+    """Holm-Bonferroni 逐步下降多重比较校正。"""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_values), key=lambda pair: pair[1])
+    adj = [0.0] * m
+    running_max = 0.0
+    for i, (idx, p) in enumerate(indexed):
+        val = min(1.0, p * (m - i))
+        running_max = max(running_max, val)
+        adj[idx] = round(running_max, 12)
+    return adj
+
+
+def norm_sf_two_sided(z: float) -> float:
+    """标准正态双尾 p 值。"""
+    return max(0.0, min(1.0, math.erfc(abs(z) / math.sqrt(2.0))))
+
+
+def chi2_sf(x: float, df: float) -> float:
+    """卡方分布上尾 p 值 Q(df/2, x/2)（纯标准库正则化不完全 Gamma 函数）。"""
+    if df <= 0 or x < 0:
+        return float("nan")
+    if x == 0:
+        return 1.0
+    a = 0.5 * df
+    xx = 0.5 * x
+    gln = math.lgamma(a)
+    if xx < a + 1.0:
+        # 级数展开 P(a, xx) -> Q = 1 - P
+        ap = a
+        summ = 1.0 / a
+        delta = summ
+        for _ in range(200):
+            ap += 1.0
+            delta *= xx / ap
+            summ += delta
+            if abs(delta) < abs(summ) * 1e-12:
+                break
+        p_low = summ * math.exp(-xx + a * math.log(xx) - gln)
+        return max(0.0, min(1.0, 1.0 - p_low))
+    # Lentz 连分数展开 Q(a, xx)
+    fpmin = 1e-300
+    b = xx + 1.0 - a
+    c = 1.0 / fpmin
+    d = 1.0 / max(abs(b), fpmin) * (1.0 if b >= 0 else -1.0)
+    h = d
+    for i in range(1, 201):
+        an = -i * (i - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < fpmin:
+            d = fpmin
+        c = b + an / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-12:
+            break
+    return max(0.0, min(1.0, math.exp(-xx + a * math.log(xx) - gln) * h))
+
+
+def _tie_sum(ranks: Sequence[float]) -> float:
+    counts: Dict[float, int] = {}
+    for r in ranks:
+        counts[r] = counts.get(r, 0) + 1
+    return sum(t ** 3 - t for t in counts.values() if t > 1)
+
+
+def kruskal_wallis(groups: Sequence[Sequence[float]]) -> Dict[str, Any]:
+    """结校正（tie-corrected）Kruskal-Wallis H 非参数多组检验。"""
+    valid_groups = [list(g) for g in groups if len(g) >= 1]
+    k = len(valid_groups)
+    if k < 2:
+        return {"valid": False, "reason": "有效分组不足 2 组"}
+    all_vals = [v for g in valid_groups for v in g]
+    n = len(all_vals)
+    if n <= k:
+        return {"valid": False, "reason": "样本量不足"}
+    ranks = _average_ranks(all_vals)
+    pos = 0
+    h_num = 0.0
+    for g in valid_groups:
+        ng = len(g)
+        rg_sum = sum(ranks[pos:pos + ng])
+        h_num += (rg_sum * rg_sum) / ng
+        pos += ng
+    h_raw = (12.0 / (n * (n + 1.0))) * h_num - 3.0 * (n + 1.0)
+    t_sum = _tie_sum(ranks)
+    denom = 1.0 - t_sum / (n ** 3 - n) if n > 1 else 0.0
+    if denom <= 0:
+        return {"valid": False, "reason": "所有观测值完全相同（结校正分母为 0）"}
+    h_corr = h_raw / denom
+    df = k - 1
+    p = chi2_sf(h_corr, df)
+    return {
+        "valid": True,
+        "test": "Kruskal-Wallis (tie-corrected)",
+        "h": round(h_corr, 6),
+        "df": df,
+        "p": round(p, 12),
+    }
+
+
+def dunn_pairwise_holm(group_values: Dict[str, List[float]], max_groups: int = 6) -> List[Dict[str, Any]]:
+    """结校正 Dunn 事后两两检验 + Holm-Bonferroni 校正。"""
+    names = [g for g, vals in group_values.items() if len(vals) >= 1]
+    if len(names) < 2 or len(names) > max_groups:
+        return []
+    all_vals = [v for g in names for v in group_values[g]]
+    n = len(all_vals)
+    if n <= len(names):
+        return []
+    ranks = _average_ranks(all_vals)
+    t_sum = _tie_sum(ranks)
+    c_var = (n * (n + 1.0)) / 12.0 - t_sum / (12.0 * (n - 1.0)) if n > 1 else 0.0
+    if c_var <= 0:
+        return []
+    mean_ranks: Dict[str, float] = {}
+    pos = 0
+    for g in names:
+        ng = len(group_values[g])
+        mean_ranks[g] = sum(ranks[pos:pos + ng]) / ng
+        pos += ng
+    pairs: List[Dict[str, Any]] = []
+    raw_ps: List[float] = []
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            ga, gb = names[i], names[j]
+            na, nb = len(group_values[ga]), len(group_values[gb])
+            se = math.sqrt(c_var * (1.0 / na + 1.0 / nb))
+            z = (mean_ranks[ga] - mean_ranks[gb]) / se if se > 0 else 0.0
+            p_raw = norm_sf_two_sided(z)
+            raw_ps.append(p_raw)
+            pairs.append({
+                "test": "Dunn",
+                "group_a": ga,
+                "group_b": gb,
+                "n_a": na,
+                "n_b": nb,
+                "z": round(z, 6),
+                "p_raw": round(p_raw, 12),
+            })
+    adj_holm = holm_adjust(raw_ps)
+    for item, p_adj in zip(pairs, adj_holm):
+        item["p_holm"] = p_adj
+        item["stars"] = sig_stars(p_adj)
+    return pairs
+
+
+def wide_to_long(
+    rows: Sequence[Dict[str, Any]],
+    id_vars: Sequence[str],
+    value_vars: Sequence[str],
+    var_name: str = "variable",
+    value_name: str = "value",
+) -> List[Dict[str, Any]]:
+    """无损宽转长表变换：空值保持原样（None），绝不把空白转成 0。"""
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        base = {k: r.get(k) for k in id_vars}
+        for vv in value_vars:
+            item = dict(base)
+            item[var_name] = vv
+            raw_val = r.get(vv)
+            item[value_name] = None if (raw_val is None or (isinstance(raw_val, str) and raw_val.strip() == "")) else raw_val
+            out.append(item)
+    return out
 
 
 def format_p_value(p: Optional[float]) -> str:
@@ -1083,8 +1289,10 @@ def pairwise_welch_fdr(group_values: Dict[str, List[float]], max_groups: int = 6
     if not pairs:
         return []
     q_vals = bh_fdr(raw_ps)
-    for item, q in zip(pairs, q_vals):
+    h_vals = holm_adjust(raw_ps)
+    for item, q, ph in zip(pairs, q_vals, h_vals):
         item["q_fdr"] = q
+        item["p_holm"] = ph
         item["stars"] = sig_stars(q)
     return pairs
 

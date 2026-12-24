@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import viz_common as vc
 
 VALID_CHART_TYPES = {
+    "scatter",
     "scatter_regression",
     "box_jitter",
     "histogram",
@@ -19,6 +20,7 @@ VALID_CHART_TYPES = {
     "line_trend",
     "corr_heatmap",
 }
+VALID_REG_MODES = {"none", "pooled", "per_group", "both"}
 VALID_ERROR_BARS = {"ci95", "sd", "se", "iqr", "none"}
 
 
@@ -83,6 +85,8 @@ def build_spec_from_inspection(
             panel["y_unit"] = rec.get("y_unit") or vc.infer_unit_from_colname(rec["y"])
             panel["x_scale"] = "linear"
             panel["y_scale"] = "linear"
+            if ct in ("scatter", "scatter_regression"):
+                panel["regression_mode"] = "none"
             if ct == "summary_bar":
                 panel["y_baseline"] = 0
                 panel["error_bar"] = error_bar
@@ -244,6 +248,10 @@ def audit_spec(spec: Dict[str, Any], skill_dir: Optional[Path] = None) -> Dict[s
         if ct not in VALID_CHART_TYPES:
             errors.append(f"面板 {pid}: 不支持的 chart_type='{ct}'。")
             continue
+        if ct in ("scatter", "scatter_regression"):
+            rmode = str(p.get("regression_mode", "none")).lower()
+            if rmode not in VALID_REG_MODES:
+                errors.append(f"面板 {pid}: 不支持的 regression_mode='{rmode}'，可选：{sorted(VALID_REG_MODES)}。")
         if ct == "summary_bar":
             baseline = p.get("y_baseline", 0)
             if baseline != 0:
@@ -283,14 +291,15 @@ def audit_spec(spec: Dict[str, Any], skill_dir: Optional[Path] = None) -> Dict[s
                 if p.get("hue") and p["hue"] not in columns:
                     errors.append(f"面板 {pid}: 分组列 `{p.get('hue')}` 不存在。")
 
-                # 检查高基数与极小样本
+                # 检查高基数与极小样本（NULL/空值不计作伪分组）
                 group_col = p.get("hue") if p.get("hue") else (p.get("x") if ct in ("box_jitter", "summary_bar") else None)
                 if group_col and group_col in columns:
                     groups: Dict[str, int] = {}
                     for r in rows:
-                        gval = str(r.get(group_col, "")).strip()
-                        if gval == "":
+                        raw_g = r.get(group_col)
+                        if vc.is_missing_group_value(raw_g, missing_tokens):
                             continue
+                        gval = str(raw_g).strip()
                         groups[gval] = groups.get(gval, 0) + 1
                     n_groups = len(groups)
                     max_hue_groups = max(max_hue_groups, n_groups)

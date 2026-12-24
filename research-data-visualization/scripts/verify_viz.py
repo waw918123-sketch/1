@@ -142,32 +142,46 @@ def verify_outputs(
         recomp = rv._compute_panel_data(p, rows, missing_tokens, global_eb, alpha_level)
         if tp.get("n_valid") != recomp.get("n_valid"):
             stat_mismatches.append(f"{pid}.n_valid: trace={tp.get('n_valid')} vs recomputed={recomp.get('n_valid')}")
+        if tp.get("true_zero_count") != recomp.get("true_zero_count"):
+            stat_mismatches.append(f"{pid}.true_zero_count: trace={tp.get('true_zero_count')} vs recomputed={recomp.get('true_zero_count')}")
         ct = p["chart_type"]
-        if ct == "scatter_regression":
+        if ct in ("scatter", "scatter_regression"):
             if not _close(tp.get("pearson", {}).get("r"), recomp.get("pearson", {}).get("r")):
                 stat_mismatches.append(f"{pid}.pearson.r 不一致")
-            if not _close(tp.get("regression", {}).get("slope"), recomp.get("regression", {}).get("slope")):
-                stat_mismatches.append(f"{pid}.regression.slope 不一致")
-            if not _close(tp.get("regression", {}).get("r2"), recomp.get("regression", {}).get("r2")):
-                stat_mismatches.append(f"{pid}.regression.r2 不一致")
+            if recomp.get("regression", {}).get("valid"):
+                if not _close(tp.get("regression", {}).get("slope"), recomp.get("regression", {}).get("slope")):
+                    stat_mismatches.append(f"{pid}.regression.slope 不一致")
+                if not _close(tp.get("regression", {}).get("r2"), recomp.get("regression", {}).get("r2")):
+                    stat_mismatches.append(f"{pid}.regression.r2 不一致")
+            for gname, gr_exp in recomp.get("regression_by_group", {}).items():
+                gr_got = tp.get("regression_by_group", {}).get(gname, {})
+                for k in ("n", "r", "slope", "intercept", "r2"):
+                    if not _close(gr_got.get(k), gr_exp.get(k)):
+                        stat_mismatches.append(f"{pid}.regression_by_group.{gname}.{k} 不一致")
         elif ct in ("box_jitter", "summary_bar"):
             for g, gst in recomp.get("group_stats", {}).items():
                 tg = tp.get("group_stats", {}).get(g, {})
-                for k in ("n", "mean", "median", "sd", "ci95_low", "ci95_high"):
+                for k in ("n", "mean", "median", "sd", "ci95_low", "ci95_high", "true_zero_count"):
                     if not _close(tg.get(k), gst.get(k)):
                         stat_mismatches.append(f"{pid}.group_stats.{g}.{k} 不一致")
+            if tp.get("empty_groups_with_only_missing") != recomp.get("empty_groups_with_only_missing"):
+                stat_mismatches.append(f"{pid}.empty_groups_with_only_missing 不一致")
             tr_exp = recomp.get("test_result", {})
             tr_got = tp.get("test_result", {})
             if tr_exp.get("valid") and not _close(tr_got.get("p"), tr_exp.get("p")):
                 stat_mismatches.append(f"{pid}.test_result.p 不一致")
+            kw_exp = recomp.get("kruskal_wallis", {})
+            kw_got = tp.get("kruskal_wallis", {})
+            if kw_exp.get("valid") and not _close(kw_got.get("p"), kw_exp.get("p")):
+                stat_mismatches.append(f"{pid}.kruskal_wallis.p 不一致")
             pw_exp = recomp.get("pairwise_tests", [])
             pw_got = tp.get("pairwise_tests", [])
             if len(pw_exp) != len(pw_got):
                 stat_mismatches.append(f"{pid}.pairwise_tests 数量不一致")
             else:
                 for pa, pb in zip(pw_got, pw_exp):
-                    if not _close(pa.get("q_fdr"), pb.get("q_fdr")):
-                        stat_mismatches.append(f"{pid}.pairwise_tests.{pb['group_a']}_vs_{pb['group_b']}.q_fdr 不一致")
+                    if not _close(pa.get("q_fdr"), pb.get("q_fdr")) or not _close(pa.get("p_holm"), pb.get("p_holm")):
+                        stat_mismatches.append(f"{pid}.pairwise_tests.{pb['group_a']}_vs_{pb['group_b']}.q_fdr/p_holm 不一致")
         elif ct == "histogram":
             for k in ("n", "mean", "median", "outlier_count_iqr"):
                 if not _close(tp.get("stats", {}).get(k), recomp.get("stats", {}).get(k)):
@@ -223,7 +237,7 @@ def verify_outputs(
         report["figure_id"] in report_md,
         report["source"]["sha256"] in report_md,
         f"`{report['source']['row_count']}`" in report_md,
-        all(f"| {p['panel_id']} | `{p['chart_type']}` | {p['n_valid']} |" in report_md for p in report["panels"]),
+        all(f"| {p['panel_id']} | `{p['chart_type']}` | {p['n_valid']} | {p.get('true_zero_count', 0)} |" in report_md for p in report["panels"]),
     ]
     add_check("report_md_json_consistency", all(md_checks), f"md_checks={md_checks}")
 

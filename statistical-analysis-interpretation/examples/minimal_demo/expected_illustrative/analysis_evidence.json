@@ -1,0 +1,858 @@
+{
+  "schema_version": "3.0",
+  "metadata": {
+    "case_id": "EXAMPLE-SYNTHETIC-DEMO-001",
+    "generated_at_utc": "2026-12-24T06:35:36.125964+00:00",
+    "source_path": "examples\\minimal_demo\\input\\sample_lab.csv",
+    "source_sha256": "efffb92d877585cfa4d8ad6f7a5a3492242447834503ffd186e0d124225cb951",
+    "source_type": "csv",
+    "engine_version": "1.0.0",
+    "python_version": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+    "platform": "Windows-11-10.0.22631-SP0",
+    "settings": {
+      "alpha": 0.05,
+      "ci_level": 0.95,
+      "multiple_comparison_method": "holm",
+      "outlier_method": "iqr",
+      "outlier_action": "flag",
+      "duplicate_policy": "dedupe_no_id",
+      "primary_key_columns": [],
+      "random_seed": 42,
+      "bootstrap_iterations": 500
+    }
+  },
+  "chart_backend": {
+    "backend": "stdlib_svg_fallback",
+    "matplotlib_version": null,
+    "formats": [
+      "svg"
+    ],
+    "pdf_fonttype": null,
+    "limitation": "当前运行环境未安装 matplotlib，已自动降级为纯标准库 SVG 矢量图；未生成 300dpi PNG/PDF 预览。"
+  },
+  "cleaning_audit": {
+    "row_conservation": {
+      "n_raw": 15,
+      "n_exact_duplicates_removed": 1,
+      "n_pk_conflict_quarantined": 0,
+      "n_analysis_ready": 14,
+      "conserved": true
+    },
+    "duplicate_policy": "dedupe_no_id",
+    "dedup_columns_used": [
+      "group",
+      "conc_mg_L",
+      "dose"
+    ],
+    "primary_key_columns": [],
+    "outlier_policy": {
+      "method": "iqr",
+      "action": "flag",
+      "note": "默认仅标记不删除异常值，并同步披露去异常前/后与参数/非参数敏感性对照。"
+    },
+    "columns": {
+      "id": {
+        "role": "identifier",
+        "unit": "UNKNOWN_NEEDS_CONFIRMATION",
+        "status_counts": {},
+        "n_missing_total": 0,
+        "n_sentinel_excluded": 0,
+        "n_censored_preserved": 0,
+        "n_true_zero_preserved": 0,
+        "n_parse_error": 0
+      },
+      "group": {
+        "role": "categorical_group",
+        "unit": "UNKNOWN_NEEDS_CONFIRMATION",
+        "status_counts": {},
+        "n_missing_total": 0,
+        "n_sentinel_excluded": 0,
+        "n_censored_preserved": 0,
+        "n_true_zero_preserved": 0,
+        "n_parse_error": 0
+      },
+      "conc_mg_L": {
+        "role": "numeric_outcome",
+        "unit": "mg/L",
+        "status_counts": {
+          "true_zero": 1,
+          "ok": 10,
+          "missing_token": 1,
+          "sentinel_numeric": 1,
+          "censored_expression": 1
+        },
+        "n_missing_total": 1,
+        "n_sentinel_excluded": 1,
+        "n_censored_preserved": 1,
+        "n_true_zero_preserved": 1,
+        "n_parse_error": 0
+      },
+      "dose": {
+        "role": "numeric_predictor",
+        "unit": "UNKNOWN_NEEDS_CONFIRMATION",
+        "status_counts": {
+          "ok": 14
+        },
+        "n_missing_total": 0,
+        "n_sentinel_excluded": 0,
+        "n_censored_preserved": 0,
+        "n_true_zero_preserved": 0,
+        "n_parse_error": 0
+      }
+    }
+  },
+  "sql_query_log": [],
+  "analyses": [
+    {
+      "id": "desc_main",
+      "type": "descriptive",
+      "results": {
+        "conc_mg_L": {
+          "unit": "mg/L",
+          "missing_count": 1,
+          "sentinel_count": 1,
+          "stats": {
+            "n": 11,
+            "status": "ok",
+            "mean": 17.09090909090909,
+            "trimmed_mean_10pct": 16.22222222222222,
+            "median": 15.4,
+            "sd_sample": 10.312657712292651,
+            "sd_population": 9.832733324366076,
+            "variance_sample": 106.35090909090908,
+            "sem": 3.109383293003601,
+            "cv_percent": 60.340018529371896,
+            "min": 0.0,
+            "p05": 4.9,
+            "p10": 9.8,
+            "q1": 12.5,
+            "q3": 20.15,
+            "p90": 20.5,
+            "p95": 31.25,
+            "max": 42.0,
+            "range": 42.0,
+            "iqr": 7.649999999999999,
+            "skewness_g1": 1.0968394807856219,
+            "excess_kurtosis_g2": 3.545636801155365,
+            "ci_level": 0.95,
+            "mean_ci": [
+              10.162771370048981,
+              24.0190468117692
+            ],
+            "median_ci_bootstrap": [
+              10.2,
+              20.2
+            ],
+            "ci_note": "均值的置信区间估计总体均值的不确定性，不代表单个观测值的取值范围。"
+          },
+          "outliers": {
+            "method": "iqr",
+            "n_checked": 11,
+            "status": "ok",
+            "bounds": {
+              "lower": 1.0250000000000021,
+              "upper": 31.624999999999996,
+              "extreme_lower": -10.449999999999996,
+              "extreme_upper": 43.099999999999994,
+              "q1": 12.5,
+              "q3": 20.15,
+              "iqr": 7.649999999999999
+            },
+            "n_outliers": 2,
+            "n_extreme": 0,
+            "outlier_indices": [
+              0,
+              6
+            ],
+            "extreme_indices": [],
+            "note": ""
+          },
+          "normality": {
+            "test": "Shapiro-Wilk (AS R94)",
+            "n": 11,
+            "status": "ok",
+            "W": 0.8702602102256561,
+            "z_stat": 1.4178252443843846,
+            "p_value": 0.07812089599196577,
+            "note": ""
+          }
+        },
+        "dose": {
+          "unit": "UNKNOWN_NEEDS_CONFIRMATION",
+          "missing_count": 0,
+          "sentinel_count": 0,
+          "stats": {
+            "n": 14,
+            "status": "ok",
+            "mean": 2.75,
+            "trimmed_mean_10pct": 2.7416666666666667,
+            "median": 2.95,
+            "sd_sample": 1.4789549324802607,
+            "sd_population": 1.4251566329956256,
+            "variance_sample": 2.187307692307692,
+            "sem": 0.3952673319871802,
+            "cv_percent": 53.78017936291857,
+            "min": 0.9,
+            "p05": 0.9650000000000001,
+            "p10": 1.0,
+            "q1": 1.125,
+            "q3": 4.175,
+            "p90": 4.57,
+            "p95": 4.635,
+            "max": 4.7,
+            "range": 3.8000000000000003,
+            "iqr": 3.05,
+            "skewness_g1": -0.01797685116378172,
+            "excess_kurtosis_g2": -1.5734376649058743,
+            "ci_level": 0.95,
+            "mean_ci": [
+              1.8960768450514585,
+              3.6039231549485415
+            ],
+            "median_ci_bootstrap": [
+              1.15,
+              4.5
+            ],
+            "ci_note": "均值的置信区间估计总体均值的不确定性，不代表单个观测值的取值范围。"
+          },
+          "outliers": {
+            "method": "iqr",
+            "n_checked": 14,
+            "status": "ok",
+            "bounds": {
+              "lower": -3.4499999999999993,
+              "upper": 8.75,
+              "extreme_lower": -8.024999999999999,
+              "extreme_upper": 13.325,
+              "q1": 1.125,
+              "q3": 4.175,
+              "iqr": 3.05
+            },
+            "n_outliers": 0,
+            "n_extreme": 0,
+            "outlier_indices": [],
+            "extreme_indices": [],
+            "note": ""
+          },
+          "normality": {
+            "test": "Shapiro-Wilk (AS R94)",
+            "n": 14,
+            "status": "ok",
+            "W": 0.8566622836864826,
+            "z_stat": 1.9206580758520675,
+            "p_value": 0.027387414144587948,
+            "note": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "cmp_conc_group",
+      "type": "group_comparison",
+      "outcome": "conc_mg_L",
+      "group": "group",
+      "unit": "mg/L",
+      "result": {
+        "status": "ok",
+        "design": "multi_independent_groups",
+        "k_groups": 3,
+        "groups": [
+          "Control",
+          "TreatA",
+          "TreatB"
+        ],
+        "alpha": 0.05,
+        "mc_method": "holm",
+        "descriptives": {
+          "Control": {
+            "n": 3,
+            "status": "ok",
+            "mean": 6.666666666666667,
+            "trimmed_mean_10pct": 6.666666666666667,
+            "median": 9.8,
+            "sd_sample": 5.776965754903982,
+            "sd_population": 4.716872787015661,
+            "variance_sample": 33.373333333333335,
+            "sem": 3.335332733693064,
+            "cv_percent": 86.65448632355972,
+            "min": 0.0,
+            "p05": 0.9800000000000001,
+            "p10": 1.9600000000000002,
+            "q1": 4.9,
+            "q3": 10.0,
+            "p90": 10.12,
+            "p95": 10.159999999999998,
+            "max": 10.2,
+            "range": 10.2,
+            "iqr": 5.1,
+            "skewness_g1": -1.7227136100840985,
+            "excess_kurtosis_g2": null,
+            "ci_level": 0.95,
+            "mean_ci": [
+              -7.684111824581497,
+              21.017445157914832
+            ],
+            "median_ci_bootstrap": null,
+            "ci_note": "均值的置信区间估计总体均值的不确定性，不代表单个观测值的取值范围。"
+          },
+          "TreatA": {
+            "n": 4,
+            "status": "ok",
+            "mean": 21.825,
+            "trimmed_mean_10pct": 21.825,
+            "median": 15.25,
+            "sd_sample": 13.452230298355735,
+            "sd_population": 11.649973175934784,
+            "variance_sample": 180.9625,
+            "sem": 6.7261151491778675,
+            "cv_percent": 61.6367940359942,
+            "min": 14.8,
+            "p05": 14.845,
+            "p10": 14.89,
+            "q1": 15.024999999999999,
+            "q3": 22.05,
+            "p90": 34.02,
+            "p95": 38.00999999999999,
+            "max": 42.0,
+            "range": 27.2,
+            "iqr": 7.025000000000002,
+            "skewness_g1": 1.9980108849289402,
+            "excess_kurtosis_g2": 3.9933707156920724,
+            "ci_level": 0.95,
+            "mean_ci": [
+              0.41949969458126546,
+              43.23050030541873
+            ],
+            "median_ci_bootstrap": [
+              14.8,
+              42.0
+            ],
+            "ci_note": "均值的置信区间估计总体均值的不确定性，不代表单个观测值的取值范围。"
+          },
+          "TreatB": {
+            "n": 4,
+            "status": "ok",
+            "mean": 20.175,
+            "trimmed_mean_10pct": 20.175,
+            "median": 20.15,
+            "sd_sample": 0.25000000000000033,
+            "sd_population": 0.21650635094610995,
+            "variance_sample": 0.06250000000000018,
+            "sem": 0.12500000000000017,
+            "cv_percent": 1.239157372986371,
+            "min": 19.9,
+            "p05": 19.93,
+            "p10": 19.96,
+            "q1": 20.05,
+            "q3": 20.275,
+            "p90": 20.41,
+            "p95": 20.455000000000002,
+            "max": 20.5,
+            "range": 0.6000000000000014,
+            "iqr": 0.22499999999999787,
+            "skewness_g1": 0.5599999999999675,
+            "excess_kurtosis_g2": 0.9279999999999857,
+            "ci_level": 0.95,
+            "mean_ci": [
+              19.777194211839447,
+              20.572805788160554
+            ],
+            "median_ci_bootstrap": [
+              19.9,
+              20.5
+            ],
+            "ci_note": "均值的置信区间估计总体均值的不确定性，不代表单个观测值的取值范围。"
+          }
+        },
+        "assumptions": {
+          "normality": {
+            "Control": {
+              "test": "Shapiro-Wilk",
+              "n": 3,
+              "status": "ok",
+              "W": 0.7793647622852578,
+              "p_value": 0.06613302270124483
+            },
+            "TreatA": {
+              "test": "Shapiro-Wilk (AS R94)",
+              "n": 4,
+              "status": "ok",
+              "W": 0.6471292830034454,
+              "z_stat": 2.8305226381321553,
+              "p_value": 0.0023236011177505747,
+              "note": ""
+            },
+            "TreatB": {
+              "test": "Shapiro-Wilk (AS R94)",
+              "n": 4,
+              "status": "ok",
+              "W": 0.9815163649614148,
+              "z_stat": -1.346047352687155,
+              "p_value": 0.9108563771076993,
+              "note": ""
+            }
+          },
+          "homoscedasticity": {
+            "test": "Brown-Forsythe (Levene median)",
+            "center": "median",
+            "status": "ok",
+            "statistic": 0.6106323160042556,
+            "df1": 2,
+            "df2": 8,
+            "p_value": 0.5664975104025425,
+            "group_variances": [
+              33.373333333333335,
+              180.9625,
+              0.06250000000000018
+            ],
+            "variance_ratio_max_min": 2895.399999999992
+          },
+          "all_normal_practical": false,
+          "equal_variance": true
+        },
+        "selection_rationale": "3 组存在非正态分布或小样本风险，主检验选用 Kruskal-Wallis H + Dunn's test（HOLM），避免误套两样本 t 检验或经典 ANOVA。",
+        "primary_test": {
+          "test": "Kruskal-Wallis H (tie-corrected)",
+          "status": "ok",
+          "k_groups": 3,
+          "n_total": 11,
+          "statistic": 6.727272727272727,
+          "df": 2,
+          "tie_correction_factor": 1.0,
+          "p_value": 0.03460917828870051,
+          "effect_size": {
+            "name": "epsilon_squared (and eta_squared_H)",
+            "value": 0.6727272727272726,
+            "eta_squared_H": 0.5909090909090908,
+            "magnitude": "大（large, >=0.14）"
+          }
+        },
+        "sensitivity_tests": {
+          "one_way_anova": {
+            "test": "One-way ANOVA (Fisher's F)",
+            "status": "ok",
+            "k_groups": 3,
+            "n_total": 11,
+            "ss_between": 453.68742424242413,
+            "ss_within": 609.8216666666667,
+            "ss_total": 1063.509090909091,
+            "ms_between": 226.84371212121206,
+            "ms_within": 76.22770833333334,
+            "statistic": 2.975869497863632,
+            "df1": 2,
+            "df2": 8,
+            "p_value": 0.10810519782120033,
+            "effect_size": {
+              "name": "eta_squared / omega_squared",
+              "eta_squared": 0.4265947777226904,
+              "omega_squared": 0.26429962406757807,
+              "magnitude": "大（large, >=0.14）"
+            }
+          },
+          "welch_anova": {
+            "test": "Welch's one-way ANOVA",
+            "status": "ok",
+            "k_groups": 3,
+            "n_total": 11,
+            "statistic": 6.805720985631778,
+            "df1": 2.0,
+            "df2": 3.2062711554779333,
+            "p_value": 0.07016433416149548,
+            "effect_size": {
+              "name": "eta_squared / omega_squared (variance decomposition)",
+              "eta_squared": 0.4265947777226904,
+              "omega_squared": 0.26429962406757807,
+              "magnitude": "大（large, >=0.14）"
+            }
+          },
+          "kruskal_wallis": {
+            "test": "Kruskal-Wallis H (tie-corrected)",
+            "status": "ok",
+            "k_groups": 3,
+            "n_total": 11,
+            "statistic": 6.727272727272727,
+            "df": 2,
+            "tie_correction_factor": 1.0,
+            "p_value": 0.03460917828870051,
+            "effect_size": {
+              "name": "epsilon_squared (and eta_squared_H)",
+              "value": 0.6727272727272726,
+              "eta_squared_H": 0.5909090909090908,
+              "magnitude": "大（large, >=0.14）"
+            }
+          }
+        },
+        "pairwise_posthoc": [
+          {
+            "pair": "Control vs TreatA",
+            "method": "Dunn's test (HOLM)",
+            "statistic": -1.7764695763913765,
+            "statistic_name": "z",
+            "diff": -5.449999999999999,
+            "diff_ci": null,
+            "p_raw": 0.07565555213290069,
+            "effect_size": {
+              "name": "Rank-biserial correlation (Cliff's delta)",
+              "value": -1.0,
+              "r_approx_z_sqrt_n": 0.734968415259167,
+              "magnitude": "很强相关（|r|>=0.7）",
+              "direction": "Control < TreatA"
+            },
+            "mc_method": "holm",
+            "p_adjusted": 0.15131110426580138,
+            "significant_after_adjustment": false
+          },
+          {
+            "pair": "Control vs TreatB",
+            "method": "Dunn's test (HOLM)",
+            "statistic": -2.566011610343099,
+            "statistic_name": "z",
+            "diff": -10.349999999999998,
+            "diff_ci": null,
+            "p_raw": 0.010287538465451957,
+            "effect_size": {
+              "name": "Rank-biserial correlation (Cliff's delta)",
+              "value": -1.0,
+              "r_approx_z_sqrt_n": 0.734968415259167,
+              "magnitude": "很强相关（|r|>=0.7）",
+              "direction": "Control < TreatB"
+            },
+            "mc_method": "holm",
+            "p_adjusted": 0.03086261539635587,
+            "significant_after_adjustment": true
+          },
+          {
+            "pair": "TreatA vs TreatB",
+            "method": "Dunn's test (HOLM)",
+            "statistic": -0.8528028654224417,
+            "statistic_name": "z",
+            "diff": -4.899999999999999,
+            "diff_ci": null,
+            "p_raw": 0.39376863464299283,
+            "effect_size": {
+              "name": "Rank-biserial correlation (Cliff's delta)",
+              "value": -0.5,
+              "r_approx_z_sqrt_n": 0.3572172541558801,
+              "magnitude": "强相关（0.5<=|r|<0.7）",
+              "direction": "TreatA < TreatB"
+            },
+            "mc_method": "holm",
+            "p_adjusted": 0.39376863464299283,
+            "significant_after_adjustment": false
+          }
+        ],
+        "posthoc_note": "事后两两比较采用与 Kruskal-Wallis 匹配的 Dunn's test（含结校正合并秩方差 + HOLM 校正，3 对）。"
+      },
+      "outlier_sensitivity": {
+        "n_outliers_excluded": 1,
+        "method": "iqr",
+        "primary_test": {
+          "test": "One-way ANOVA (Fisher's F)",
+          "status": "ok",
+          "k_groups": 3,
+          "n_total": 10,
+          "ss_between": 313.8858333333334,
+          "ss_within": 67.11416666666668,
+          "ss_total": 381.00000000000006,
+          "ms_between": 156.9429166666667,
+          "ms_within": 9.587738095238096,
+          "statistic": 16.36912847511082,
+          "df1": 2,
+          "df2": 7,
+          "p_value": 0.0022940997225852355,
+          "effect_size": {
+            "name": "eta_squared / omega_squared",
+            "eta_squared": 0.8238473315835521,
+            "omega_squared": 0.7545304893083896,
+            "magnitude": "大（large, >=0.14）"
+          }
+        }
+      }
+    },
+    {
+      "id": "corr_mat",
+      "type": "correlation_matrix",
+      "matrix": {
+        "labels": [
+          "conc_mg_L",
+          "dose"
+        ],
+        "pearson_r": [
+          [
+            1.0,
+            0.5692948313512857
+          ],
+          [
+            0.5692948313512857,
+            1.0
+          ]
+        ],
+        "spearman_rho": [
+          [
+            1.0,
+            0.870161710874372
+          ],
+          [
+            0.870161710874372,
+            1.0
+          ]
+        ],
+        "pearson_p": [
+          [
+            0.0,
+            0.06755129911881089
+          ],
+          [
+            0.06755129911881089,
+            0.0
+          ]
+        ],
+        "pearson_p_bh": [
+          [
+            0.0,
+            0.06755129911881089
+          ],
+          [
+            0.06755129911881089,
+            0.0
+          ]
+        ],
+        "pearson_ci_fisher_z": [
+          [
+            [
+              1.0,
+              1.0
+            ],
+            [
+              -0.046439558119014464,
+              0.8715354739007465
+            ]
+          ],
+          [
+            [
+              -0.046439558119014464,
+              0.8715354739007465
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ]
+        ],
+        "spearman_p": [
+          [
+            0.0,
+            0.0004954180897534652
+          ],
+          [
+            0.0004954180897534652,
+            0.0
+          ]
+        ],
+        "spearman_p_bh": [
+          [
+            0.0,
+            0.0004954180897534652
+          ],
+          [
+            0.0004954180897534652,
+            0.0
+          ]
+        ],
+        "pairwise_n": [
+          [
+            11,
+            11
+          ],
+          [
+            11,
+            14
+          ]
+        ]
+      }
+    },
+    {
+      "id": "corr_dose_conc",
+      "type": "correlation",
+      "x": "dose",
+      "y": "conc_mg_L",
+      "pearson": {
+        "test": "Pearson correlation",
+        "status": "ok",
+        "n": 11,
+        "r": 0.5692948313512857,
+        "r_squared": 0.3240966050032888,
+        "statistic_t": 2.077381126525173,
+        "df": 9,
+        "p_value": 0.06755129911881089,
+        "ci_level": 0.95,
+        "r_ci_fisher_z": [
+          -0.046439558119014464,
+          0.8715354739007465
+        ],
+        "magnitude": "强相关（0.5<=|r|<0.7）"
+      },
+      "spearman": {
+        "test": "Spearman rank correlation",
+        "status": "ok",
+        "n": 11,
+        "r_squared": 0.7571814030718141,
+        "statistic_t": 5.297613272518214,
+        "df": 9,
+        "p_value": 0.0004954180897534652,
+        "ci_level": 0.95,
+        "magnitude": "很强相关（|r|>=0.7）",
+        "rho": 0.870161710874372,
+        "rho_ci_fisher_z_approx": [
+          0.5654394636502669,
+          0.9658660025446493
+        ],
+        "note": "采用平均秩处理结值；p 值与 Fisher-z 区间为近似值（n>=10 时更可靠）。"
+      }
+    },
+    {
+      "id": "ols_dose_conc",
+      "type": "regression",
+      "features": [
+        "dose"
+      ],
+      "target": "conc_mg_L",
+      "result": {
+        "test": "OLS linear regression",
+        "status": "ok",
+        "n": 11,
+        "df_model": 1,
+        "df_resid": 9,
+        "r_squared": 0.32409660500328885,
+        "adj_r_squared": 0.24899622778143204,
+        "rmse": 8.083818883509995,
+        "mae": 4.782830619479669,
+        "f_statistic": 4.315512344842996,
+        "f_p_value": 0.06755129911881089,
+        "ci_level": 0.95,
+        "coefficients": [
+          {
+            "term": "(Intercept)",
+            "estimate": 5.038417052214172,
+            "std_error": 6.396988633379949,
+            "t_statistic": 0.7876232616583602,
+            "p_value": 0.45116088608731353,
+            "ci_lower": -9.432576605122698,
+            "ci_upper": 19.50941070955104
+          },
+          {
+            "term": "dose",
+            "estimate": 3.9575346992729656,
+            "std_error": 1.9050595236189132,
+            "t_statistic": 2.077381126525172,
+            "p_value": 0.06755129911881097,
+            "ci_lower": -0.3520093476378152,
+            "ci_upper": 8.267078746183746
+          }
+        ],
+        "vif": {},
+        "diagnostics": {
+          "residual_normality": {
+            "test": "Shapiro-Wilk (AS R94)",
+            "n": 11,
+            "status": "ok",
+            "W": 0.6281584335563449,
+            "z_stat": 3.8579706962365887,
+            "p_value": 5.716617579396015e-05,
+            "note": ""
+          },
+          "heteroscedasticity_proxy_corr_pred_resid2": {
+            "test": "Pearson correlation",
+            "status": "ok",
+            "n": 11,
+            "r": -0.00928232061572627,
+            "r_squared": 8.616147601313692e-05,
+            "statistic_t": -0.027848161592375846,
+            "df": 9,
+            "p_value": 0.9783909856478812,
+            "ci_level": 0.95,
+            "r_ci_fisher_z": [
+              -0.6057841871866227,
+              0.593899664212976
+            ],
+            "magnitude": "极弱/可忽略（|r|<0.1）"
+          }
+        }
+      }
+    }
+  ],
+  "chart_recommendations": [
+    {
+      "analysis_id": "desc_main",
+      "chart_type": "分布直方图（conc_mg_L）",
+      "rationale": "直观检查偏态、多峰与均值/中位数分离。",
+      "files": {
+        "svg": "charts/desc_main_conc_mg_L_hist.svg"
+      },
+      "svg_path": "charts/desc_main_conc_mg_L_hist.svg"
+    },
+    {
+      "analysis_id": "desc_main",
+      "chart_type": "正态 Q-Q 图（conc_mg_L）",
+      "rationale": "配合 Shapiro-Wilk/D'Agostino 判断正态性假设偏离位置。",
+      "files": {
+        "svg": "charts/desc_main_conc_mg_L_qq.svg"
+      },
+      "svg_path": "charts/desc_main_conc_mg_L_qq.svg"
+    },
+    {
+      "analysis_id": "desc_main",
+      "chart_type": "分布直方图（dose）",
+      "rationale": "直观检查偏态、多峰与均值/中位数分离。",
+      "files": {
+        "svg": "charts/desc_main_dose_hist.svg"
+      },
+      "svg_path": "charts/desc_main_dose_hist.svg"
+    },
+    {
+      "analysis_id": "desc_main",
+      "chart_type": "正态 Q-Q 图（dose）",
+      "rationale": "配合 Shapiro-Wilk/D'Agostino 判断正态性假设偏离位置。",
+      "files": {
+        "svg": "charts/desc_main_dose_qq.svg"
+      },
+      "svg_path": "charts/desc_main_dose_qq.svg"
+    },
+    {
+      "analysis_id": "cmp_conc_group",
+      "chart_type": "分组箱线图（叠抖动散点/离群点）",
+      "rationale": "同步呈现中位数、IQR、个体分布、样本量与异常点，避免柱状图掩盖分布。",
+      "files": {
+        "svg": "charts/cmp_conc_group_boxplot.svg"
+      },
+      "svg_path": "charts/cmp_conc_group_boxplot.svg"
+    },
+    {
+      "analysis_id": "corr_mat",
+      "chart_type": "相关系数热图",
+      "rationale": "全局检视多变量间线性相关强度与潜在共线性风险。",
+      "files": {
+        "svg": "charts/corr_mat_heatmap.svg"
+      },
+      "svg_path": "charts/corr_mat_heatmap.svg"
+    },
+    {
+      "analysis_id": "corr_dose_conc",
+      "chart_type": "散点回归（95%置信带）+ 残差双联图",
+      "rationale": "同时检查线性关系、离群杠杆点与残差异方差/非线性。",
+      "files": {
+        "svg": "charts/corr_dose_conc_scatter_resid.svg"
+      },
+      "svg_path": "charts/corr_dose_conc_scatter_resid.svg"
+    }
+  ],
+  "uncertainty_notes": [
+    "当前运行环境未安装 matplotlib，已自动降级为纯标准库 SVG 矢量图；未生成 300dpi PNG/PDF 预览。",
+    "字段 `id` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。",
+    "字段 `group` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。",
+    "字段 `conc_mg_L` 存在 1 个缺失值，未做静默均值/0 填补。",
+    "字段 `conc_mg_L` 识别并隔离 1 个疑似哨兵值。",
+    "字段 `conc_mg_L` 存在 1 个删失表达式（如 <LOD），已保留未剥离不等号。",
+    "字段 `dose` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。"
+  ]
+}

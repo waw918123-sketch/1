@@ -1,0 +1,50 @@
+{
+  "plan_version": "3.0-explicit",
+  "case_id": "REPLACE_WITH_CASE_ID_FROM_CASE_JSON",
+  "input": {
+    "source_type": "csv_or_sqlite",
+    "path": "/input/data.csv",
+    "expected_sha256": "REPLACE_WITH_SHA256_FROM_INSPECTION_REPORT",
+    "sqlite_table": null,
+    "sql_query": null
+  },
+  "settings": {
+    "alpha": 0.05,
+    "ci_level": 0.95,
+    "multiple_comparison_method": "holm",
+    "outlier_method": "iqr",
+    "outlier_action": "flag",
+    "duplicate_policy": "dedupe_no_id",
+    "primary_key_columns": [],
+    "random_seed": 42,
+    "bootstrap_iterations": 1000
+  },
+  "field_dictionary": {
+    "id": {
+      "role": "identifier",
+      "unit": null
+    },
+    "class_or_group": {
+      "role": "categorical_group",
+      "unit": null,
+      "description": "名义分组列（数值编码如 1/2/3 也必须标记为 categorical_group）"
+    },
+    "metric_a": {
+      "role": "numeric_outcome",
+      "unit": "UNKNOWN_NEEDS_CONFIRMATION",
+      "missing_tokens": ["", "NA", "N/A", "null", "NULL", "NaN", "ND", "."],
+      "sentinel_numeric": [-999, -9999]
+    },
+    "predictor_x": {
+      "role": "numeric_predictor",
+      "unit": "UNKNOWN_NEEDS_CONFIRMATION"
+    }
+  },
+  "analyses": [
+    { "id": "desc_all", "type": "descriptive", "columns": ["metric_a", "predictor_x"] },
+    { "id": "cmp_metric_a", "type": "group_comparison", "outcome": "metric_a", "group": "class_or_group" },
+    { "id": "corr_mat", "type": "correlation_matrix", "columns": ["metric_a", "predictor_x"] },
+    { "id": "corr_xy", "type": "correlation", "x": "predictor_x", "y": "metric_a" },
+    { "id": "ols_main", "type": "regression", "features": ["predictor_x"], "target": "metric_a" }
+  ]
+}

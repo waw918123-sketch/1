@@ -1786,8 +1786,269 @@ def correlation_matrix(
         "pearson_r": pearson_mat,
         "spearman_rho": spearman_mat,
         "pearson_p": p_mat,
+        "pearson_p_bh": _bh_matrix(p_mat, k),
+        "pearson_ci_fisher_z": _ci_matrix(columns_map, names, ci_level),
+        "spearman_p": _sp_p_matrix(columns_map, names, ci_level),
+        "spearman_p_bh": _bh_matrix(_sp_p_matrix(columns_map, names, ci_level), k),
         "pairwise_n": n_mat,
     }
+
+
+def _sp_p_matrix(columns_map: Dict[str, Sequence[Optional[float]]], names: List[str], ci_level: float) -> List[List[Optional[float]]]:
+    k = len(names)
+    mat: List[List[Optional[float]]] = [[None] * k for _ in range(k)]
+    for i in range(k):
+        mat[i][i] = 0.0 if _clean_floats([v for v in columns_map[names[i]] if v is not None]) else None
+        for j in range(i + 1, k):
+            sp = correlation_spearman(columns_map[names[i]], columns_map[names[j]], ci_level=ci_level)
+            mat[i][j] = mat[j][i] = sp.get("p_value")
+    return mat
+
+
+def _ci_matrix(columns_map: Dict[str, Sequence[Optional[float]]], names: List[str], ci_level: float) -> List[List[Optional[List[float]]]]:
+    k = len(names)
+    mat: List[List[Optional[List[float]]]] = [[None] * k for _ in range(k)]
+    for i in range(k):
+        mat[i][i] = [1.0, 1.0]
+        for j in range(i + 1, k):
+            pe = correlation_pearson(columns_map[names[i]], columns_map[names[j]], ci_level=ci_level)
+            ci = pe.get("r_ci_fisher_z")
+            mat[i][j] = mat[j][i] = ci
+    return mat
+
+
+def _bh_matrix(p_mat: List[List[Optional[float]]], k: int) -> List[List[Optional[float]]]:
+    coords: List[Tuple[int, int]] = []
+    raw_ps: List[Optional[float]] = []
+    for i in range(k):
+        for j in range(i + 1, k):
+            coords.append((i, j))
+            raw_ps.append(p_mat[i][j])
+    adj = adjust_pvalues(raw_ps, method="bh")
+    out: List[List[Optional[float]]] = [[None] * k for _ in range(k)]
+    for i in range(k):
+        out[i][i] = 0.0 if p_mat[i][i] == 0.0 else None
+    for (i, j), pa in zip(coords, adj):
+        out[i][j] = out[j][i] = pa
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Studentized Range q 分布与事后多重比较（Tukey-Kramer / Games-Howell / Dunn）
+# ---------------------------------------------------------------------------
+
+def _range_cdf_fixed_s(q_s: float, k: int, n_z: int = 48) -> float:
+    a, b = -6.5, 6.5
+    h = (b - a) / n_z
+    inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+    acc = 0.0
+    for i in range(n_z):
+        z = a + (i + 0.5) * h
+        diff = norm_cdf(z + q_s) - norm_cdf(z)
+        if diff > 0.0:
+            acc += math.exp(-0.5 * z * z) * inv_sqrt_2pi * (diff ** (k - 1))
+    return min(1.0, max(0.0, k * acc * h))
+
+
+def studentized_range_sf(q: float, k: int, df: float) -> float:
+    """Studentized Range Q(k, df) 上尾概率 P(Q >= q)。"""
+    if math.isnan(q) or math.isnan(df) or k < 2 or df <= 0.0:
+        return math.nan
+    if q <= 0.0:
+        return 1.0
+    if math.isinf(q):
+        return 0.0
+    if k == 2:
+        return t_sf_two_sided(q / _SQRT2, df)
+    if df > 5000.0:
+        return min(1.0, max(0.0, 1.0 - _range_cdf_fixed_s(q, k, n_z=72)))
+    s_lo = max(1e-4, math.sqrt(chi2_ppf(1e-6, df) / df))
+    s_hi = math.sqrt(chi2_ppf(1.0 - 1e-6, df) / df)
+    n_s = 36
+    hs = (s_hi - s_lo) / n_s
+    half_df = 0.5 * df
+    log_c = math.log(2.0) + half_df * math.log(half_df) - math.lgamma(half_df)
+    total = 0.0
+    w_sum = 0.0
+    for i in range(n_s):
+        s = s_lo + (i + 0.5) * hs
+        log_pdf = log_c + (df - 1.0) * math.log(s) - half_df * s * s
+        if log_pdf < -60.0:
+            continue
+        w = math.exp(log_pdf) * hs
+        total += w * _range_cdf_fixed_s(q * s, k, n_z=48)
+        w_sum += w
+    cdf = min(1.0, max(0.0, total / w_sum if w_sum > 0.0 else 0.0))
+    return min(1.0, max(0.0, 1.0 - cdf))
+
+
+def studentized_range_ppf(p: float, k: int, df: float) -> float:
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return math.inf
+    target_sf = 1.0 - p
+    lo, hi = 0.0, 8.0
+    while studentized_range_sf(hi, k, df) > target_sf and hi < 64.0:
+        hi *= 2.0
+    for _ in range(42):
+        mid = 0.5 * (lo + hi)
+        if studentized_range_sf(mid, k, df) > target_sf:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-5 * max(1.0, mid):
+            break
+    return 0.5 * (lo + hi)
+
+
+def tukey_kramer_posthoc(groups_dict: Dict[str, Sequence[float]], alpha: float = 0.05, ci_level: float = 0.95) -> List[Dict[str, Any]]:
+    """Tukey-Kramer HSD 事后两两比较（正态 + 方差齐性，支持非等样本量）。"""
+    names = list(groups_dict.keys())
+    groups = [_clean_floats(groups_dict[nm]) for nm in names]
+    k = len(names)
+    ns = [len(g) for g in groups]
+    n_tot = sum(ns)
+    df_w = n_tot - k
+    if k < 2 or df_w <= 0:
+        return []
+    means = [mean_val(g) for g in groups]
+    ss_w = math.fsum(math.fsum((x - means[i]) ** 2 for x in groups[i]) for i in range(k))
+    ms_w = ss_w / df_w
+    q_crit = studentized_range_ppf(ci_level, k, float(df_w))
+    out: List[Dict[str, Any]] = []
+    for i in range(k):
+        for j in range(i + 1, k):
+            diff = means[i] - means[j]
+            se_tk = math.sqrt(0.5 * ms_w * (1.0 / ns[i] + 1.0 / ns[j]))
+            if se_tk == 0.0:
+                q_stat = math.inf if diff != 0.0 else 0.0
+                p_adj = 0.0 if diff != 0.0 else 1.0
+                ci = [diff, diff]
+            else:
+                q_stat = abs(diff) / se_tk
+                p_adj = studentized_range_sf(q_stat, k, float(df_w))
+                half_w = q_crit * se_tk
+                ci = [diff - half_w, diff + half_w]
+            # 效应量：pooled Hedges' g
+            es = two_sample_t_test(groups[i], groups[j], equal_var=True, ci_level=ci_level, labels=(names[i], names[j])).get("effect_size")
+            out.append({
+                "pair": f"{names[i]} vs {names[j]}",
+                "method": "Tukey-Kramer HSD",
+                "statistic": q_stat,
+                "statistic_name": "q",
+                "df": float(df_w),
+                "diff": diff,
+                "diff_ci": ci,
+                "p_raw": p_adj,
+                "p_adjusted": p_adj,
+                "mc_method": "tukey_kramer_hsd",
+                "significant_after_adjustment": (p_adj is not None and p_adj < alpha),
+                "effect_size": es,
+            })
+    return out
+
+
+def games_howell_posthoc(groups_dict: Dict[str, Sequence[float]], alpha: float = 0.05, ci_level: float = 0.95) -> List[Dict[str, Any]]:
+    """Games-Howell 事后两两比较（正态 + 方差不齐，Welch-Satterthwaite 自由度）。"""
+    names = list(groups_dict.keys())
+    groups = [_clean_floats(groups_dict[nm]) for nm in names]
+    k = len(names)
+    if k < 2:
+        return []
+    ns = [len(g) for g in groups]
+    means = [mean_val(g) for g in groups]
+    vars_g = [var_sample(g, ddof=1) for g in groups]
+    out: List[Dict[str, Any]] = []
+    for i in range(k):
+        for j in range(i + 1, k):
+            diff = means[i] - means[j]
+            vi = vars_g[i] / ns[i]
+            vj = vars_g[j] / ns[j]
+            se_gh = math.sqrt(0.5 * (vi + vj))
+            denom = (vi * vi) / (ns[i] - 1) + (vj * vj) / (ns[j] - 1)
+            df_ij = ((vi + vj) ** 2) / denom if denom > 0.0 else float(min(ns[i], ns[j]) - 1)
+            if se_gh == 0.0:
+                q_stat = math.inf if diff != 0.0 else 0.0
+                p_adj = 0.0 if diff != 0.0 else 1.0
+                ci = [diff, diff]
+            else:
+                q_stat = abs(diff) / se_gh
+                p_adj = studentized_range_sf(q_stat, k, df_ij)
+                q_crit = studentized_range_ppf(ci_level, k, df_ij)
+                half_w = q_crit * se_gh
+                ci = [diff - half_w, diff + half_w]
+            es = two_sample_t_test(groups[i], groups[j], equal_var=False, ci_level=ci_level, labels=(names[i], names[j])).get("effect_size")
+            out.append({
+                "pair": f"{names[i]} vs {names[j]}",
+                "method": "Games-Howell",
+                "statistic": q_stat,
+                "statistic_name": "q",
+                "df": df_ij,
+                "diff": diff,
+                "diff_ci": ci,
+                "p_raw": p_adj,
+                "p_adjusted": p_adj,
+                "mc_method": "games_howell",
+                "significant_after_adjustment": (p_adj is not None and p_adj < alpha),
+                "effect_size": es,
+            })
+    return out
+
+
+def dunn_posthoc(groups_dict: Dict[str, Sequence[float]], mc_method: str = "holm", alpha: float = 0.05) -> List[Dict[str, Any]]:
+    """Dunn's 事后两两比较（Kruskal-Wallis 配套，含结校正合并秩方差 + Holm/BH 校正）。"""
+    names = list(groups_dict.keys())
+    groups = [_clean_floats(groups_dict[nm]) for nm in names]
+    k = len(names)
+    if k < 2:
+        return []
+    ns = [len(g) for g in groups]
+    n_tot = sum(ns)
+    combined: List[float] = []
+    for g in groups:
+        combined.extend(g)
+    ranks, ties = average_ranks(combined)
+    tie_corr = math.fsum(t ** 3 - t for t in ties) / (12.0 * (n_tot - 1)) if n_tot > 1 else 0.0
+    base_var = (n_tot * (n_tot + 1)) / 12.0 - tie_corr
+    pos = 0
+    mean_ranks: List[float] = []
+    for ni in ns:
+        mean_ranks.append(math.fsum(ranks[pos : pos + ni]) / ni)
+        pos += ni
+
+    raw_ps: List[Optional[float]] = []
+    out: List[Dict[str, Any]] = []
+    for i in range(k):
+        for j in range(i + 1, k):
+            r_diff = mean_ranks[i] - mean_ranks[j]
+            se = math.sqrt(max(0.0, base_var * (1.0 / ns[i] + 1.0 / ns[j])))
+            if se == 0.0:
+                z_stat = 0.0
+                p_raw = 1.0
+            else:
+                z_stat = r_diff / se
+                p_raw = min(1.0, 2.0 * norm_sf(abs(z_stat)))
+            raw_ps.append(p_raw)
+            med_diff = quantile(sorted(groups[i]), 0.5) - quantile(sorted(groups[j]), 0.5)
+            # Cliff's delta / rank-biserial
+            mwu_es = mann_whitney_u(groups[i], groups[j], labels=(names[i], names[j]), n_boot=0).get("effect_size")
+            out.append({
+                "pair": f"{names[i]} vs {names[j]}",
+                "method": f"Dunn's test ({mc_method.upper()})",
+                "statistic": z_stat,
+                "statistic_name": "z",
+                "diff": med_diff,
+                "diff_ci": None,
+                "p_raw": p_raw,
+                "effect_size": mwu_es,
+            })
+    adj_ps = adjust_pvalues(raw_ps, method=mc_method)
+    for item, pa in zip(out, adj_ps):
+        item["mc_method"] = mc_method
+        item["p_adjusted"] = pa
+        item["significant_after_adjustment"] = (pa is not None and pa < alpha)
+    return out
 
 
 def _log_hypergeom(a: int, b: int, c: int, d: int) -> float:
@@ -1999,58 +2260,34 @@ def auto_compare_groups(
             "pairwise_posthoc": [],
         }
 
-    # 多组 (>=3) 独立比较
+    # 多组 (>=3) 独立比较：精准三路分流 + 对应标准事后检验
     anova_f = one_way_anova(groups, welch=False)
     anova_w = one_way_anova(groups, welch=True)
     kw = kruskal_wallis(groups)
+    grp_clean_dict = {names[i]: groups[i] for i in range(k)}
 
     if all_normal:
         if equal_var:
             primary = anova_f
-            rationale.append(f"{k} 组未显著偏离正态且方差齐性通过，主检验选用 One-way ANOVA（Fisher's F），并报告 Welch ANOVA 与 Kruskal-Wallis 敏感性对照。")
-            pw_parametric = True
+            pairwise = tukey_kramer_posthoc(grp_clean_dict, alpha=alpha, ci_level=ci_level)
+            posthoc_note = f"事后两两比较采用与经典 ANOVA 匹配的 Tukey-Kramer HSD（{len(pairwise)} 对），同步控制家族误差率（FWER）。"
+            rationale.append(f"{k} 组均未显著偏离正态且 Brown-Forsythe 方差齐性通过，主检验选用 One-way ANOVA（Fisher's F）+ Tukey-Kramer HSD。")
         else:
             if anova_w.get("status") == "ok":
                 primary = anova_w
-                rationale.append(f"{k} 组近似正态但方差不齐（Brown-Forsythe p < alpha），主检验选用 Welch's one-way ANOVA。")
-                pw_parametric = True
+                pairwise = games_howell_posthoc(grp_clean_dict, alpha=alpha, ci_level=ci_level)
+                posthoc_note = f"事后两两比较采用与 Welch ANOVA 匹配的 Games-Howell（Welch-Satterthwaite 自由度，{len(pairwise)} 对）。"
+                rationale.append(f"{k} 组近似正态但方差不齐（Brown-Forsythe p < alpha），主检验选用 Welch's ANOVA + Games-Howell。")
             else:
                 primary = kw
-                rationale.append("存在组内方差为 0 导致 Welch ANOVA 不适用，降级为非参数 Kruskal-Wallis H 检验。")
-                pw_parametric = False
+                pairwise = dunn_posthoc(grp_clean_dict, mc_method=mc_method, alpha=alpha)
+                posthoc_note = f"因存在组内方差为 0，降级为 Kruskal-Wallis H + Dunn's test（{mc_method.upper()} 校正，{len(pairwise)} 对）。"
+                rationale.append("存在组内方差为 0 导致 Welch ANOVA 不适用，降级为非参数 Kruskal-Wallis H + Dunn's test。")
     else:
         primary = kw
-        rationale.append(f"{k} 组存在非正态分布或小样本假设风险，主检验选用非参数 Kruskal-Wallis H 检验，避免误套两样本 t 检验或经典 ANOVA。")
-        pw_parametric = False
-
-    # 事后两两比较 + 多重比较校正
-    pairwise: List[Dict[str, Any]] = []
-    raw_ps: List[Optional[float]] = []
-    for i in range(k):
-        for j in range(i + 1, k):
-            if pw_parametric:
-                res = two_sample_t_test(
-                    groups[i], groups[j], equal_var=False, ci_level=ci_level, labels=(names[i], names[j])
-                )
-            else:
-                res = mann_whitney_u(
-                    groups[i], groups[j], ci_level=ci_level, labels=(names[i], names[j]), seed=seed + i * 31 + j, n_boot=min(n_boot, 1000)
-                )
-            raw_ps.append(res.get("p_value"))
-            pairwise.append({
-                "pair": f"{names[i]} vs {names[j]}",
-                "method": res.get("test"),
-                "statistic": res.get("statistic", res.get("z_statistic")),
-                "p_raw": res.get("p_value"),
-                "effect_size": res.get("effect_size"),
-                "diff": res.get("mean_diff", res.get("median_diff")),
-                "diff_ci": res.get("diff_ci", res.get("median_diff_ci_bootstrap")),
-            })
-    adj_ps = adjust_pvalues(raw_ps, method=mc_method)
-    for item, p_adj in zip(pairwise, adj_ps):
-        item["mc_method"] = mc_method
-        item["p_adjusted"] = p_adj
-        item["significant_after_adjustment"] = (p_adj is not None and p_adj < alpha)
+        pairwise = dunn_posthoc(grp_clean_dict, mc_method=mc_method, alpha=alpha)
+        posthoc_note = f"事后两两比较采用与 Kruskal-Wallis 匹配的 Dunn's test（含结校正合并秩方差 + {mc_method.upper()} 校正，{len(pairwise)} 对）。"
+        rationale.append(f"{k} 组存在非正态分布或小样本风险，主检验选用 Kruskal-Wallis H + Dunn's test（{mc_method.upper()}），避免误套两样本 t 检验或经典 ANOVA。")
 
     return {
         "status": "ok",
@@ -2058,7 +2295,7 @@ def auto_compare_groups(
         "k_groups": k,
         "groups": names,
         "alpha": alpha,
-        "mc_method": mc_method,
+        "mc_method": pairwise[0]["mc_method"] if pairwise else mc_method,
         "descriptives": desc_by_group,
         "assumptions": {
             "normality": norm_by_group,
@@ -2074,5 +2311,5 @@ def auto_compare_groups(
             "kruskal_wallis": kw,
         },
         "pairwise_posthoc": pairwise,
-        "posthoc_note": f"事后两两比较已使用 {mc_method.upper()} 方法校正多重检验假阳性（{len(pairwise)} 对）；即使整体检验不显著亦如实披露，但禁止挑选未校正 p 值宣称显著。",
+        "posthoc_note": posthoc_note,
     }

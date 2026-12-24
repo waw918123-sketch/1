@@ -1,0 +1,16 @@
+row_index,disposition,reason,missing_cols,sentinel_cols,censored_cols,outlier_cols
+1,kept,,,,,conc_mg_L
+2,kept,,,,,
+3,kept,,,,,
+4,kept,,conc_mg_L,,,
+5,kept,,,conc_mg_L,,
+6,dedup_removed,排除 ID 列后内容完全重复（dedupe_no_id）,,,,
+7,kept,,,,,
+8,kept,,,,,
+9,kept,,,,conc_mg_L,
+10,kept,,,,,
+11,kept,,,,,conc_mg_L
+12,kept,,,,,
+13,kept,,,,,
+14,kept,,,,,
+15,kept,,,,,

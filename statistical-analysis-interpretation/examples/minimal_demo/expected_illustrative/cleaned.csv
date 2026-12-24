@@ -1,0 +1,15 @@
+id,group,conc_mg_L,dose
+1,Control,0,1.0
+2,Control,10.2,1.1
+3,Control,9.8,0.9
+4,Control,NA,1.0
+5,Control,-999,1.2
+7,TreatA,15.1,3.0
+8,TreatA,14.8,2.9
+9,TreatA,<0.5,2.8
+10,TreatA,15.4,3.1
+11,TreatA,42.0,3.2
+12,TreatB,20.2,4.5
+13,TreatB,20.5,4.7
+14,TreatB,19.9,4.6
+15,TreatB,20.1,4.5

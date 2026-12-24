@@ -1,0 +1,33 @@
+{
+  "plan_version": "3.0-explicit",
+  "case_id": "EXAMPLE-SYNTHETIC-DEMO-001",
+  "input": {
+    "source_type": "csv",
+    "path": "examples/minimal_demo/input/sample_lab.csv",
+    "expected_sha256": null
+  },
+  "settings": {
+    "alpha": 0.05,
+    "ci_level": 0.95,
+    "multiple_comparison_method": "holm",
+    "outlier_method": "iqr",
+    "outlier_action": "flag",
+    "duplicate_policy": "dedupe_no_id",
+    "primary_key_columns": [],
+    "random_seed": 42,
+    "bootstrap_iterations": 500
+  },
+  "field_dictionary": {
+    "id": { "role": "identifier", "unit": null },
+    "group": { "role": "categorical_group", "unit": null },
+    "conc_mg_L": { "role": "numeric_outcome", "unit": "mg/L", "sentinel_numeric": [-999] },
+    "dose": { "role": "numeric_predictor", "unit": "UNKNOWN_NEEDS_CONFIRMATION" }
+  },
+  "analyses": [
+    { "id": "desc_main", "type": "descriptive", "columns": ["conc_mg_L", "dose"] },
+    { "id": "cmp_conc_group", "type": "group_comparison", "outcome": "conc_mg_L", "group": "group" },
+    { "id": "corr_mat", "type": "correlation_matrix", "columns": ["conc_mg_L", "dose"] },
+    { "id": "corr_dose_conc", "type": "correlation", "x": "dose", "y": "conc_mg_L" },
+    { "id": "ols_dose_conc", "type": "regression", "features": ["dose"], "target": "conc_mg_L" }
+  ]
+}

@@ -13,9 +13,9 @@
 | 两独立组 | 2 | 偏离/小样本 | 任意 | Mann-Whitney U（含结校正） | 秩二列相关（Cliff's δ） | 中位数差 Bootstrap CI + HL 位移 |
 | 配对/前后测 | 2 | 差值正态 | — | Paired t-test | Hedges' g_z | 差值 t-CI |
 | 配对/前后测 | 2 | 差值非正态 | — | Wilcoxon signed-rank | 配对秩二列相关 | 中位数差（注明 0 差剔除） |
-| 多独立组 | ≥3 | 满足 | 齐性 | One-way ANOVA（Fisher's F） | η² 与 ω² | 事后 Welch-t + Holm/BH 校正 |
-| 多独立组 | ≥3 | 满足 | 不齐 | Welch's ANOVA | η² 与 ω² | 事后 Welch-t + Holm/BH 校正 |
-| 多独立组 | ≥3 | 偏离/小样本 | 任意 | Kruskal-Wallis H（含结校正） | ε² 与 η²_H | 事后 Mann-Whitney + Holm/BH 校正 |
+| 多独立组 | ≥3 | 满足 | 齐性 | One-way ANOVA（Fisher's F） | η² 与 ω² | **Tukey-Kramer HSD**（Studentized Range q 精确分流 + 95% CI） |
+| 多独立组 | ≥3 | 满足 | 不齐 | Welch's ANOVA | η² 与 ω² | **Games-Howell**（Welch-Satterthwaite 自由度 + 95% CI） |
+| 多独立组 | ≥3 | 偏离/小样本 | 任意 | Kruskal-Wallis H（含结校正） | ε² 与 η²_H | **Dunn's test**（合并秩方差含结校正 + **Holm** 校正） |
 
 > 严禁将 ≥3 组直接拆成多次未校正的两样本 t 检验；即使整体检验显著，两两事后比较亦必须经过 Holm / BH / Bonferroni 校正。
 

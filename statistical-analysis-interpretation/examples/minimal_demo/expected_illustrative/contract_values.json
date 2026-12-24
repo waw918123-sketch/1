@@ -1,0 +1,135 @@
+{
+  "case_id": "EXAMPLE-SYNTHETIC-DEMO-001",
+  "raw_contract_spec": {
+    "required_fields": [
+      "case_id",
+      "status",
+      "summary",
+      "results",
+      "sources",
+      "uncertainty",
+      "change_records"
+    ]
+  },
+  "summary_counts": {
+    "present": 6,
+    "inferred": 1,
+    "unresolved": 0
+  },
+  "fields": {
+    "case_id": {
+      "value": "EXAMPLE-SYNTHETIC-DEMO-001",
+      "provenance": "present",
+      "source": "case.json"
+    },
+    "status": {
+      "value": "complete",
+      "provenance": "present",
+      "source": "verify_analysis.py; unconfirmed_units_flagged"
+    },
+    "summary": {
+      "value": "已完成 EXAMPLE-SYNTHETIC-DEMO-001 显式计划分析：原始 15 行 → 分析 14 行（去重 1，冲突隔离 0），共 5 项统计分析，核验 overall_passed=True。",
+      "provenance": "inferred",
+      "source": "derived_from_analysis_evidence"
+    },
+    "results": {
+      "value": {
+        "analysis_evidence_path": "analysis_evidence.json",
+        "report_path": "report.md",
+        "cleaned_data_path": "cleaned.csv",
+        "row_quality_path": "row_quality.csv",
+        "contract_values_path": "contract_values.json",
+        "n_analyses": 5,
+        "row_conservation": {
+          "n_raw": 15,
+          "n_exact_duplicates_removed": 1,
+          "n_pk_conflict_quarantined": 0,
+          "n_analysis_ready": 14,
+          "conserved": true
+        }
+      },
+      "provenance": "present",
+      "source": "analysis_evidence.json"
+    },
+    "sources": {
+      "value": [
+        {
+          "path": "examples\\minimal_demo\\input\\sample_lab.csv",
+          "sha256": "efffb92d877585cfa4d8ad6f7a5a3492242447834503ffd186e0d124225cb951",
+          "kind": "csv"
+        }
+      ],
+      "provenance": "present",
+      "source": "analysis_evidence.json:metadata"
+    },
+    "uncertainty": {
+      "value": [
+        "当前运行环境未安装 matplotlib，已自动降级为纯标准库 SVG 矢量图；未生成 300dpi PNG/PDF 预览。",
+        "字段 `id` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。",
+        "字段 `group` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。",
+        "字段 `conc_mg_L` 存在 1 个缺失值，未做静默均值/0 填补。",
+        "字段 `conc_mg_L` 识别并隔离 1 个疑似哨兵值。",
+        "字段 `conc_mg_L` 存在 1 个删失表达式（如 <LOD），已保留未剥离不等号。",
+        "字段 `dose` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。"
+      ],
+      "provenance": "present",
+      "source": "analysis_evidence.json:uncertainty_notes"
+    },
+    "change_records": {
+      "value": [
+        {
+          "duplicate_policy": "dedupe_no_id",
+          "exact_duplicates_removed": 1,
+          "pk_conflict_quarantined": 0,
+          "chart_backend": "stdlib_svg_fallback"
+        }
+      ],
+      "provenance": "present",
+      "source": "cleaning_audit.json:row_conservation"
+    }
+  },
+  "result_payload": {
+    "case_id": "EXAMPLE-SYNTHETIC-DEMO-001",
+    "status": "complete",
+    "summary": "已完成 EXAMPLE-SYNTHETIC-DEMO-001 显式计划分析：原始 15 行 → 分析 14 行（去重 1，冲突隔离 0），共 5 项统计分析，核验 overall_passed=True。",
+    "results": {
+      "analysis_evidence_path": "analysis_evidence.json",
+      "report_path": "report.md",
+      "cleaned_data_path": "cleaned.csv",
+      "row_quality_path": "row_quality.csv",
+      "contract_values_path": "contract_values.json",
+      "n_analyses": 5,
+      "row_conservation": {
+        "n_raw": 15,
+        "n_exact_duplicates_removed": 1,
+        "n_pk_conflict_quarantined": 0,
+        "n_analysis_ready": 14,
+        "conserved": true
+      }
+    },
+    "sources": [
+      {
+        "path": "examples\\minimal_demo\\input\\sample_lab.csv",
+        "sha256": "efffb92d877585cfa4d8ad6f7a5a3492242447834503ffd186e0d124225cb951",
+        "kind": "csv"
+      }
+    ],
+    "uncertainty": [
+      "当前运行环境未安装 matplotlib，已自动降级为纯标准库 SVG 矢量图；未生成 300dpi PNG/PDF 预览。",
+      "字段 `id` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。",
+      "字段 `group` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。",
+      "字段 `conc_mg_L` 存在 1 个缺失值，未做静默均值/0 填补。",
+      "字段 `conc_mg_L` 识别并隔离 1 个疑似哨兵值。",
+      "字段 `conc_mg_L` 存在 1 个删失表达式（如 <LOD），已保留未剥离不等号。",
+      "字段 `dose` 未在数据字典中确认单位，标注为 UNKNOWN_NEEDS_CONFIRMATION，请人工核实。"
+    ],
+    "change_records": [
+      {
+        "duplicate_policy": "dedupe_no_id",
+        "exact_duplicates_removed": 1,
+        "pk_conflict_quarantined": 0,
+        "chart_backend": "stdlib_svg_fallback"
+      }
+    ]
+  }
+}

@@ -28,6 +28,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from stats_core import descriptive_stats, detect_outliers  # noqa: E402
+from case_adapter import write_contract_values  # noqa: E402
+
+GROUP_NAME_RE = re.compile(r"(^class$|^target$|^label$|^group$|^grp$|^species$|^cultivar$|^category$|^arm$|^treatment$|^wine_?class$)", re.IGNORECASE)
 
 MISSING_TOKENS = {
     "", "na", "n/a", "null", "none", "nan", "nd", "n.d.", "missing",
@@ -163,9 +166,18 @@ def profile_columns(headers: List[str], rows: List[List[Any]]) -> Dict[str, Any]
                 inferred_type = "categorical" if n_uniq <= max(20, int(0.3 * n_non_null)) else "text"
 
         unit_hint = _infer_unit_from_name(col_name)
+        n_num_uniq = len(set(nums)) if nums else 0
+        all_int_like = bool(nums) and all(abs(v - round(v)) < 1e-12 for v in nums)
+        role_hint = inferred_type
+        if inferred_type == "numeric" and all_int_like and 2 <= n_num_uniq <= 12 and GROUP_NAME_RE.search(col_name.strip()):
+            role_hint = "categorical_group_numeric_coded"
+        elif inferred_type == "categorical" and len(str_counter) <= 12:
+            role_hint = "categorical_group"
         profile: Dict[str, Any] = {
             "name": col_name,
             "inferred_type": inferred_type,
+            "role_hint": role_hint,
+            "n_numeric_unique": n_num_uniq if nums else 0,
             "unit_hint_from_name": unit_hint,
             "unit_status": "hint_in_header_verify_dictionary" if unit_hint else "unknown_needs_dictionary",
             "n_rows": n_rows,
@@ -331,55 +343,22 @@ def check_optional_packages() -> Dict[str, Optional[str]]:
 
 
 def init_partial_result(case_json_path: Path, init_result_path: Path, inspection: Dict[str, Any]) -> Dict[str, Any]:
-    """根据 case.json 的 output_contract 初始化诚实的 partial result.json 骨架。"""
-    case_data: Dict[str, Any] = {}
-    if case_json_path.exists():
-        try:
-            case_data = json.loads(case_json_path.read_text(encoding="utf-8"))
-        except Exception:
-            case_data = {}
-    case_id = case_data.get("case_id") or case_data.get("id") or "unknown_case"
-    contract = case_data.get("output_contract")
-    result: Dict[str, Any] = {}
-
-    if isinstance(contract, dict):
-        # 保留所有原始 output_contract 顶层键
-        required = contract.get("required_fields")
-        if isinstance(required, list):
-            for k in required:
-                if isinstance(k, str):
-                    result[k] = None
-        fields_map = contract.get("fields")
-        if isinstance(fields_map, dict):
-            for k in fields_map.keys():
-                result[k] = None
-        for k in contract.keys():
-            if k not in ("required_fields", "fields", "schema", "description", "notes", "format"):
-                result.setdefault(k, None)
-    elif isinstance(contract, list):
-        for k in contract:
-            if isinstance(k, str):
-                result[k] = None
-
-    result["case_id"] = case_id
+    """根据 case.json 的 output_contract 生成 contract_values.json 与诚实 partial result.json 骨架。"""
+    cv_path = init_result_path.parent / "contract_values.json"
+    cv_doc = write_contract_values(case_json_path, cv_path, evidence=None)
+    result = dict(cv_doc["result_payload"])
     result["status"] = "partial"
-    result.setdefault("summary", "前置只读探查已完成，尚未执行正式统计分析流水线。")
-    result.setdefault(
-        "sources",
-        [
-            {"path": f["file"], "sha256": f["sha256"], "kind": f["kind"]}
-            for f in inspection.get("files", [])
-            if f.get("sha256")
-        ],
-    )
-    result.setdefault(
-        "uncertainty",
-        [
-            "当前为阶段 1 初始化的 partial 骨架，推断统计、效应量与置信区间尚未计算。",
-            "请结合数据字典核实所有标记为 unknown_needs_dictionary 的字段单位与语义。",
-        ],
-    )
-    result.setdefault("change_records", [])
+    result.setdefault("summary", "前置只读探查已完成，待 Agent 根据 task.md 核对显式 plan.json 后执行统计分析。")
+    result["sources"] = [
+        {"path": f["file"], "sha256": f["sha256"], "kind": f["kind"]}
+        for f in inspection.get("files", [])
+        if f.get("sha256")
+    ]
+    result["uncertainty"] = [
+        "当前为阶段 1 初始化的 partial 骨架，推断统计、效应量与置信区间尚未计算。",
+        "请核对 contract_values.json 中标记为 unresolved 的字段，以及 unknown_needs_dictionary 的字段单位。",
+    ]
+    result["change_records"] = []
     init_result_path.parent.mkdir(parents=True, exist_ok=True)
     init_result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     return result

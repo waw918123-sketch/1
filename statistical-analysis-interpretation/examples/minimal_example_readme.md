@@ -1,16 +1,18 @@
-# 最小调用示例说明（EXAMPLE ONLY — 非正式测试案例）
+# 最小调用示例说明（ILLUSTRATIVE EXAMPLE ONLY — 非正式测试案例）
 
-> **声明**：本目录下全部数据与输出均为人工构造的最小合成示例，仅用于演示本 Skill 的输入接口、分析计划格式与输出结构，**绝非**正式评测案例或基准答案。
+> **声明**：`examples/minimal_demo/` 下全部输入与 `expected_illustrative/` 示意产物均由人工合成的 15 行脏数据表（`sample_lab.csv`）经本 Skill 确定性流水线实际生成，**仅用于演示高分交付物结构、数字溯源与契约映射，绝非正式评测案例或答案**。
 
-## 示例文件
-- `minimal_example_data.csv`：12 行合成脏数据（含 3 组、真值 `0`、缺失 `NA`、哨兵 `-999`、删失 `<0.5`、精确重复 1 行、明显离群值 1 个）。
-- `minimal_example_plan.json`：对应声明式分析计划（运行时将 `expected_sha256` 替换为实际探查值或留空）。
-- `minimal_example_output.json`：示意性汇总输出结构（标注 `example_only: true`）。
+## 目录结构
+- `minimal_demo/input/`：`case.json`、`task.md`、`sample_lab.csv`（含 3 组、真值 `0`、缺失 `NA`、哨兵 `-999`、删失 `<0.5`、排除 ID 列后的重复行 1 条、离群点 1 个）。
+- `minimal_demo/plan.json`：显式声明式分析计划（采用 `dedupe_no_id` 去重，示范 `dose` 未知单位保留 `UNKNOWN_NEEDS_CONFIRMATION`）。
+- `minimal_demo/expected_illustrative/`：完全自洽的 8 个核心示意产物：
+  - `raw_snapshot.csv`、`cleaned.csv`、`row_quality.csv`
+  - `analysis_evidence.json`、`contract_values.json`
+  - `report.md`、`result.json`、`run.log`
 
-## 运行方式
+## 复跑命令（在 `submission/` 目录下）
 ```bash
-# 在 submission/ 目录下执行（建议使用 -B 避免生成 __pycache__）
-python3 -B scripts/inspect_inputs.py --input-dir examples --out /tmp/ex_insp.json
-python3 -B scripts/analyze_pipeline.py --plan examples/minimal_example_plan.json --out-dir /tmp/ex_out
-python3 -B scripts/verify_analysis.py --out-dir /tmp/ex_out
+python3 -B scripts/inspect_inputs.py --input-dir examples/minimal_demo/input --out /tmp/demo_insp.json --init-result /tmp/demo_out/result.json
+python3 -B scripts/analyze_pipeline.py --plan examples/minimal_demo/plan.json --case-json examples/minimal_demo/input/case.json --out-dir /tmp/demo_out
+python3 -B scripts/verify_analysis.py --out-dir /tmp/demo_out --case-json examples/minimal_demo/input/case.json --result-json /tmp/demo_out/result.json
 ```

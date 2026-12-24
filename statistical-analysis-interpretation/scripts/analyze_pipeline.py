@@ -34,6 +34,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import inspect_inputs as ii  # noqa: E402
 import render_charts as rc_mod  # noqa: E402
 import stats_core as sc  # noqa: E402
+from case_adapter import write_contract_values  # noqa: E402
 from verify_analysis import verify_directory  # noqa: E402
 
 DEFAULT_MISSING_TOKENS = ii.MISSING_TOKENS
@@ -182,44 +183,110 @@ def clean_and_audit(
     raw_rows: List[Dict[str, Any]],
     settings: Dict[str, Any],
     field_dict: Dict[str, Any],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
+    """执行零填补审计，支持 exact_dedup / dedupe_no_id / primary_key_dedup / keep_all。"""
     dup_policy = settings.get("duplicate_policy", "exact_dedup")
     pk_cols = settings.get("primary_key_columns") or []
+    id_cols = {
+        h for h in headers
+        if (field_dict.get(h, {}).get("role") == "identifier") or ID_NAME_RE.search(h)
+    }
+    if dup_policy == "dedupe_no_id":
+        dedup_cols = [h for h in headers if h not in id_cols] or headers
+    else:
+        dedup_cols = headers
+
     change_log: List[Dict[str, Any]] = []
+    row_quality: List[Dict[str, Any]] = []
     n_raw = len(raw_rows)
     seen_exact: set = set()
-    kept_after_exact: List[Dict[str, Any]] = []
+    kept_with_idx: List[Tuple[int, Dict[str, Any]]] = []
     n_exact_removed = 0
     n_conflict_quarantined = 0
 
+    def _row_flags(r: Dict[str, Any]) -> Tuple[List[str], List[str], List[str]]:
+        miss_c, sent_c, cens_c = [], [], []
+        for h in headers:
+            fcfg = field_dict.get(h, {})
+            if fcfg.get("role") in ("identifier", "categorical_group", "other_text"):
+                continue
+            mtokens = {t.lower() for t in fcfg.get("missing_tokens", DEFAULT_MISSING_TOKENS)}
+            svals = {float(v) for v in fcfg.get("sentinel_numeric", [])}
+            _, tag = _parse_numeric_cell(r.get(h), mtokens, svals)
+            if tag in ("missing_null", "missing_token"):
+                miss_c.append(h)
+            elif tag == "sentinel_numeric":
+                sent_c.append(h)
+            elif tag == "censored_expression":
+                cens_c.append(h)
+        return miss_c, sent_c, cens_c
+
+    row_status_map: Dict[int, Dict[str, Any]] = {}
     for idx, r in enumerate(raw_rows, start=1):
-        sig = tuple("" if r.get(h) is None else str(r.get(h)).strip() for h in headers)
-        if dup_policy in ("exact_dedup", "primary_key_dedup") and sig in seen_exact:
+        miss_c, sent_c, cens_c = _row_flags(r)
+        row_status_map[idx] = {
+            "row_index": idx,
+            "disposition": "kept",
+            "reason": "",
+            "missing_cols": ";".join(miss_c),
+            "sentinel_cols": ";".join(sent_c),
+            "censored_cols": ";".join(cens_c),
+            "outlier_cols": "",
+        }
+        sig = tuple("" if r.get(h) is None else str(r.get(h)).strip() for h in dedup_cols)
+        if dup_policy in ("exact_dedup", "dedupe_no_id", "primary_key_dedup") and sig in seen_exact:
             n_exact_removed += 1
-            change_log.append({"row_index": idx, "action": "dedup_exact_removed", "reason": "与先前记录完全一致（去首尾空白）"})
+            rsn = "排除 ID 列后内容完全重复（dedupe_no_id）" if dup_policy == "dedupe_no_id" else "与先前记录完全一致（去首尾空白）"
+            row_status_map[idx]["disposition"] = "dedup_removed"
+            row_status_map[idx]["reason"] = rsn
+            change_log.append({"row_index": idx, "action": "dedup_exact_removed", "policy": dup_policy, "reason": rsn})
             continue
         seen_exact.add(sig)
-        kept_after_exact.append(r)
+        kept_with_idx.append((idx, r))
 
-    final_rows = kept_after_exact
+    final_pairs = kept_with_idx
     if dup_policy == "primary_key_dedup" and pk_cols:
-        groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = defaultdict(list)
-        for r in kept_after_exact:
+        groups: Dict[Tuple[str, ...], List[Tuple[int, Dict[str, Any]]]] = defaultdict(list)
+        for idx, r in kept_with_idx:
             key = tuple(str(r.get(c, "")).strip() for c in pk_cols)
-            groups[key].append(r)
-        deduped: List[Dict[str, Any]] = []
+            groups[key].append((idx, r))
+        deduped: List[Tuple[int, Dict[str, Any]]] = []
         for key, grp in groups.items():
             if len(grp) == 1:
                 deduped.append(grp[0])
             else:
                 n_conflict_quarantined += len(grp)
+                for idx, _ in grp:
+                    row_status_map[idx]["disposition"] = "pk_conflict_quarantined"
+                    row_status_map[idx]["reason"] = "主键相同但非主键字段存在冲突，整组隔离"
                 change_log.append({
                     "action": "quarantine_pk_conflict",
                     "primary_key": dict(zip(pk_cols, key)),
                     "count": len(grp),
                     "reason": "主键相同但非主键字段存在冲突，整组隔离避免误删真实差异",
                 })
-        final_rows = deduped
+        final_pairs = deduped
+
+    final_rows = [r for _, r in final_pairs]
+
+    # 对保留行的数值列标记 IQR 离群点回写至 row_quality
+    out_method = str(settings.get("outlier_method", "iqr"))
+    out_hits_by_row: Dict[int, List[str]] = defaultdict(list)
+    for h in headers:
+        fcfg = field_dict.get(h, {})
+        if fcfg.get("role") not in ("numeric_outcome", "numeric_predictor"):
+            continue
+        mtokens = {t.lower() for t in fcfg.get("missing_tokens", DEFAULT_MISSING_TOKENS)}
+        svals = {float(v) for v in fcfg.get("sentinel_numeric", [])}
+        vals: List[Optional[float]] = [_parse_numeric_cell(r.get(h), mtokens, svals)[0] for r in final_rows]
+        ochk = sc.detect_outliers(vals, method=out_method)
+        for pos in ochk.get("outlier_indices", []):
+            if pos < len(final_pairs):
+                out_hits_by_row[final_pairs[pos][0]].append(h)
+    for idx in sorted(row_status_map.keys()):
+        if idx in out_hits_by_row:
+            row_status_map[idx]["outlier_cols"] = ";".join(out_hits_by_row[idx])
+        row_quality.append(row_status_map[idx])
 
     col_audits: Dict[str, Any] = {}
     for h in headers:
@@ -252,15 +319,16 @@ def clean_and_audit(
             "conserved": (n_raw == len(final_rows) + n_exact_removed + n_conflict_quarantined),
         },
         "duplicate_policy": dup_policy,
+        "dedup_columns_used": dedup_cols,
         "primary_key_columns": pk_cols,
         "outlier_policy": {
-            "method": settings.get("outlier_method", "iqr"),
+            "method": out_method,
             "action": settings.get("outlier_action", "flag"),
             "note": "默认仅标记不删除异常值，并同步披露去异常前/后与参数/非参数敏感性对照。",
         },
         "columns": col_audits,
     }
-    return final_rows, audit, change_log
+    return final_rows, row_quality, audit, change_log
 
 
 def _extract_numeric_series(rows: List[Dict[str, Any]], col: str, field_dict: Dict[str, Any]) -> Tuple[List[Optional[float]], Dict[str, int]]:
@@ -375,9 +443,14 @@ def render_report_md(results_doc: Dict[str, Any]) -> str:
                 lines.append(f"| 去异常值后（剔除 {osens.get('n_outliers_excluded',0)} 点） | {spt.get('test', 'NA')} | {_fmt_num(spt.get('p_value'))} |")
             pw = res.get("pairwise_posthoc") or []
             if pw:
-                lines.extend(["", f"#### 事后两两比较（强制多重比较校正：{res.get('mc_method','holm').upper()}）", "| 配对比较 | 方法 | 原始 p | 校正后 p | 校正后显著 |", "|---|---|---:|---:|---|"])
+                lines.extend(["", f"#### 事后两两比较（{res.get('posthoc_note', res.get('mc_method', 'holm'))}）", "| 配对比较 | 方法 | 统计量 | 差值 | 95% CI | 原始 p | 校正后 p | 显著 |", "|---|---|---:|---:|---|---:|---:|---|"])
                 for pwi in pw:
-                    lines.append(f"| {pwi['pair']} | {pwi['method']} | {_fmt_num(pwi['p_raw'])} | {_fmt_num(pwi['p_adjusted'])} | {pwi['significant_after_adjustment']} |")
+                    ci = pwi.get("diff_ci")
+                    ci_s = f"[{_fmt_num(ci[0])}, {_fmt_num(ci[1])}]" if ci else "NA"
+                    sn = pwi.get("statistic_name", "stat")
+                    lines.append(
+                        f"| {pwi['pair']} | {pwi['method']} | {sn}={_fmt_num(pwi.get('statistic'))} | {_fmt_num(pwi.get('diff'))} | {ci_s} | {_fmt_num(pwi['p_raw'])} | {_fmt_num(pwi['p_adjusted'])} | {pwi['significant_after_adjustment']} |"
+                    )
         elif atype == "correlation":
             pe = item["pearson"]
             sp = item["spearman"]
@@ -386,8 +459,23 @@ def render_report_md(results_doc: Dict[str, Any]) -> str:
             lines.append(f"- Spearman ρ = `{_fmt_num(sp.get('rho'))}`，p = `{_fmt_num(sp.get('p_value'))}`（{sp.get('magnitude','')}）")
             lines.append(f"- 统计显著 vs 实际意义：{_significance_vs_practical(pe.get('p_value'), alpha, pe.get('magnitude',''))}")
         elif atype == "correlation_matrix":
-            labels = item.get("matrix", {}).get("labels", [])
-            lines.append(f"- 变量矩阵（{len(labels)} 列）：`{', '.join(labels)}`（已生成相关系数热图）")
+            mat = item.get("matrix", {})
+            labels = mat.get("labels", [])
+            lines.append(f"- 变量矩阵（{len(labels)} 列）：`{', '.join(labels)}`（已生成相关系数热图，并在 JSON 保留成对 Fisher-z 95% CI 与 BH-FDR 校正 p 值）")
+            pr = mat.get("pearson_r") or []
+            pp_bh = mat.get("pearson_p_bh") or []
+            pci = mat.get("pearson_ci_fisher_z") or []
+            if len(labels) >= 2 and pr and pp_bh:
+                pairs_list = []
+                for i in range(len(labels)):
+                    for j in range(i + 1, len(labels)):
+                        if pr[i][j] is not None:
+                            pairs_list.append((abs(pr[i][j]), labels[i], labels[j], pr[i][j], pci[i][j] if pci else None, pp_bh[i][j]))
+                pairs_list.sort(reverse=True)
+                lines.extend(["", "| 变量对（按 |r| 降序 Top 8） | Pearson r | 95% CI (Fisher-z) | BH-FDR p |", "|---|---:|---|---:|"])
+                for _, lx, ly, rv, ci, pbh in pairs_list[:8]:
+                    ci_s = f"[{_fmt_num(ci[0])}, {_fmt_num(ci[1])}]" if ci else "NA"
+                    lines.append(f"| `{lx}` vs `{ly}` | {_fmt_num(rv)} | {ci_s} | {_fmt_num(pbh)} |")
         elif atype == "regression":
             res = item["result"]
             lines.append(f"- 目标：`{item['target']}` ~ `{' + '.join(item['features'])}`（n={res.get('n', 'NA')}）")
@@ -440,10 +528,22 @@ def render_report_md(results_doc: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def execute_plan(plan: Dict[str, Any], out_dir: Path, plan_path: Path) -> Dict[str, Any]:
+def _write_csv(path: Path, headers: List[str], rows: List[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({h: ("" if r.get(h) is None else r.get(h)) for h in headers})
+
+
+def execute_plan(plan: Dict[str, Any], out_dir: Path, plan_path: Path, case_json_path: Optional[Path] = None) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     charts_dir = out_dir / "charts"
     backend_info = rc_mod.get_chart_backend_info()
+    log_lines: List[str] = [
+        f"[{datetime.now(timezone.utc).isoformat()}] START execute_plan plan={plan_path} out_dir={out_dir}"
+    ]
 
     settings = {
         "alpha": 0.05,
@@ -460,7 +560,15 @@ def execute_plan(plan: Dict[str, Any], out_dir: Path, plan_path: Path) -> Dict[s
     field_dict = plan.get("field_dictionary") or {}
 
     headers, raw_rows, src_meta, sql_log = load_input_table(plan["input"])
-    clean_rows, audit, change_log = clean_and_audit(headers, raw_rows, settings, field_dict)
+    clean_rows, row_quality, audit, change_log = clean_and_audit(headers, raw_rows, settings, field_dict)
+    _write_csv(out_dir / "raw_snapshot.csv", headers, raw_rows)
+    _write_csv(out_dir / "cleaned.csv", headers, clean_rows)
+    rq_headers = ["row_index", "disposition", "reason", "missing_cols", "sentinel_cols", "censored_cols", "outlier_cols"]
+    _write_csv(out_dir / "row_quality.csv", rq_headers, row_quality)
+    rc_info = audit["row_conservation"]
+    log_lines.append(
+        f"[{datetime.now(timezone.utc).isoformat()}] AUDIT raw={rc_info['n_raw']} cleaned={rc_info['n_analysis_ready']} dedup={rc_info['n_exact_duplicates_removed']} quarantined={rc_info['n_pk_conflict_quarantined']} policy={audit['duplicate_policy']}"
+    )
 
     analyses_out: List[Dict[str, Any]] = []
     chart_recs: List[Dict[str, Any]] = []
@@ -641,7 +749,7 @@ def execute_plan(plan: Dict[str, Any], out_dir: Path, plan_path: Path) -> Dict[s
             analyses_out.append({"id": tid, "type": ttype, "row": rc_name, "col": cc_name, "result": res})
 
     results_doc: Dict[str, Any] = {
-        "schema_version": "2.0",
+        "schema_version": "3.0",
         "metadata": {
             "case_id": plan.get("case_id", "unknown_case"),
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -661,7 +769,9 @@ def execute_plan(plan: Dict[str, Any], out_dir: Path, plan_path: Path) -> Dict[s
         "uncertainty_notes": uncertainty_notes,
     }
 
-    (out_dir / "analysis_results.json").write_text(json.dumps(results_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    ev_json = json.dumps(results_doc, ensure_ascii=False, indent=2)
+    (out_dir / "analysis_evidence.json").write_text(ev_json, encoding="utf-8")
+    (out_dir / "analysis_results.json").write_text(ev_json, encoding="utf-8")
     (out_dir / "cleaning_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "sql_query_log.json").write_text(json.dumps(sql_log, ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "chart_recommendations.json").write_text(json.dumps({"chart_backend": backend_info, "charts": chart_recs}, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -670,11 +780,24 @@ def execute_plan(plan: Dict[str, Any], out_dir: Path, plan_path: Path) -> Dict[s
         "\n".join(json.dumps(e, ensure_ascii=False) for e in change_log) + ("\n" if change_log else ""),
         encoding="utf-8",
     )
-    (out_dir / "analysis_report.md").write_text(render_report_md(results_doc), encoding="utf-8")
+    rep_md = render_report_md(results_doc)
+    (out_dir / "report.md").write_text(rep_md, encoding="utf-8")
+    (out_dir / "analysis_report.md").write_text(rep_md, encoding="utf-8")
+
+    # 若提供 case.json，显式生成 contract_values.json 与 result.json
+    if case_json_path and case_json_path.exists():
+        cv_doc = write_contract_values(case_json_path, out_dir / "contract_values.json", evidence=results_doc, verification={"overall_passed": False})
+        (out_dir / "result.json").write_text(json.dumps(cv_doc["result_payload"], ensure_ascii=False, indent=2), encoding="utf-8")
+
+    log_lines.append(f"[{datetime.now(timezone.utc).isoformat()}] DONE analyses={len(analyses_out)} charts={len(chart_recs)} backend={backend_info['backend']}")
+    (out_dir / "run.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
     artifact_files = [
-        "analysis_results.json", "analysis_report.md", "cleaning_audit.json",
-        "sql_query_log.json", "chart_recommendations.json", "plan_applied.json", "change_log.jsonl",
+        "raw_snapshot.csv", "cleaned.csv", "row_quality.csv",
+        "analysis_evidence.json", "analysis_results.json",
+        "report.md", "analysis_report.md", "cleaning_audit.json",
+        "sql_query_log.json", "chart_recommendations.json", "plan_applied.json",
+        "change_log.jsonl", "run.log",
     ]
     hashes = {fn: sha256_file(out_dir / fn) for fn in artifact_files if (out_dir / fn).exists()}
     manifest = {
@@ -756,7 +879,15 @@ def _auto_build_plan(in_dir: Path, insp: Dict[str, Any], case_data: Dict[str, An
         else:
             field_dict[nm] = {"role": "other_text", "unit": None}
 
-    # 若无显式字符串分组列，尝试识别低基数整数/类别编码列（如 class/target/species/label/group/cultivar）
+    # 若无显式字符串分组列，使用 inspect_inputs 的 numeric_coded 名义分组识别（如 Wine class 1/2/3）
+    if not cat_cols:
+        for cp in cols:
+            nm = cp["name"]
+            if cp.get("role_hint") == "categorical_group_numeric_coded" and nm in num_cols:
+                cat_cols.append(nm)
+                num_cols.remove(nm)
+                field_dict[nm]["role"] = "categorical_group"
+                field_dict[nm]["unit"] = None
     if not cat_cols:
         group_name_re = re.compile(r"(class|target|label|group|grp|species|cultivar|category|type|arm|treatment)", re.IGNORECASE)
         for nm in list(num_cols):
@@ -836,52 +967,12 @@ def _populate_result_json(
     results_doc: Dict[str, Any],
     verification: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """填充最终 result.json，完整保留原始 case_id 与全部 output_contract 键。"""
-    base = ii.init_partial_result(case_json_path, result_path, insp)
-    all_ok = bool(verification.get("overall_passed"))
-    base["status"] = "complete" if all_ok else "partial"
-    meta = results_doc["metadata"]
-    rc = results_doc["cleaning_audit"]["row_conservation"]
-    base["summary"] = (
-        f"已完成 {meta['case_id']} 自动只读探查、清洗审计（原始 {rc['n_raw']} 行 → 分析 {rc['n_analysis_ready']} 行，精确去重 {rc['n_exact_duplicates_removed']}，冲突隔离 {rc['n_pk_conflict_quarantined']}）、"
-        f"{len(results_doc['analyses'])} 项统计分析、{len(results_doc['chart_recommendations'])} 组图表与程序化报告，独立核验 overall_passed={all_ok}。"
-    )
-    base["uncertainty"] = results_doc.get("uncertainty_notes", [])
-    base["sources"] = [
-        {"path": meta["source_path"], "sha256": meta["source_sha256"], "kind": meta["source_type"]}
-    ]
-    base["change_records"] = [
-        {
-            "exact_duplicates_removed": rc["n_exact_duplicates_removed"],
-            "pk_conflict_quarantined": rc["n_pk_conflict_quarantined"],
-            "chart_backend": results_doc.get("chart_backend", {}).get("backend"),
-        }
-    ]
-    # 兼容常见契约键名称，不破坏既有键
-    for k in list(base.keys()):
-        if base[k] is None:
-            if k in ("results", "analysis", "outputs", "analysis_results"):
-                base[k] = {
-                    "analysis_results_path": "analysis_results.json",
-                    "report_path": "analysis_report.md",
-                    "cleaning_audit_path": "cleaning_audit.json",
-                    "sql_query_log_path": "sql_query_log.json",
-                    "chart_recommendations_path": "chart_recommendations.json",
-                    "verification_report_path": "verification_report.json",
-                    "n_analyses": len(results_doc["analyses"]),
-                }
-            elif k in ("artifacts", "files"):
-                base[k] = [
-                    "analysis_results.json", "analysis_report.md", "cleaning_audit.json",
-                    "sql_query_log.json", "chart_recommendations.json", "run_manifest.json",
-                    "verification_report.json",
-                ]
-            elif k in ("metrics", "statistics"):
-                base[k] = {"row_conservation": rc, "n_analyses": len(results_doc["analyses"])}
-            elif k in ("limitations", "issues", "exceptions", "warnings"):
-                base[k] = results_doc.get("uncertainty_notes", [])
-    result_path.write_text(json.dumps(base, ensure_ascii=False, indent=2), encoding="utf-8")
-    return base
+    """通过 case_adapter 显式映射生成 contract_values.json 与 result.json。"""
+    cv_path = result_path.parent / "contract_values.json"
+    cv_doc = write_contract_values(case_json_path, cv_path, evidence=results_doc, verification=verification)
+    payload = dict(cv_doc["result_payload"])
+    result_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
 
 
 def run_auto_mode(in_dir: Path, out_dir: Path, work_dir: Path) -> int:
@@ -891,7 +982,6 @@ def run_auto_mode(in_dir: Path, out_dir: Path, work_dir: Path) -> int:
     result_path = out_dir / "result.json"
     case_json_path = in_dir / "case.json"
 
-    # 1. 只读探查 + 早存 partial result.json
     import subprocess
     subprocess.run(
         [sys.executable, "-B", str(SCRIPT_DIR / "inspect_inputs.py"), "--input-dir", str(in_dir), "--out", str(insp_path), "--init-result", str(result_path)],
@@ -900,28 +990,23 @@ def run_auto_mode(in_dir: Path, out_dir: Path, work_dir: Path) -> int:
     insp = json.loads(insp_path.read_text(encoding="utf-8"))
     case_data = json.loads(case_json_path.read_text(encoding="utf-8")) if case_json_path.exists() else {}
 
-    # 2. 自动构建分析计划
     plan = _auto_build_plan(in_dir, insp, case_data)
     plan_path = work_dir / "analysis_plan.json"
     plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 3. 执行流水线
-    results_doc = execute_plan(plan, out_dir, plan_path)
+    results_doc = execute_plan(plan, out_dir, plan_path, case_json_path=case_json_path if case_json_path.exists() else None)
 
-    # 4. 首次核验并写入 result.json，再做带 result.json 的完整契约核验
     ver_tmp = verify_directory(out_dir)
     _populate_result_json(case_json_path, result_path, insp, results_doc, ver_tmp)
     ver_final = verify_directory(out_dir, case_json_path if case_json_path.exists() else None, result_path)
     (out_dir / "verification_report.json").write_text(json.dumps(ver_final, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 终态同步
-    res_obj = json.loads(result_path.read_text(encoding="utf-8"))
-    res_obj["status"] = "complete" if ver_final["overall_passed"] else "partial"
-    result_path.write_text(json.dumps(res_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 终态回填 contract_values.json & result.json
+    _populate_result_json(case_json_path, result_path, insp, results_doc, ver_final)
 
     print(json.dumps({
-        "status": res_obj["status"],
-        "mode": "auto",
+        "status": "complete" if ver_final["overall_passed"] else "partial",
+        "mode": "auto_draft",
         "out_dir": str(out_dir),
         "n_analyses": len(results_doc["analyses"]),
         "n_charts": len(results_doc["chart_recommendations"]),
@@ -932,29 +1017,45 @@ def run_auto_mode(in_dir: Path, out_dir: Path, work_dir: Path) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="科研统计分析流水线（支持 --auto 与 --plan 模式）")
-    parser.add_argument("--auto", action="store_true", help="一键端到端自动探查、建计划、分析、出图、写 result.json 并核验")
+    parser = argparse.ArgumentParser(description="科研统计分析流水线（显式 --plan 优先；--auto 仅作可选草案）")
+    parser.add_argument("--plan", default=None, help="推荐：显式声明式 analysis_plan.json 路径")
+    parser.add_argument("--case-json", default=None, help="可选：case.json 路径（用于生成 contract_values.json 与 result.json）")
+    parser.add_argument("--auto", action="store_true", help="可选快捷草案：自动探查生成 plan 并运行（复杂题仍应先核对显式 plan.json）")
     parser.add_argument("--input-dir", default="/input", help="--auto 模式输入目录（默认 /input）")
     parser.add_argument("--work-dir", default="/app/work", help="--auto 模式中间目录（默认 /app/work）")
-    parser.add_argument("--plan", default=None, help="声明式 analysis_plan.json 路径")
     parser.add_argument("--out-dir", required=True, help="输出目录（通常为 /app/output）")
     args = parser.parse_args()
 
+    out_dir = Path(args.out_dir)
     if args.auto:
-        return run_auto_mode(Path(args.input_dir), Path(args.out_dir), Path(args.work_dir))
+        return run_auto_mode(Path(args.input_dir), out_dir, Path(args.work_dir))
     if not args.plan:
-        parser.error("必须指定 --auto 或 --plan <path>")
+        parser.error("推荐传入 --plan <path>；或显式使用 --auto")
     plan_path = Path(args.plan)
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    results_doc = execute_plan(plan, Path(args.out_dir), plan_path)
+    cj = Path(args.case_json) if args.case_json else None
+    results_doc = execute_plan(plan, out_dir, plan_path, case_json_path=cj)
+    if cj and cj.exists():
+        ver_tmp = verify_directory(out_dir)
+        cv_doc = write_contract_values(cj, out_dir / "contract_values.json", evidence=results_doc, verification=ver_tmp)
+        (out_dir / "result.json").write_text(json.dumps(cv_doc["result_payload"], ensure_ascii=False, indent=2), encoding="utf-8")
+        ver_final = verify_directory(out_dir, cj, out_dir / "result.json")
+        (out_dir / "verification_report.json").write_text(json.dumps(ver_final, ensure_ascii=False, indent=2), encoding="utf-8")
+        cv_doc2 = write_contract_values(cj, out_dir / "contract_values.json", evidence=results_doc, verification=ver_final)
+        (out_dir / "result.json").write_text(json.dumps(cv_doc2["result_payload"], ensure_ascii=False, indent=2), encoding="utf-8")
+        ver_ok = bool(ver_final["overall_passed"])
+    else:
+        ver_ok = None
     print(json.dumps({
         "status": "ok",
-        "out_dir": str(args.out_dir),
+        "mode": "explicit_plan",
+        "out_dir": str(out_dir),
         "n_analyses": len(results_doc["analyses"]),
         "n_charts": len(results_doc["chart_recommendations"]),
         "chart_backend": results_doc["chart_backend"]["backend"],
+        "verification_passed": ver_ok,
     }, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if (ver_ok is None or ver_ok) else 1
 
 
 if __name__ == "__main__":

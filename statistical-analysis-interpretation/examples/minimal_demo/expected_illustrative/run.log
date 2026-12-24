@@ -1,0 +1,3 @@
+[2026-12-24T06:35:36.090275+00:00] START execute_plan plan=examples\minimal_demo\plan.json out_dir=/app/output
+[2026-12-24T06:35:36.093265+00:00] AUDIT raw=15 cleaned=14 dedup=1 quarantined=0 policy=dedupe_no_id
+[2026-12-24T06:35:36.180186+00:00] DONE analyses=5 charts=7 backend=stdlib_svg_fallback

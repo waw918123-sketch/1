@@ -78,13 +78,19 @@ def verify_directory(
         checks.append({"check": name, "passed": bool(passed), "details": details})
 
     required_files = [
+        "raw_snapshot.csv",
+        "cleaned.csv",
+        "row_quality.csv",
+        "analysis_evidence.json",
         "analysis_results.json",
+        "report.md",
         "analysis_report.md",
         "cleaning_audit.json",
         "sql_query_log.json",
         "run_manifest.json",
         "plan_applied.json",
         "change_log.jsonl",
+        "run.log",
     ]
     missing_files = [fn for fn in required_files if not (out_dir / fn).exists()]
     add_check(
@@ -97,11 +103,11 @@ def verify_directory(
 
     # 读取产物
     try:
-        results_doc = json.loads((out_dir / "analysis_results.json").read_text(encoding="utf-8"))
+        results_doc = json.loads((out_dir / "analysis_evidence.json").read_text(encoding="utf-8"))
         audit = json.loads((out_dir / "cleaning_audit.json").read_text(encoding="utf-8"))
         sql_log = json.loads((out_dir / "sql_query_log.json").read_text(encoding="utf-8"))
         manifest = json.loads((out_dir / "run_manifest.json").read_text(encoding="utf-8"))
-        report_text = (out_dir / "analysis_report.md").read_text(encoding="utf-8")
+        report_text = (out_dir / "report.md").read_text(encoding="utf-8")
         cl_lines = (out_dir / "change_log.jsonl").read_text(encoding="utf-8").splitlines()
         for ln in cl_lines:
             if ln.strip():
@@ -140,12 +146,22 @@ def verify_directory(
         "全部输出哈希与清单一致" if not hash_mismatches else f"哈希不一致: {hash_mismatches}",
     )
 
-    # 4. 行守恒
+    # 4. 行守恒（JSON + 实际 CSV 快照交叉校验）
     rc = audit.get("row_conservation", {})
     n_raw = rc.get("n_raw")
     n_dup = rc.get("n_exact_duplicates_removed")
     n_quar = rc.get("n_pk_conflict_quarantined")
     n_ready = rc.get("n_analysis_ready")
+    import csv as _csv
+    with (out_dir / "raw_snapshot.csv").open("r", encoding="utf-8", newline="") as _rf:
+        raw_csv_rows = max(0, sum(1 for _ in _csv.reader(_rf)) - 1)
+    with (out_dir / "cleaned.csv").open("r", encoding="utf-8", newline="") as _cf:
+        clean_csv_rows = max(0, sum(1 for _ in _csv.reader(_cf)) - 1)
+    with (out_dir / "row_quality.csv").open("r", encoding="utf-8", newline="") as _qf:
+        rq_rows = list(_csv.DictReader(_qf))
+    rq_kept = sum(1 for r in rq_rows if r.get("disposition") == "kept")
+    rq_dup = sum(1 for r in rq_rows if r.get("disposition") == "dedup_removed")
+    rq_quar = sum(1 for r in rq_rows if r.get("disposition") == "pk_conflict_quarantined")
     conserved = (
         isinstance(n_raw, int)
         and isinstance(n_dup, int)
@@ -153,11 +169,16 @@ def verify_directory(
         and isinstance(n_ready, int)
         and n_raw == n_ready + n_dup + n_quar
         and n_ready >= 0
+        and raw_csv_rows == n_raw
+        and clean_csv_rows == n_ready
+        and rq_kept == n_ready
+        and rq_dup == n_dup
+        and rq_quar == n_quar
     )
     add_check(
         "row_conservation",
         conserved,
-        f"raw={n_raw}, ready={n_ready}, exact_dup={n_dup}, pk_conflict={n_quar}",
+        f"raw={n_raw}(csv={raw_csv_rows}), ready={n_ready}(csv={clean_csv_rows},rq={rq_kept}), exact_dup={n_dup}(rq={rq_dup}), pk_conflict={n_quar}(rq={rq_quar})",
     )
 
     # 5. 统计量合理性边界
@@ -283,7 +304,7 @@ def verify_directory(
         "无写操作 SQL" if not bad_sql else f"检测到非只读或危险 SQL: {bad_sql}",
     )
 
-    # 8. case.json 与 result.json 契约完整性
+    # 8. case.json 与 result.json / contract_values.json 契约完整性
     if case_json and result_json:
         if not case_json.exists() or not result_json.exists():
             add_check("output_contract_completeness", False, "case.json 或 result.json 不存在")
@@ -299,20 +320,31 @@ def verify_directory(
             if isinstance(contract, dict):
                 if isinstance(contract.get("required_fields"), list):
                     req_keys.extend(k for k in contract["required_fields"] if isinstance(k, str))
+                if isinstance(contract.get("properties"), dict):
+                    req_keys.extend(k for k in contract["properties"].keys() if isinstance(k, str))
                 if isinstance(contract.get("fields"), dict):
                     req_keys.extend(k for k in contract["fields"].keys() if isinstance(k, str))
                 for k in contract.keys():
-                    if k not in ("required_fields", "fields", "schema", "description", "notes", "format"):
+                    if k not in ("required_fields", "fields", "properties", "schema", "description", "notes", "format", "type"):
                         req_keys.append(k)
             elif isinstance(contract, list):
                 req_keys.extend(k for k in contract if isinstance(k, str))
             missing_keys = [k for k in dict.fromkeys(req_keys) if k not in rdata]
             if missing_keys:
                 contract_errs.append(f"result.json 缺失 output_contract 键: {missing_keys}")
+            cv_path = out_dir / "contract_values.json"
+            if cv_path.exists():
+                cv_doc = json.loads(cv_path.read_text(encoding="utf-8"))
+                if exp_cid and cv_doc.get("case_id") != exp_cid:
+                    contract_errs.append(f"contract_values.json case_id 不匹配: {cv_doc.get('case_id')} != {exp_cid}")
+                cv_fields = cv_doc.get("fields") or {}
+                cv_miss = [k for k in dict.fromkeys(req_keys) if k not in cv_fields]
+                if cv_miss:
+                    contract_errs.append(f"contract_values.json 缺失契约键: {cv_miss}")
             add_check(
                 "output_contract_completeness",
                 len(contract_errs) == 0,
-                "case_id 与全部 output_contract 键齐全" if not contract_errs else "; ".join(contract_errs),
+                "case_id 与全部 output_contract 键齐全（含 contract_values.json 溯源）" if not contract_errs else "; ".join(contract_errs),
             )
 
     overall = all(c["passed"] for c in checks)

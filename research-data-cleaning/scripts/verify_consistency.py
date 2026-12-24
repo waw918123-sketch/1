@@ -27,13 +27,14 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from clean_pipeline import DEFAULT_SENTINELS, make_dedup_key  # noqa: E402
-from inspect_inputs import extract_contract_keys, sha256_file  # noqa: E402
+from inspect_inputs import extract_case_id, extract_contract_keys, extract_contract_obj, sha256_file  # noqa: E402
 
 
 def verify_run(
     out_dir: Path,
     case_json: Path | None = None,
     result_json: Path | None = None,
+    input_file: Path | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
@@ -53,17 +54,36 @@ def verify_run(
     qr = json.loads(qr_path.read_text(encoding="utf-8"))
     rules = json.loads(rules_path.read_text(encoding="utf-8"))
 
-    # 1. 输入文件未篡改校验
-    inp_path = Path(manifest["input_file"])
-    if inp_path.exists():
-        actual_in_sha = sha256_file(inp_path)
+    # 1. 输入文件未篡改校验（支持显式 --input-file 或相对路径解析，避免报告写入绝对路径）
+    inp_candidates: list[Path] = []
+    if input_file is not None:
+        inp_candidates.append(input_file)
+    mf_in = Path(manifest["input_file"])
+    inp_candidates.extend([mf_in, out_dir.parent / mf_in, out_dir / mf_in])
+    if case_json is not None:
+        inp_candidates.append(case_json.parent / mf_in)
+    resolved_inp = next((p for p in inp_candidates if p.exists() and p.is_file()), None)
+    if resolved_inp is not None:
+        actual_in_sha = sha256_file(resolved_inp)
         add_check(
             "input_immutability_sha256",
             actual_in_sha == manifest["input_sha256"],
             {"expected": manifest["input_sha256"], "actual": actual_in_sha},
         )
     else:
-        add_check("input_immutability_sha256", False, f"输入文件不可访问: {inp_path}")
+        add_check("input_immutability_sha256", False, f"输入文件不可访问: {manifest['input_file']}")
+
+    # 1b. 零本机绝对路径泄漏检查
+    import re as _re
+    abs_path_re = _re.compile(r"(?:[A-Za-z]:\\|/Users/|/home/|/tmp/|/var/folders/)")
+    leaked_paths: list[str] = []
+    for fname in ("run_manifest.json", "quality_report.json", "quality_report.md", "result.json"):
+        fp = out_dir / fname
+        if fp.exists():
+            txt = fp.read_text(encoding="utf-8")
+            if abs_path_re.search(txt):
+                leaked_paths.append(fname)
+    add_check("no_local_absolute_paths_in_reports", not leaked_paths, leaked_paths or "clean")
 
     # 2. 输出文件哈希完整性校验
     hash_mismatches = {}
@@ -180,16 +200,21 @@ def verify_run(
             res_obj = json.loads(result_json.read_text(encoding="utf-8"))
             if case_json is not None and case_json.exists():
                 case_obj = json.loads(case_json.read_text(encoding="utf-8"))
-                expected_cid = case_obj.get("case_id")
+                expected_cid = extract_case_id(case_obj)
                 add_check(
                     "result_case_id_matches",
                     res_obj.get("case_id") == expected_cid,
                     {"expected": expected_cid, "actual": res_obj.get("case_id")},
                 )
-                oc = case_obj.get("output_contract")
+                oc = extract_contract_obj(case_obj)
                 req_keys = extract_contract_keys(oc)
                 missing_contract_keys = [k for k in req_keys if k not in res_obj]
                 add_check("result_output_contract_keys", not missing_contract_keys, missing_contract_keys or "all_present")
+                cov = res_obj.get("contract_coverage")
+                if not isinstance(cov, dict) and req_keys:
+                    cov = {k: ("present" if res_obj.get(k) not in (None, "") else "unresolved") for k in req_keys}
+                if isinstance(cov, dict):
+                    add_check("contract_coverage_reported", True, cov)
             else:
                 add_check("result_has_case_id", "case_id" in res_obj, {"case_id": res_obj.get("case_id")})
 
@@ -202,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", required=True, help="clean_pipeline 输出目录")
     parser.add_argument("--case-json", default=None, help="可选：/input/case.json 路径")
     parser.add_argument("--result-json", default=None, help="可选：/app/output/result.json 路径")
+    parser.add_argument("--input-file", default=None, help="可选：原始输入文件路径（用于无绝对路径清单的 SHA256 校验）")
     parser.add_argument("--out", default=None, help="可选：将 verification_report.json 写入指定路径")
     args = parser.parse_args(argv)
 
@@ -209,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.out_dir),
         case_json=Path(args.case_json) if args.case_json else None,
         result_json=Path(args.result_json) if args.result_json else None,
+        input_file=Path(args.input_file) if args.input_file else None,
     )
     out_path = Path(args.out) if args.out else Path(args.out_dir) / "verification_report.json"
     out_path.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

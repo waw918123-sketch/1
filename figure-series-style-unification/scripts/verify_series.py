@@ -15,8 +15,10 @@ if str(SCRIPT_DIR) not in sys.path:
 from series_common import (  # noqa: E402
     compute_input_manifest,
     compute_rules_sha256,
+    discover_input_layout,
     extract_output_contract_keys,
     extract_palette_from_hex_map,
+    infer_contract_paths,
     inspect_png_header,
     parse_svg_metrics,
     read_json,
@@ -54,8 +56,11 @@ def verify_series(
     base_style_path: Path | None = None,
     base_mapping_path: Path | None = None,
     raster_audit_path: Path | None = None,
+    style_audit_path: Path | None = None,
+    render_manifest_path: Path | None = None,
     expected_out_dir: Path | None = None,
     report_out_path: Path | None = None,
+    allow_schematic_icons: bool = False,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -162,6 +167,11 @@ def verify_series(
     # 核验每张图稿 SVG
     marker_sets: dict[str, set[str]] = {}
     svg_checked = 0
+    actual_off_palette_total = 0
+    actual_png_count = 0
+    registry_assets_dict = asset_mapping.get("assets") or {}
+    render_manifest = read_json(render_manifest_path) if (render_manifest_path and render_manifest_path.is_file()) else None
+
     for fig in expected_figs:
         fid = str(fig.get("figure_id") or fig.get("id") or "")
         if not fid:
@@ -173,6 +183,8 @@ def verify_series(
         if not svg_path.is_file() or svg_path.stat().st_size == 0:
             content_errs.append(f"缺少或为空的图稿文件: {out_name}")
             continue
+        if svg_path.with_suffix(".png").is_file():
+            actual_png_count += 1
         try:
             metrics = parse_svg_metrics(svg_path)
         except Exception as exc:  # noqa: BLE001
@@ -200,6 +212,26 @@ def verify_series(
         if exp_edge_count is not None and metrics["edge_count"] != int(exp_edge_count):
             content_errs.append(f"{fid}: 连线数量不匹配 expected={exp_edge_count} actual={metrics['edge_count']}")
 
+        # 若为归一化重写既有 SVG，直接对比原 SVG 核验 <text>、图元数与方向零篡改
+        src_m: dict[str, Any] | None = None
+        src_svg_rel = metrics.get("data_source_svg")
+        if src_svg_rel and input_dir is not None and (input_dir / src_svg_rel).is_file():
+            try:
+                src_m = parse_svg_metrics(input_dir / src_svg_rel)
+                all_rewritten_text = " ".join(metrics["texts"])
+                for orig_txt in src_m.get("texts", []):
+                    if orig_txt and orig_txt not in all_rewritten_text:
+                        content_errs.append(f"{fid}: 归一化重写后原 SVG 科学文本丢失或被篡改: {orig_txt!r}")
+                src_shapes = src_m.get("content_shape_count", src_m.get("shape_count", 0))
+                if metrics.get("content_shape_count", 0) < src_shapes:
+                    content_errs.append(
+                        f"{fid}: 归一化重写后原图元数量减少: actual={metrics.get('content_shape_count')} < source={src_shapes}"
+                    )
+                if src_m.get("orientation") in ("landscape", "portrait") and metrics["orientation"] != src_m["orientation"]:
+                    content_errs.append(f"{fid}: 归一化重写后画布方向被翻转: source={src_m['orientation']} actual={metrics['orientation']}")
+            except Exception as exc:  # noqa: BLE001
+                content_errs.append(f"{fid}: 对比原 SVG ({src_svg_rel}) 失败: {exc}")
+
         # 科学标签与单位零篡改校验
         all_svg_text = " ".join(metrics["texts"])
         actual_node_labels = {n["label"] for n in metrics["nodes"]}
@@ -216,7 +248,7 @@ def verify_series(
             if str(req_lbl) not in all_svg_text:
                 content_errs.append(f"{fid}: 必留文本缺失: {req_lbl!r}")
 
-        # 指定素材使用次数校验
+        # 指定素材使用次数校验（既有 SVG 无结构化 nodes 时允许 required_assets 与源图已用素材）
         exp_counts: dict[str, int] = {}
         for n in raw_nodes:
             if isinstance(n, dict):
@@ -228,9 +260,34 @@ def verify_series(
             ac = actual_counts.get(aid, 0)
             if ac != ec:
                 asset_errs.append(f"{fid}: 素材 {aid} 数量不一致 expected={ec} actual={ac}")
-        extra_assets = sorted(set(actual_counts) - set(exp_counts))
+        allowed_assets = set(exp_counts.keys()) | {str(x) for x in (fig.get("required_assets") or []) if x}
+        if not raw_nodes and src_m is not None:
+            allowed_assets |= set((src_m.get("assets_used") or {}).keys())
+        extra_assets = sorted(set(actual_counts) - allowed_assets)
         if extra_assets:
             asset_errs.append(f"{fid}: 出现未指定的多余素材: {extra_assets}")
+
+        # 真实素材内联核验（禁止空占位框；本地存在的素材必须真正嵌入 SVG 几何或 data URI）
+        emb_map = metrics.get("embedded_assets") or {}
+        for emb_aid, emb_counts in emb_map.items():
+            if emb_counts.get("empty", 0) > 0:
+                asset_errs.append(f"{fid}: 素材 {emb_aid} 为空占位框（无真实矢量图元或 data URI）")
+        if not allow_schematic_icons and input_dir is not None:
+            must_embed = set(exp_counts.keys()) | {str(x) for x in (fig.get("required_assets") or []) if x}
+            for aid in sorted(must_embed):
+                ainfo = registry_assets_dict.get(aid) or {}
+                rel_ap = str(ainfo.get("path") or "").strip()
+                if not rel_ap:
+                    continue
+                if not (input_dir / rel_ap).is_file():
+                    warnings.append(f"{fid}: 绑定素材文件在输入目录不存在 ({rel_ap})，已允许诚实回退符号。")
+                    continue
+                bucket = emb_map.get(aid) or {}
+                real_hits = bucket.get("svg", 0) + bucket.get("raster_data_uri", 0)
+                if real_hits <= 0:
+                    asset_errs.append(f"{fid}: 本地存在素材 {aid} ({rel_ap}) 但未在 SVG 中真实内联/嵌入")
+                if bucket.get("fallback", 0) > 0:
+                    asset_errs.append(f"{fid}: 本地存在素材 {aid} ({rel_ap}) 却被错误标为 fallback")
 
         # 跨图视觉规则一致性校验
         if metrics["data_rules_sha256"] != cur_rules_hash:
@@ -238,6 +295,7 @@ def verify_series(
                 f"{fid}: SVG rules_sha256 不一致 svg={metrics['data_rules_sha256']} != style={cur_rules_hash}"
             )
         unapproved_colors = sorted(set(metrics["colors"]) - approved_palette)
+        actual_off_palette_total += len(unapproved_colors)
         if unapproved_colors:
             visual_errs.append(f"{fid}: 使用了未登记的色板外颜色: {unapproved_colors}")
         for ff in metrics["font_families"]:
@@ -298,6 +356,31 @@ def verify_series(
         warnings.extend(audit.get("warnings", []))
         _add_check(checks, "raster_audit_integrity", len(r_errs) == 0, r_errs or [f"位图审计通过（backend={audit.get('sampling_backend')}）"])
 
+    # 7.5 量化风格审计 style_audit.json 一致性核验（可选）
+    if style_audit_path and style_audit_path.is_file():
+        sa_errs: list[str] = []
+        try:
+            sa = read_json(style_audit_path)
+            if sa.get("rules_sha256") != cur_rules_hash:
+                sa_errs.append("style_audit.json 的 rules_sha256 与 style_config.json 不一致")
+            if sa.get("figure_count") != svg_checked:
+                sa_errs.append(f"style_audit.figure_count={sa.get('figure_count')} 与实测 SVG 数={svg_checked} 不一致")
+            if sa.get("off_palette_color_count") != actual_off_palette_total:
+                sa_errs.append(
+                    f"style_audit.off_palette_color_count={sa.get('off_palette_color_count')} "
+                    f"与实测色板外色总数={actual_off_palette_total} 不一致"
+                )
+            rs = sa.get("render_status") or {}
+            if rs.get("svg_count") != svg_checked:
+                sa_errs.append(f"style_audit.render_status.svg_count={rs.get('svg_count')} != {svg_checked}")
+            if rs.get("png_count") != actual_png_count:
+                sa_errs.append(f"style_audit.render_status.png_count={rs.get('png_count')} 与实存 PNG 数={actual_png_count} 不一致")
+            if actual_png_count == 0 and svg_checked > 0 and not sa.get("degradations"):
+                sa_errs.append("无 PNG 预览输出但 style_audit.degradations 为空（未诚实记录降级）")
+        except Exception as exc:  # noqa: BLE001
+            sa_errs.append(f"解析 style_audit.json 失败: {exc}")
+        _add_check(checks, "style_audit_consistency", len(sa_errs) == 0, sa_errs or ["style_audit.json 量化统计与渲染降级记录一致"])
+
     # 8. result.json 契约与文件完整性校验
     if result_path is not None:
         c_errs: list[str] = []
@@ -313,6 +396,12 @@ def verify_series(
                 for fk in req_fields:
                     if fk not in res:
                         c_errs.append(f"result.json 缺失 output_contract 字段: {fk}")
+                # 诚实核验 render_status 与 degradations
+                res_rs = res.get("render_status")
+                if isinstance(res_rs, dict) and "png_count" in res_rs and res_rs["png_count"] != actual_png_count:
+                    c_errs.append(f"result.json render_status.png_count={res_rs['png_count']} 与实存 PNG 数={actual_png_count} 不一致")
+                if render_manifest and render_manifest.get("degradations") and "degradations" in res and not res.get("degradations"):
+                    c_errs.append("render_manifest 记录了降级项，但 result.json.degradations 为空")
                 base_out = expected_out_dir or result_path.parent
                 resolved_out = report_out_path.resolve() if report_out_path is not None else None
                 for rf in req_files:
@@ -327,7 +416,7 @@ def verify_series(
                             c_errs.append(f"必填文本文件含编码损坏字符: {rf}")
             except Exception as exc:  # noqa: BLE001
                 c_errs.append(f"解析 result.json 失败: {exc}")
-        _add_check(checks, "result_contract_integrity", len(c_errs) == 0, c_errs or ["result.json 的 case_id、契约字段及必填文件全部通过"])
+        _add_check(checks, "result_contract_integrity", len(c_errs) == 0, c_errs or ["result.json 的 case_id、契约字段、诚实状态及必填文件全部通过"])
 
     failed = [c["check"] for c in checks if not c["passed"] and c["severity"] == "error"]
     return {
@@ -344,38 +433,82 @@ def verify_series(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="独立核验系列图产物一致性与契约完整性")
-    parser.add_argument("--input-dir", type=Path, default=None, help="原始只读输入目录（校验 SHA-256 不可变性）")
-    parser.add_argument("--case-json", type=Path, default=None, help="case.json 路径")
-    parser.add_argument("--inventory", required=True, type=Path, help="series_inventory.json 路径")
-    parser.add_argument("--style", required=True, type=Path, help="style_config.json 路径")
-    parser.add_argument("--mapping", required=True, type=Path, help="asset_mapping.json 路径")
-    parser.add_argument("--figures-dir", required=True, type=Path, help="生成的 SVG/PNG 图稿目录")
-    parser.add_argument("--result-json", type=Path, default=None, help="result.json 路径")
-    parser.add_argument("--prompts-json", type=Path, default=None, help="prompts_pack.json 路径")
+    parser = argparse.ArgumentParser(description="独立核验系列图产物一致性与契约完整性（支持 --input-dir + --out-dir 自动发现）")
+    parser.add_argument("--input-dir", type=Path, default=None, help="原始只读输入目录（校验 SHA-256 不可变性并自动发现 case.json）")
+    parser.add_argument("--work-dir", type=Path, default=None, help="可选工作目录（自动查找 series_inventory.json）")
+    parser.add_argument("--case-json", type=Path, default=None, help="case.json 路径（可选，默认自动发现）")
+    parser.add_argument("--inventory", type=Path, default=None, help="series_inventory.json 路径（可选，--out-dir 下自动发现）")
+    parser.add_argument("--style", type=Path, default=None, help="style_config.json 路径（可选，--out-dir 下自动发现）")
+    parser.add_argument("--mapping", type=Path, default=None, help="asset_mapping.json 路径（可选，--out-dir 下自动发现）")
+    parser.add_argument("--figures-dir", type=Path, default=None, help="生成的 SVG/PNG 图稿目录（可选，--out-dir 下自动发现）")
+    parser.add_argument("--result-json", type=Path, default=None, help="result.json 路径（可选，--out-dir 下自动发现）")
+    parser.add_argument("--prompts-json", type=Path, default=None, help="prompts_pack.json 路径（可选，--out-dir 下自动发现）")
     parser.add_argument("--base-style", type=Path, default=None, help="--extend/--replace 基准 style_config.json")
     parser.add_argument("--base-mapping", type=Path, default=None, help="--extend/--replace 基准 asset_mapping.json")
     parser.add_argument("--raster-audit", type=Path, default=None, help="raster_audit.json 路径")
-    parser.add_argument("--out-dir", type=Path, default=None, help="必填文件相对根目录（默认取 result.json 父目录）")
-    parser.add_argument("--out", required=True, type=Path, help="输出 verification_report.json 路径")
+    parser.add_argument("--style-audit", type=Path, default=None, help="style_audit.json 路径")
+    parser.add_argument("--render-manifest", type=Path, default=None, help="render_manifest.json 路径")
+    parser.add_argument("--out-dir", type=Path, default=None, help="输出目录（启用自动发现并作必填文件相对根目录）")
+    parser.add_argument("--out", type=Path, default=None, help="输出 verification_report.json 路径（默认 <out-dir>/verification_report.json）")
+    parser.add_argument("--allow-schematic-icons", action="store_true", help="允许不内联本地素材文件而使用统一符号")
     args = parser.parse_args()
+
+    out_dir = args.out_dir
+    case_json_path = args.case_json
+    case_data: dict[str, Any] = {}
+    if case_json_path and case_json_path.is_file():
+        case_data = read_json(case_json_path)
+    elif args.input_dir and args.input_dir.is_dir():
+        layout = discover_input_layout(args.input_dir)
+        if layout["case_rel"]:
+            case_json_path = args.input_dir / layout["case_rel"]
+            case_data = layout["case_data"] or {}
+    cpaths = infer_contract_paths(case_data)
+
+    inv_path = args.inventory
+    if inv_path is None and out_dir is not None:
+        cands = []
+        if args.work_dir is not None:
+            cands.append(args.work_dir / "series_inventory.json")
+        cands.extend([out_dir.parent / "work" / "series_inventory.json", out_dir / "series_inventory.json"])
+        inv_path = next((p for p in cands if p.is_file()), cands[0])
+
+    style_path = args.style or ((out_dir / cpaths["style_config"]) if out_dir else None)
+    mapping_path = args.mapping or ((out_dir / cpaths["asset_mapping"]) if out_dir else None)
+    figures_dir = args.figures_dir or ((out_dir / cpaths["figures_dir"]) if out_dir else None)
+    result_path = args.result_json or ((out_dir / "result.json") if (out_dir and (out_dir / "result.json").is_file()) else None)
+    prompts_path = args.prompts_json or ((out_dir / cpaths["prompts_json"]) if (out_dir and (out_dir / cpaths["prompts_json"]).is_file()) else None)
+    raster_audit_path = args.raster_audit or ((out_dir / cpaths["raster_audit"]) if (out_dir and (out_dir / cpaths["raster_audit"]).is_file()) else None)
+    style_audit_path = args.style_audit or ((out_dir / cpaths["style_audit_json"]) if (out_dir and (out_dir / cpaths["style_audit_json"]).is_file()) else None)
+    render_manifest_path = args.render_manifest or ((out_dir / cpaths["render_manifest"]) if (out_dir and (out_dir / cpaths["render_manifest"]).is_file()) else None)
+    report_out = args.out or ((out_dir / cpaths["verification_report"]) if out_dir else None)
+
+    missing = [name for name, p in [("inventory", inv_path), ("style", style_path), ("mapping", mapping_path), ("figures-dir", figures_dir), ("out", report_out)] if p is None]
+    if missing:
+        parser.error(f"缺少必要参数（或传 --out-dir 开启自动发现）: {', '.join(missing)}")
+    if not inv_path.is_file():  # type: ignore[union-attr]
+        print(f"[verify_series] ERROR: 未找到 series_inventory.json: {inv_path}", file=sys.stderr)
+        return 2
 
     report = verify_series(
         input_dir=args.input_dir,
-        case_json_path=args.case_json,
-        inventory_path=args.inventory,
-        style_path=args.style,
-        mapping_path=args.mapping,
-        figures_dir=args.figures_dir,
-        result_path=args.result_json,
-        prompts_path=args.prompts_json,
+        case_json_path=case_json_path,
+        inventory_path=inv_path,  # type: ignore[arg-type]
+        style_path=style_path,  # type: ignore[arg-type]
+        mapping_path=mapping_path,  # type: ignore[arg-type]
+        figures_dir=figures_dir,  # type: ignore[arg-type]
+        result_path=result_path,
+        prompts_path=prompts_path,
         base_style_path=args.base_style,
         base_mapping_path=args.base_mapping,
-        raster_audit_path=args.raster_audit,
-        expected_out_dir=args.out_dir,
-        report_out_path=args.out,
+        raster_audit_path=raster_audit_path,
+        style_audit_path=style_audit_path,
+        render_manifest_path=render_manifest_path,
+        expected_out_dir=out_dir,
+        report_out_path=report_out,
+        allow_schematic_icons=args.allow_schematic_icons,
     )
-    write_json(args.out, report)
+    write_json(report_out, report)  # type: ignore[arg-type]
     status = "PASS" if report["overall_passed"] else "FAIL"
     print(
         f"[verify_series] {status} checks={len(report['checks'])} "

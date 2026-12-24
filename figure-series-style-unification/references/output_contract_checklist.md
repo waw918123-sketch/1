@@ -8,12 +8,12 @@
 
 ## 2. `result.json` 契约与诚实性红线
 
-1. **尽早落盘 `partial` 骨架**：在运行 `inspect_series.py --init-result /app/output/result.json` 后立即生成包含原始 `case_id` 与全部 `output_contract` 键的诚实 `partial` `result.json`，防止预算耗尽导致空交付。
-2. **字段对齐**：逐项核对 `case.json.output_contract` 中的必填字段（`required_fields`/`fields`/`properties`）与必填文件（`required_files`）。
+1. **尽早落盘 `partial` 骨架**：运行 `series_forge.py --auto`（或 `inspect_series.py --init-result /app/output/result.json`）后立即生成包含原始 `case_id` 与全部 `output_contract` 键的诚实 `partial` `result.json`，防止预算耗尽导致空交付。
+2. **字段对齐**：逐项核对 `case.json.output_contract` 中的必填字段（`required_fields`/`fields`/`properties`）与必填文件（`required_files`）。`series_forge.py` 会通过 `infer_contract_paths` 自动适配自定义路径。
 3. **如实标注状态与降级**：
    - 仅当 `verify_series.py` 返回退出码 `0`（`overall_passed: true`）且必填文件齐全非空时，才可将 `status` 设为 `"completed"`。
-   - 若运行环境缺失 `cairosvg`/`rsvg-convert`/`inkscape`（无法从 SVG 导出 PNG 预览）或输入素材文件缺失，须保留诚实的 `degradations` 与 `uncertainty` 说明，严禁虚构已完成位图渲染或编造检测分数。
-   - 位图审计须明确写出 `sampling_backend`（`pillow` 或 `stdlib_header_only`）。
+   - 若运行环境缺失 `cairosvg`/`rsvg-convert`/`inkscape`（采用 `matplotlib` 兜底预览或无 PNG 导出）、无 `PIL`（跳过联系表与色卡合成）或输入素材文件缺失，须保留诚实的 `render_status`、`degradations` 与 `uncertainty` 说明，严禁虚构已完成位图渲染或编造检测分数。
+   - 位图审计须明确写出 `sampling_backend`（`pillow` 或 `stdlib_header_only`）；`palette_swatch.png` 与 `series_contact_sheet.png` 仅允许写入运行时输出目录，绝不可放入提交包。
 
 ## 3. 提交包合规底线（仅针对提交的 Skill 包）
 

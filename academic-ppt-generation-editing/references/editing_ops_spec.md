@@ -15,15 +15,15 @@
 
 | `op` | 必填字段 | 可选字段 | 触及部件 | 保护与边界 |
 |---|---|---|---|---|
-| `replace_text` | `slide_index`/`slide_id`, `find`, `replace` | `shape_name`, `all` (默认 `true`) | 仅目标 `slideN.xml` | 跨 run 段落替换并尽量保留首 run 字体/字号/颜色；未匹配时报错 |
-| `compress_bullets` | `slide_index`/`slide_id` | `max_bullets` (4), `max_chars_per_bullet` (48) | 仅目标 `slideN.xml` | 先去冗余修饰词，再按锚点筛选并硬性回补全部数字/单位/引用编号 |
+| `replace_text` | `slide_index`/`slide_id`, `find`, `replace` | `shape_name`, `all` (默认 `true`) | 仅目标 `slideN.xml` | 跨 run 段落替换并同步覆盖表格单元格，保留首 run 样式并补齐 `a:latin`+`a:ea`；未匹配时报错 |
+| `compress_bullets` | `slide_index`/`slide_id` | `max_bullets` (4), `max_chars_per_bullet` (48) | 仅目标 `slideN.xml` | 先去冗余修饰词，再按锚点筛选并硬性回补全部数字/单位/引用编号（规范化比对空格单位，保留原文格式） |
 | `update_notes` | `slide_index`/`slide_id`, `text` | - | 仅目标 `notesSlideN.xml`（缺失时新建） | 不修改正文页 XML |
 | `expand_notes` | `slide_index`/`slide_id`, `points` 或 `text` | `append` (默认 `true`) | 仅目标 `notesSlideN.xml` | 保留原有演讲备注并追加 |
 | `retarget_audience` | `slide_index`/`slide_id`, `audience` | `custom_framing` | 仅目标 `notesSlideN.xml` | 支持 `advisor`/`reviewer`/`peer`/`public`（及中文别名），自动替换旧受众前缀防叠堆 |
 | `reorder_slides` | `order`（1..N 的排列） | - | 仅 `ppt/presentation.xml` | 只重排 `p:sldIdLst` 顺序，所有 `slideN.xml` 字节级零变更 |
 | `add_slide` | `title` | `insert_at`, `bullets`, `notes`, `source_ref` | 新建 `slideM.xml`/`notesSlideM.xml` + `presentation.xml`/`rels`/`[Content_Types].xml` | 不触及任何既有页 XML |
 | `delete_slide` | `slide_index`/`slide_id` | - | 更新 `presentation.xml`/`rels`/`[Content_Types].xml` 并删除孤立部件 | 不触及任何其余页 XML |
-| `update_chart_caption` | `slide_index`/`slide_id`, `caption` | `chart_id` | 仅目标 `slideN.xml` + `chart_manifest.json` | 仅改图注文字，严禁改动图表数据序列 |
+| `update_chart_caption` | `slide_index`/`slide_id`, `caption` | `chart_id`, `shape_name` | 仅目标 `slideN.xml` + `chart_manifest.json` | 仅改图注文字（支持按 `shape_name` / `ChartCaption_{chart_id}` 匹配），严禁改动图表数据序列 |
 | `swap_image_keep_aspect` | `slide_index`/`slide_id`, `image_path` | `shape_name`, `image_index` (0) | 目标 `slideN.xml`/`rels` + 新 `media/*` + `[Content_Types].xml` | 用真实像素宽高按原框中心等比缩放，严防拉伸或越界裁切 |
 
 ## 安全拦截规则

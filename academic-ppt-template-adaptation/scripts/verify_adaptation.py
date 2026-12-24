@@ -100,6 +100,7 @@ def verify_adaptation(
     render_report_path: Optional[Path] = None,
     case_json_path: Optional[Path] = None,
     result_json_path: Optional[Path] = None,
+    input_manifest_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """执行独立端到端终检，不盲信上游摘要文件。"""
     checks: Dict[str, Any] = {}
@@ -130,6 +131,25 @@ def verify_adaptation(
     else:
         checks["template_file_immutable"] = {"ok": None, "note": "未提供基准 manifest 哈希或模板"}
 
+    # 2b. 全部输入文件不可变性（来自 run_adapt.py 生成的 input_manifest.json）
+    if input_manifest_path and input_manifest_path.is_file():
+        im = read_json(input_manifest_path)
+        base_dir = Path(im.get("input_dir", "")) if im.get("input_dir") else None
+        changed: List[str] = []
+        checked_n = 0
+        for rec in im.get("files") or []:
+            rel = rec.get("rel_path", "")
+            exp_h = rec.get("sha256", "")
+            fpath = (base_dir / rel) if base_dir else Path(rel)
+            if not fpath.is_file():
+                changed.append(f"MISSING:{rel}")
+            elif sha256_file(fpath) != exp_h:
+                changed.append(f"MODIFIED:{rel}")
+            checked_n += 1
+        checks["all_inputs_immutable"] = {"ok": len(changed) == 0, "checked": checked_n, "changed": changed}
+        if changed:
+            all_errors.append(f"输入目录文件发生篡改或缺失: {changed[:5]}")
+
     # 3. 独立重跑全册一致性与母版/主题哈希审计（不信任预写 deviation_report）
     indep_audit = audit_deck(pptx_path, template_path=template_path, manifest=manifest)
     audit_errors = [f for f in indep_audit["findings"] if f["severity"] == "error"]
@@ -157,9 +177,12 @@ def verify_adaptation(
         if ren_ok:
             rr = read_json(render_report_path)
             ren_status = rr.get("render_status")
-            if ren_status == "rendered_with_mismatch":
+            if ren_status in ("rendered_with_mismatch", "rendered_with_blank_pages"):
                 ren_ok = False
-                all_errors.append("PDF/PNG 渲染页数与 pptx 不一致")
+                all_errors.append(f"PDF/PNG 渲染核验异常: {ren_status}")
+            elif rr.get("pil_qa", {}).get("blank_pages"):
+                ren_ok = False
+                all_errors.append(f"渲染检出空白页: {rr['pil_qa']['blank_pages']}")
         else:
             all_errors.append(f"缺少渲染报告: {render_report_path.name}")
         checks["render_report"] = {"ok": ren_ok, "render_status": ren_status}
@@ -189,6 +212,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--render-report", help="render_report.json 路径")
     parser.add_argument("--case-json", help="case.json 路径")
     parser.add_argument("--result-json", help="result.json 路径")
+    parser.add_argument("--input-manifest", help="可选：run_adapt.py 生成的 input_manifest.json 路径")
     parser.add_argument("--out", required=True, help="输出 verification_report.json 路径")
     args = parser.parse_args(argv)
 
@@ -200,6 +224,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         render_report_path=Path(args.render_report) if args.render_report else None,
         case_json_path=Path(args.case_json) if args.case_json else None,
         result_json_path=Path(args.result_json) if args.result_json else None,
+        input_manifest_path=Path(args.input_manifest) if args.input_manifest else None,
     )
     write_json(args.out, rep)
     print(f"[verify_adaptation] {rep['overall_status']}: errors={rep['error_count']}, codes={rep['error_codes']}")

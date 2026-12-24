@@ -14,8 +14,10 @@ import math
 import re
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -224,6 +226,158 @@ def _export_wireframe_svgs(pptx_path: Path, preview_dir: Path) -> list[str]:
     return svg_paths
 
 
+def _load_pil_font(size: int) -> Any:
+    from PIL import ImageFont  # type: ignore
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+    ]
+    for fp in candidates:
+        if Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def analyze_pngs_and_build_overview(
+    png_paths: list[str],
+    preview_dir: Path,
+    deck_title: str = "",
+) -> dict[str, Any]:
+    """用 PIL 检测异常空白/纯色/低对比页，并合成运行期 slides_overview.png 网格缩略总览图。"""
+    try:
+        from PIL import Image, ImageDraw  # type: ignore
+    except Exception:
+        return {
+            "visual_audit_status": "unavailable_pil_missing",
+            "overview_png_path": "",
+            "blank_or_solid_slides": [],
+            "low_contrast_slides": [],
+            "per_slide_visual_stats": [],
+            "visual_note": "缺少 Pillow (PIL)，跳过异常空白/低对比检测与 slides_overview.png 合成。",
+        }
+
+    valid_paths = [Path(p) for p in png_paths if Path(p).exists()]
+    if not valid_paths:
+        return {
+            "visual_audit_status": "no_png_inputs",
+            "overview_png_path": "",
+            "blank_or_solid_slides": [],
+            "low_contrast_slides": [],
+            "per_slide_visual_stats": [],
+            "visual_note": "无可用 PNG 进行视觉审计。",
+        }
+
+    stats: list[dict[str, Any]] = []
+    blank_slides: list[int] = []
+    low_contrast_slides: list[int] = []
+    thumbs: list[tuple[int, Any, list[str]]] = []
+
+    for idx, p in enumerate(valid_paths, 1):
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            orig_w, orig_h = rgb.size
+            # 降采样快速统计（零 numpy 依赖）
+            probe = rgb.resize((160, max(1, int(160 * orig_h / max(orig_w, 1)))))
+            gray = probe.convert("L")
+            pixels_g = list(gray.getdata())
+            n_px = max(len(pixels_g), 1)
+            mean_g = sum(pixels_g) / n_px
+            var_g = sum((x - mean_g) ** 2 for x in pixels_g) / n_px
+            std_g = math.sqrt(var_g)
+            sorted_g = sorted(pixels_g)
+            p02 = sorted_g[int(0.02 * (n_px - 1))]
+            p98 = sorted_g[int(0.98 * (n_px - 1))]
+            contrast_range = p98 - p02
+            near_white_ratio = sum(1 for x in pixels_g if x >= 245) / n_px
+            # 量化 RGB 至 16 阶桶检测纯色占空比
+            rgb_buckets = Counter((r // 16, g // 16, b // 16) for r, g, b in probe.getdata())
+            dom_ratio = rgb_buckets.most_common(1)[0][1] / n_px
+
+            flags: list[str] = []
+            is_blank = std_g < 4.0 or dom_ratio > 0.992
+            is_low_c = (not is_blank) and (contrast_range < 35 or std_g < 10.0)
+            if is_blank:
+                blank_slides.append(idx)
+                flags.append("BLANK_OR_SOLID")
+            elif is_low_c:
+                low_contrast_slides.append(idx)
+                flags.append("LOW_CONTRAST")
+
+            stats.append({
+                "slide_number": idx,
+                "path": str(p),
+                "width": orig_w,
+                "height": orig_h,
+                "mean_luma": round(mean_g, 2),
+                "std_luma": round(std_g, 2),
+                "contrast_range_p98_p02": contrast_range,
+                "near_white_ratio": round(near_white_ratio, 4),
+                "dominant_color_ratio": round(dom_ratio, 4),
+                "flags": flags,
+            })
+
+            tw = 420
+            th = max(1, int(tw * orig_h / max(orig_w, 1)))
+            thumb = rgb.resize((tw, th), getattr(Image, "Resampling", Image).LANCZOS)
+            thumbs.append((idx, thumb, flags))
+
+    # 合成网格缩略总览图 slides_overview.png（仅写入运行期 preview_dir！）
+    n = len(thumbs)
+    cols = 2 if n <= 4 else (3 if n <= 9 else 4)
+    rows = math.ceil(n / cols)
+    tw, th = thumbs[0][1].size
+    pad = 22
+    header_h = 54
+    label_h = 26
+    canvas_w = cols * tw + (cols + 1) * pad
+    canvas_h = header_h + rows * (th + label_h) + (rows + 1) * pad
+
+    sheet = Image.new("RGB", (canvas_w, canvas_h), (226, 232, 240))
+    draw = ImageDraw.Draw(sheet)
+    font_hdr = _load_pil_font(18)
+    font_lbl = _load_pil_font(13)
+
+    draw.rectangle([0, 0, canvas_w, header_h], fill=(27, 54, 93))
+    title_disp = (deck_title[:48] + "…") if len(deck_title) > 49 else (deck_title or "Academic Slides Overview")
+    anom_txt = f" | Alerts: blank={len(blank_slides)}, low_contrast={len(low_contrast_slides)}" if (blank_slides or low_contrast_slides) else " | Visual Check: OK"
+    draw.text((pad, 17), f"{title_disp} ({n} slides){anom_txt}", fill=(255, 255, 255), font=font_hdr)
+
+    for pos, (sidx, thumb, flags) in enumerate(thumbs):
+        r_i, c_i = divmod(pos, cols)
+        gx = pad + c_i * (tw + pad)
+        gy = header_h + pad + r_i * (th + label_h + pad)
+        # 阴影与白底卡片
+        draw.rectangle([gx + 2, gy + 2, gx + tw + 2, gy + th + label_h + 2], fill=(203, 213, 225))
+        draw.rectangle([gx, gy, gx + tw, gy + th + label_h], fill=(255, 255, 255))
+        sheet.paste(thumb, (gx, gy))
+        border_clr = (220, 38, 38) if "BLANK_OR_SOLID" in flags else ((217, 119, 6) if "LOW_CONTRAST" in flags else (148, 163, 184))
+        draw.rectangle([gx, gy, gx + tw, gy + th + label_h], outline=border_clr, width=2 if flags else 1)
+        lbl = f"Slide {sidx:02d}" + (f"  [{','.join(flags)}]" if flags else "")
+        draw.text((gx + 8, gy + th + 6), lbl, fill=(185, 28, 28) if "BLANK_OR_SOLID" in flags else ((146, 64, 14) if flags else (31, 41, 55)), font=font_lbl)
+
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    ov_path = preview_dir / "slides_overview.png"
+    sheet.save(str(ov_path), format="PNG")
+    return {
+        "visual_audit_status": "checked",
+        "overview_png_path": str(ov_path),
+        "blank_or_solid_slides": blank_slides,
+        "low_contrast_slides": low_contrast_slides,
+        "per_slide_visual_stats": stats,
+        "visual_note": (
+            f"已合成 {ov_path.name}（{n} 页）；未检出空白/纯色或低对比异常。"
+            if not (blank_slides or low_contrast_slides)
+            else f"已合成 {ov_path.name}；检出空白/纯色页={blank_slides}，低对比页={low_contrast_slides}，请重点复查！"
+        ),
+    }
+
+
 def render_deck(pptx_path: Path, preview_dir: Path, out_report: Path) -> dict[str, Any]:
     preview_dir.mkdir(parents=True, exist_ok=True)
     tools = detect_tools()
@@ -239,14 +393,29 @@ def render_deck(pptx_path: Path, preview_dir: Path, out_report: Path) -> dict[st
 
     if soffice and pptx_path.exists():
         try:
-            proc = subprocess.run(
-                [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(preview_dir), str(pptx_path)],
-                capture_output=True, text=True, timeout=120,
-            )
+            # 使用独立临时 UserInstallation 防止 Linux 并发运行锁冲突
+            with tempfile.TemporaryDirectory(prefix="lo_profile_") as lo_prof:
+                prof_uri = Path(lo_prof).as_uri()
+                proc = subprocess.run(
+                    [
+                        soffice, "--headless",
+                        f"-env:UserInstallation={prof_uri}",
+                        "--convert-to", "pdf",
+                        "--outdir", str(preview_dir),
+                        str(pptx_path),
+                    ],
+                    capture_output=True, text=True, timeout=120,
+                )
             if proc.returncode == 0 and pdf_path.exists() and pdf_path.stat().st_size > 0:
                 render_status = "rendered_pdf_only"
                 pdftoppm = tools["cli_commands"].get("pdftoppm")
                 if pdftoppm:
+                    # 清理旧渲染 PNG 防止页数缩减时残留旧页
+                    for old_png in preview_dir.glob("slide-*.png"):
+                        try:
+                            old_png.unlink()
+                        except OSError:
+                            pass
                     prefix = preview_dir / "slide"
                     p2 = subprocess.run(
                         [pdftoppm, "-png", "-r", "150", str(pdf_path), str(prefix)],
@@ -279,17 +448,35 @@ def render_deck(pptx_path: Path, preview_dir: Path, out_report: Path) -> dict[st
     else:
         note = "当前环境无 libreoffice/soffice，已诚实降级为 XML 反解析 SVG 线框预览（非真实渲染图）。"
 
+    # 若完成真实 PNG 渲染，用 PIL 审计空白/低对比异常并合成 slides_overview.png
+    visual_audit: dict[str, Any] = {
+        "visual_audit_status": "skipped_no_real_png",
+        "overview_png_path": "",
+        "blank_or_solid_slides": [],
+        "low_contrast_slides": [],
+        "per_slide_visual_stats": [],
+        "visual_note": "未生成真实 PNG，跳过 PIL 视觉异常检查与 slides_overview.png 合成。",
+    }
+    if render_status == "rendered_pdf_and_png" and png_paths:
+        visual_audit = analyze_pngs_and_build_overview(png_paths, preview_dir, deck_title=pptx_path.stem)
+
     # 若未能完成真实 PDF+PNG 渲染，导出 SVG 线框预览供几何检查
     if render_status == "unavailable_fallback_svg" and pptx_path.exists():
         svg_paths = _export_wireframe_svgs(pptx_path, preview_dir)
 
     report = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "generated_at": utc_now_iso(),
         "pptx_path": str(pptx_path),
         "render_status": render_status,
         "pdf_path": str(pdf_path) if pdf_path.exists() else "",
         "png_paths": png_paths,
+        "overview_png_path": visual_audit["overview_png_path"],
+        "visual_audit_status": visual_audit["visual_audit_status"],
+        "blank_or_solid_slides": visual_audit["blank_or_solid_slides"],
+        "low_contrast_slides": visual_audit["low_contrast_slides"],
+        "per_slide_visual_stats": visual_audit["per_slide_visual_stats"],
+        "visual_note": visual_audit["visual_note"],
         "fallback_svg_paths": svg_paths,
         "renderer_command": soffice or "",
         "used_fonts": used_fonts,
@@ -303,7 +490,7 @@ def render_deck(pptx_path: Path, preview_dir: Path, out_report: Path) -> dict[st
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="将 .pptx 渲染为 PDF/PNG 并检查字体风险（无工具时诚实降级 SVG 线框）")
+    parser = argparse.ArgumentParser(description="将 .pptx 渲染为 PDF/PNG、执行 PIL 异常检测并合成 slides_overview.png")
     parser.add_argument("--pptx", required=True, help="目标 .pptx 路径")
     parser.add_argument("--out-dir", required=True, help="预览输出目录")
     parser.add_argument("--out-report", required=True, help="输出 render_report.json 路径")
@@ -312,8 +499,9 @@ def main() -> int:
     rep = render_deck(Path(args.pptx), Path(args.out_dir), Path(args.out_report))
     print(
         f"[render_and_preview] status={rep['render_status']}, "
-        f"pngs={len(rep['png_paths'])}, svgs={len(rep['fallback_svg_paths'])}, "
-        f"missing_fonts={rep['missing_fonts']}"
+        f"pngs={len(rep['png_paths'])}, overview={bool(rep['overview_png_path'])}, "
+        f"blank={rep['blank_or_solid_slides']}, low_c={rep['low_contrast_slides']}, "
+        f"svgs={len(rep['fallback_svg_paths'])}, missing_fonts={rep['missing_fonts']}"
     )
     return 0
 

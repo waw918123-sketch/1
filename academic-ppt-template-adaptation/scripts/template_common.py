@@ -61,6 +61,25 @@ FIG_REF_RANGE_RE = re.compile(
     re.I,
 )
 
+# 字体自动探测优先序（先匹配已安装，消除 Linux LibreOffice 中文方块乱码）
+PREFERRED_EA_FONTS = (
+    "Noto Sans CJK SC",
+    "WenQuanYi Zen Hei",
+    "Source Han Sans SC",
+    "Microsoft YaHei",
+    "SimHei",
+    "DengXian",
+    "SimSun",
+    "PingFang SC",
+)
+PREFERRED_LATIN_FONTS = (
+    "Calibri",
+    "Liberation Sans",
+    "DejaVu Sans",
+    "Arial",
+    "Helvetica",
+)
+
 # 常见字体族名到系统字体文件名的映射提示
 FONT_TOKEN_HINTS = {
     "calibri": ["calibri"],
@@ -69,14 +88,16 @@ FONT_TOKEN_HINTS = {
     "helvetica": ["helvetica", "arial", "nimbus sans"],
     "georgia": ["georgia"],
     "consolas": ["consolas", "consola"],
-    "microsoft yahei": ["msyh", "microsoft yahei", "yahei", "wenquanyi", "noto sans cjk"],
+    "microsoft yahei": ["msyh", "microsoft yahei", "yahei"],
     "microsoft jhenghei": ["msjh", "microsoft jhenghei"],
     "simhei": ["simhei", "heiti"],
     "simsun": ["simsun", "nsimsun", "songti"],
     "dengxian": ["deng", "dengxian"],
-    "noto sans cjk sc": ["notosanscjk", "noto sans cjk", "sourcehansans"],
+    "noto sans cjk sc": ["notosanscjksc", "notosanscjk", "noto sans cjk", "sourcehansans"],
     "noto sans cjk": ["notosanscjk", "noto sans cjk"],
+    "source han sans sc": ["sourcehansanssc", "sourcehansans", "source han sans", "notosanscjk"],
     "source han sans": ["sourcehansans", "source han sans", "notosanscjk"],
+    "wenquanyi zen hei": ["wenquanyi", "wqyzenhei", "wqy-zenhei", "wqy-microhei"],
     "dejavu sans": ["dejavusans", "dejavu sans"],
     "liberation sans": ["liberationsans", "liberation sans"],
 }
@@ -237,6 +258,122 @@ def check_font_availability(family: str, method: str, installed_tokens: Sequence
         "is_cjk": is_cjk,
         "suggested_fallback": "Noto Sans CJK SC" if is_cjk else "Liberation Sans / DejaVu Sans",
     }
+
+
+def _pick_first_installed(candidates: Sequence[str], method: str, installed_tokens: Sequence[str], default: str) -> Tuple[str, bool]:
+    """从候选字体列表中选出本机首个真实已安装字体；无探测能力时返回 default。"""
+    if method == "unavailable":
+        return default, False
+    for fam in candidates:
+        res = check_font_availability(fam, method, installed_tokens)
+        if res.get("available") is True:
+            return fam, True
+    return default, False
+
+
+def select_font_pair(
+    theme_fonts: Dict[str, Dict[str, str]],
+    method: Optional[str] = None,
+    installed_tokens: Optional[Sequence[str]] = None,
+    substitute_missing: bool = True,
+) -> Dict[str, Any]:
+    """确定 major/minor 的拉丁与东亚双字体，消除空 ea 或缺失字体导致的方块乱码。"""
+    if method is None or installed_tokens is None:
+        method, installed_tokens = discover_installed_fonts()
+
+    inst_latin, has_inst_latin = _pick_first_installed(PREFERRED_LATIN_FONTS, method, installed_tokens, "Calibri")
+    inst_ea, has_inst_ea = _pick_first_installed(PREFERRED_EA_FONTS, method, installed_tokens, "Noto Sans CJK SC")
+
+    out: Dict[str, str] = {}
+    substitutions: List[Dict[str, str]] = []
+    for grp in ("major", "minor"):
+        raw_latin = (theme_fonts.get(grp, {}).get("latin") or "").strip()
+        raw_ea = (theme_fonts.get(grp, {}).get("ea") or "").strip()
+
+        # Latin 槽位
+        if not raw_latin:
+            chosen_latin = inst_latin
+            substitutions.append({"slot": f"{grp}.latin", "from": "(empty)", "to": chosen_latin, "reason": "template_empty"})
+        else:
+            fa = check_font_availability(raw_latin, method, installed_tokens)
+            if substitute_missing and fa.get("available") is False and has_inst_latin:
+                chosen_latin = inst_latin
+                substitutions.append({"slot": f"{grp}.latin", "from": raw_latin, "to": chosen_latin, "reason": "missing_on_host"})
+            else:
+                chosen_latin = raw_latin
+
+        # East Asian 槽位：绝不回退成纯拉丁字体（如 Calibri）
+        if not raw_ea:
+            chosen_ea = inst_ea
+            substitutions.append({"slot": f"{grp}.ea", "from": "(empty)", "to": chosen_ea, "reason": "template_empty"})
+        else:
+            fa_ea = check_font_availability(raw_ea, method, installed_tokens)
+            if substitute_missing and fa_ea.get("available") is False and has_inst_ea:
+                chosen_ea = inst_ea
+                substitutions.append({"slot": f"{grp}.ea", "from": raw_ea, "to": chosen_ea, "reason": "missing_on_host"})
+            else:
+                chosen_ea = raw_ea
+
+        out[f"{grp}_latin"] = chosen_latin
+        out[f"{grp}_ea"] = chosen_ea
+
+    return {
+        "fonts": out,
+        "substitutions": substitutions,
+        "installed_latin_fallback": inst_latin if has_inst_latin else None,
+        "installed_ea_fallback": inst_ea if has_inst_ea else None,
+        "font_discovery_method": method,
+    }
+
+
+def contains_cjk(text: str) -> bool:
+    """判断文本是否包含中日韩字符。"""
+    return any(_is_cjk_char(ch) for ch in (text or ""))
+
+
+def extract_text_from_pdf(pdf_path: Path | str) -> Tuple[List[Dict[str, Any]], str, Optional[str]]:
+    """按 pypdf -> pymupdf -> pdftotext 顺序提取 PDF 逐页文本，不编造缺失内容。"""
+    p = Path(pdf_path)
+    if importlib.util.find_spec("pypdf") is not None:
+        try:
+            from pypdf import PdfReader  # type: ignore
+
+            reader = PdfReader(str(p))
+            pages = [{"page": i, "text": (pg.extract_text() or "").strip()} for i, pg in enumerate(reader.pages, start=1)]
+            return pages, "pypdf", None
+        except Exception as exc:
+            err_pypdf = f"pypdf 读取失败: {exc}"
+    else:
+        err_pypdf = ""
+
+    if importlib.util.find_spec("fitz") is not None:
+        try:
+            import fitz  # type: ignore
+
+            doc = fitz.open(str(p))
+            try:
+                pages = [{"page": i, "text": pg.get_text("text").strip()} for i, pg in enumerate(doc, start=1)]
+            finally:
+                doc.close()
+            return pages, "pymupdf", None
+        except Exception as exc:
+            err_pypdf = f"{err_pypdf}; pymupdf 读取失败: {exc}".strip("; ")
+
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
+        try:
+            proc = subprocess.run([pdftotext_bin, "-layout", str(p), "-"], capture_output=True, text=True, timeout=60, check=False)
+            if proc.returncode == 0:
+                chunks = proc.stdout.split("\x0c")
+                pages = [{"page": i, "text": ch.strip()} for i, ch in enumerate(chunks, start=1) if ch.strip()]
+                return pages, "pdftotext", None
+        except (OSError, subprocess.SubprocessError) as exc:
+            err_pypdf = f"{err_pypdf}; pdftotext 失败: {exc}".strip("; ")
+
+    msg = "环境缺少 pypdf/pymupdf/pdftotext 或 PDF 无法解析，未能自动提取 PDF 正文"
+    if err_pypdf:
+        msg = f"{msg}（{err_pypdf}）"
+    return [], "unavailable", msg
 
 
 def probe_environment() -> Dict[str, Any]:
@@ -457,10 +594,47 @@ def _rgb_to_hex(r: float, g: float, b: float) -> str:
     return f"#{clamp(r):02X}{clamp(g):02X}{clamp(b):02X}"
 
 
+def _rgb_to_hsl(r: float, g: float, b: float) -> Tuple[float, float, float]:
+    rn, gn, bn = r / 255.0, g / 255.0, b / 255.0
+    mx, mn = max(rn, gn, bn), min(rn, gn, bn)
+    l = (mx + mn) / 2.0
+    if mx == mn:
+        return 0.0, 0.0, l
+    d = mx - mn
+    s = d / (2.0 - mx - mn) if l > 0.5 else d / (mx + mn)
+    if mx == rn:
+        h = (gn - bn) / d + (6.0 if gn < bn else 0.0)
+    elif mx == gn:
+        h = (bn - rn) / d + 2.0
+    else:
+        h = (rn - gn) / d + 4.0
+    return h / 6.0, s, l
+
+
+def _hsl_to_rgb(h: float, s: float, l: float) -> Tuple[float, float, float]:
+    if s == 0.0:
+        v = l * 255.0
+        return v, v, v
+    def _hue(p: float, q: float, t: float) -> float:
+        if t < 0.0:
+            t += 1.0
+        if t > 1.0:
+            t -= 1.0
+        if t < 1.0 / 6.0:
+            return p + (q - p) * 6.0 * t
+        if t < 0.5:
+            return q
+        if t < 2.0 / 3.0:
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        return p
+    q = l * (1.0 + s) if l < 0.5 else l + s - l * s
+    p = 2.0 * l - q
+    return _hue(p, q, h + 1.0 / 3.0) * 255.0, _hue(p, q, h) * 255.0, _hue(p, q, h - 1.0 / 3.0) * 255.0
+
+
 def apply_color_transforms(hex_rgb: str, color_elem: ET.Element) -> str:
-    """应用 DrawingML 常见亮度/色调修饰子元素（tint/shade/lumMod/lumOff）。"""
-    r, g, b = _hex_to_rgb(hex_rgb)
-    # 先处理 tint/shade（sRGB 空间）
+    """应用 DrawingML 常见亮度/色调修饰子元素（tint/shade 按 sRGB，lumMod/lumOff 按 HSL）。"""
+    r, g, b = (float(c) for c in _hex_to_rgb(hex_rgb))
     for child in color_elem:
         tag = child.tag.split("}")[-1]
         raw_val = child.attrib.get("val")
@@ -478,14 +652,11 @@ def apply_color_transforms(hex_rgb: str, color_elem: ET.Element) -> str:
             r *= v
             g *= v
             b *= v
-        elif tag == "lumMod":
-            r *= v
-            g *= v
-            b *= v
-        elif tag == "lumOff":
-            r += 255.0 * v
-            g += 255.0 * v
-            b += 255.0 * v
+        elif tag in ("lumMod", "lumOff"):
+            h, s, l = _rgb_to_hsl(max(0.0, min(255.0, r)), max(0.0, min(255.0, g)), max(0.0, min(255.0, b)))
+            l = l * v if tag == "lumMod" else l + v
+            l = max(0.0, min(1.0, l))
+            r, g, b = _hsl_to_rgb(h, s, l)
     return _rgb_to_hex(r, g, b)
 
 
@@ -540,6 +711,19 @@ def parse_clr_map(master_root: Optional[ET.Element]) -> Dict[str, str]:
             for k in list(DEFAULT_CLR_MAP.keys()):
                 if k in node.attrib:
                     cmap[k] = node.attrib[k]
+    return cmap
+
+
+def apply_clr_map_override(root: Optional[ET.Element], base_map: Dict[str, str]) -> Dict[str, str]:
+    """应用 slide/layout 级 p:clrMapOvr/a:overrideClrMapping 覆盖映射。"""
+    cmap = dict(base_map)
+    if root is None:
+        return cmap
+    ovr = root.find(f"{{{NS['p']}}}clrMapOvr/{{{NS['a']}}}overrideClrMapping")
+    if ovr is not None:
+        for k in list(DEFAULT_CLR_MAP.keys()):
+            if k in ovr.attrib:
+                cmap[k] = ovr.attrib[k]
     return cmap
 
 

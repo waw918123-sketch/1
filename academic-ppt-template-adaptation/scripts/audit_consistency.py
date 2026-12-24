@@ -22,8 +22,10 @@ from template_common import (  # noqa: E402
     REL_TYPE_MASTER,
     REL_TYPE_THEME,
     _extract_color_node,
+    apply_clr_map_override,
     check_font_availability,
     compute_distortion_pct,
+    contains_cjk,
     discover_installed_fonts,
     estimate_text_box_height_pt,
     extract_bg_hex,
@@ -57,12 +59,24 @@ MIN_FOOTER_FONT_PT = 9.0
 MIN_ICON_SIZE_IN = 0.55
 
 
-def _resolve_run_font_pt(rpr: Optional[Any], fallback_pt: float = 14.0) -> float:
-    if rpr is not None and "sz" in rpr.attrib:
-        try:
-            return float(rpr.attrib["sz"]) / 100.0
-        except ValueError:
-            pass
+def _resolve_run_font_pt(
+    rpr: Optional[Any],
+    para: Optional[Any] = None,
+    tx_body: Optional[Any] = None,
+    fallback_pt: float = 14.0,
+) -> float:
+    a_ns = NS["a"]
+    candidates = [rpr]
+    if para is not None:
+        candidates.append(para.find(f"{{{a_ns}}}pPr/{{{a_ns}}}defRPr"))
+    if tx_body is not None:
+        candidates.append(tx_body.find(f"{{{a_ns}}}lstStyle/{{{a_ns}}}lvl1pPr/{{{a_ns}}}defRPr"))
+    for node in candidates:
+        if node is not None and "sz" in node.attrib:
+            try:
+                return float(node.attrib["sz"]) / 100.0
+            except ValueError:
+                pass
     return fallback_pt
 
 
@@ -115,8 +129,13 @@ def audit_deck(
             elif act_h != exp_h:
                 hash_mismatches.append({"part": part, "issue": "modified", "expected": exp_h[:12], "actual": act_h[:12]})
 
-    # 模板合法 layout 集合
+    # 模板合法 layout 集合 & 授权替代字体（来自 manifest，用于消除缺字体误报）
     valid_layouts = {k for k in baseline_hashes if k.startswith("ppt/slideLayouts/")} if baseline_hashes else set()
+    authorized_subs = {
+        (sub.get("to") or "").strip().lower()
+        for sub in (manifest.get("font_substitutions") or [] if manifest else [])
+        if (sub.get("to") or "").strip()
+    }
 
     findings: List[Dict[str, Any]] = []
     for hm in hash_mismatches:
@@ -156,14 +175,14 @@ def audit_deck(
             m_rels = parse_rels(zf, m_part) if m_part else []
             t_part = next((r["resolved"] for r in m_rels if r["type"] == REL_TYPE_THEME and not r["external"]), None)
             theme_info = parse_theme_info(zf, t_part) if t_part else {"colors": {}, "fonts": {"major": {}, "minor": {}}}
-            clr_map = parse_clr_map(m_root)
+            clr_map = apply_clr_map_override(l_root, parse_clr_map(m_root))
             t_colors = theme_info.get("colors", {})
             bg_hex = (
                 extract_bg_hex(l_root, t_colors, clr_map)
                 or extract_bg_hex(m_root, t_colors, clr_map)
                 or t_colors.get(clr_map.get("bg1", "lt1"), "#FFFFFF")
             )
-            tf_set = set()
+            tf_set = set(authorized_subs)
             for grp in ("major", "minor"):
                 for sc in ("latin", "ea", "cs"):
                     val = (theme_info.get("fonts", {}).get(grp, {}).get(sc) or "").strip().lower()
@@ -218,7 +237,8 @@ def audit_deck(
             ctx = _get_layout_ctx(layout_part) if layout_exists else {
                 "theme_colors": {}, "theme_font_set": set(), "clr_map": {}, "bg_hex": "#FFFFFF", "layout_phs": []
             }
-            slide_bg = extract_bg_hex(s_root, ctx["theme_colors"], ctx["clr_map"]) or ctx["bg_hex"]
+            slide_clr_map = apply_clr_map_override(s_root, ctx["clr_map"])
+            slide_bg = extract_bg_hex(s_root, ctx["theme_colors"], slide_clr_map) or ctx["bg_hex"]
             rel_map = {r["id"]: r for r in s_rels}
 
             sp_tree = s_root.find(f".//{{{p_ns}}}cSld/{{{p_ns}}}spTree")
@@ -265,9 +285,11 @@ def audit_deck(
                     is_title = meta["ph_type"] in ("ctrTitle", "title") or name_low.startswith("title")
                     is_ftr = meta["ph_type"] == "ftr" or name_low == "footer"
                     is_num = meta["ph_type"] == "sldNum" or name_low == "slidenumber"
+                    is_dt = meta["ph_type"] == "dt"
                     is_cap = "caption" in name_low
                     is_src = "sourceref" in name_low
-                    is_body = meta["ph_type"] in ("body", "obj") or name_low == "body"
+                    is_aux = is_ftr or is_num or is_dt or is_cap or is_src
+                    is_body = meta["ph_type"] in ("body", "obj") or name_low == "body" or (not is_title and not is_aux and bool(txt))
 
                     if is_title and bbox:
                         title_bbox = bbox
@@ -306,7 +328,7 @@ def audit_deck(
                                 if not rtxt:
                                     continue
                                 rpr = r_el.find(f"{{{a_ns}}}rPr")
-                                fpt = _resolve_run_font_pt(rpr, 14.0)
+                                fpt = _resolve_run_font_pt(rpr, para=para, tx_body=tx_body, fallback_pt=14.0)
                                 bold = (rpr is not None and rpr.attrib.get("b") in ("1", "true"))
                                 shape_min_pt = fpt if shape_min_pt is None else min(shape_min_pt, fpt)
                                 shape_max_pt = fpt if shape_max_pt is None else max(shape_max_pt, fpt)
@@ -348,7 +370,7 @@ def audit_deck(
                                         seen_fonts.add(l_fam)
                                     if e_fam:
                                         seen_fonts.add(e_fam)
-                                    has_cjk = any("\u2e80" <= ch <= "\u9fff" for ch in rtxt)
+                                    has_cjk = contains_cjk(rtxt)
                                     if has_cjk and not e_fam:
                                         s_issues.append(
                                             {
@@ -381,7 +403,7 @@ def audit_deck(
                                     # WCAG 对比度审计
                                     sf = rpr.find(f"{{{a_ns}}}solidFill")
                                     if sf is not None:
-                                        fg_hex = resolve_color_elem(_extract_color_node(sf), ctx["theme_colors"], ctx["clr_map"])
+                                        fg_hex = resolve_color_elem(_extract_color_node(sf), ctx["theme_colors"], slide_clr_map)
                                         if fg_hex and slide_bg:
                                             ratio = wcag_contrast(fg_hex, slide_bg)
                                             passed, req, _ = wcag_pass(ratio, font_pt=fpt, bold=bold)
@@ -461,6 +483,31 @@ def audit_deck(
                                 "message": f"第 {s_num} 页图片 {Path(rel['resolved']).name} 比例偏差 {dist:.2f}%",
                             }
                         )
+
+                # 原生表格单元格审计（残留提示词/字号下限/东亚字体/引用收集）
+                for gf in sp_tree.findall(f"{{{p_ns}}}graphicFrame"):
+                    tbl = gf.find(f".//{{{a_ns}}}tbl")
+                    if tbl is None:
+                        continue
+                    for tc in tbl.findall(f".//{{{a_ns}}}tc"):
+                        for para in tc.findall(f".//{{{a_ns}}}p"):
+                            for r_el in para.findall(f"{{{a_ns}}}r"):
+                                t_el = r_el.find(f"{{{a_ns}}}t")
+                                rtxt = (t_el.text or "").strip() if t_el is not None else ""
+                                if not rtxt:
+                                    continue
+                                bp = is_boilerplate_text(rtxt)
+                                if bp:
+                                    boilerplate_hits.append(bp)
+                                    s_issues.append({"slide": s_num, "code": "BOILERPLATE_LEAK", "severity": "error", "message": f"第 {s_num} 页表格残留占位符提示词: \"{bp}\""})
+                                for fid in extract_figure_ids(rtxt):
+                                    referenced_fig_ids[fid].append(s_num)
+                                rpr = r_el.find(f"{{{a_ns}}}rPr")
+                                fpt = _resolve_run_font_pt(rpr, para=para, fallback_pt=11.0)
+                                if fpt < MIN_FOOTER_FONT_PT:
+                                    s_issues.append({"slide": s_num, "code": "TABLE_FONT_TOO_SMALL", "severity": "error", "message": f"第 {s_num} 页表格字号过小 ({fpt:.1f}pt < {MIN_FOOTER_FONT_PT:.0f}pt)"})
+                                if rpr is not None and contains_cjk(rtxt) and rpr.find(f"{{{a_ns}}}ea") is None:
+                                    s_issues.append({"slide": s_num, "code": "MISSING_EA_FONT", "severity": "warning", "message": f"第 {s_num} 页表格含中文但未显式绑定 <a:ea>"})
 
             # 阶梯单调性检查（title_pt > body_pt >= caption_pt）
             if title_pt is not None and body_pts and title_pt <= max(body_pts):

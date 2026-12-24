@@ -1,40 +1,39 @@
-# 提交说明（`paper-to-academic-ppt`）
+# 提交说明（`paper-to-academic-ppt` v2）
 
 ## 好任务
 
-学术汇报场景中，论文是面向读者可回翻的连续论证，而学术 PPT 是面向听众的离散表达：**一页一个主张、主张挂接图表/数据/章节来源、排进目标模板能直接编辑与放映、讲解备注提供页内未写的过渡与 Q&A 补充**。
+学术汇报场景中，论文是面向读者可回翻的连续论证，而学术 PPT 是面向听众的离散表达：**一页一个主张、主张挂接图表/表格/数据/章节来源、排进目标模板能直接编辑与放映、讲解备注提供页内未写的过渡与 Q&A 补充**。
 
 现有通用流程或基础 Agent 常见以下真实失效：
-- 按摘要和正文顺序把长段落切块贴进页面，研究主线丢失；
+- 按摘要和正文顺序把长段落切块贴进页面，研究主线丢失，或仅堆砌呆板白底文本框；
 - 图表编号错位甚至引用不存在的图，或把方法示意图误当实验数据展示；
 - 数值、单位与实验条件在搬运过程中被悄悄改写或脱离原句语境；
 - 演讲备注缺失，或仅把页内文字复制粘贴一遍；
-- 破坏模板母版、配色与页脚，或长句溢出文本框、换机导出 PDF 后字体替换导致版面崩坏。
+- 破坏模板母版、配色与页脚，或长句溢出/被压到不可读字号，换机导出 Linux LibreOffice PDF 后中文字体渲染成方块乱码。
 
-本题针对的不是“能不能生成一张幻灯片”，而是“能不能把论文转成可讲、可核验、可编辑、可按模板复跑的真实科研汇报产物”。
+本题针对的不是“能不能生成一张幻灯片”，而是“能不能把论文转成可讲、可核验、可编辑、可按模板跨平台复跑的真实科研汇报产物”。
 
-## 好作品
+## 好作品（v2 深度重构）
 
-`paper-to-academic-ppt` 将论文到学术 PPT 的链路拆分为 5 个可独立复核的脚本阶段，并采用**原生工具优先 + 纯 Python 3 标准库 OpenXML 兜底**的双通道架构：
+`paper-to-academic-ppt` v2 在 v1（线上 Attempt `#180270` 得分 **`72.67`**）基础上，围绕**真 `python-pptx`/`pypdf` 全路径打通、中英双字体防乱码、学术视觉排版升级与视觉闭环审计**完成系统重构，保持**原生工具优先 + 纯 Python 3 标准库 OpenXML 兜底**双通道架构：
 
-1. **`scripts/extract_paper.py`（论文提取与指纹记录）**：支持 `.pdf`（依次尝试 `pdftotext` → `fitz` → `pypdf`/`PyPDF2`，识别 `ENCRYPTED_PDF` 与 `OCR_REQUIRED` 并在具备 `tesseract` 时自动触发 OCR）、`.md`/`.txt`/`.tex`/`.json`；输出带页码的 `paper_digest.json`（章节骨架、图表/公式编号与 `schematic`/`experimental` 分类、定量数字+单位锚点表、局限段落），并记录 `/input` 文件 SHA-256 与初始化保留原始 `case_id` / `output_contract` 键的诚实 `partial` `result.json`。
-2. **`scripts/outline_planner.py`（叙事骨架与备注分离规划）**：严格遵循 `max_slides`、受众与时长约束，生成一页一主张（Action Title）的 `deck_spec.json`（覆盖封面、问题、方法、实验、结果、局限、结论），控制要点数量与长度，为每页绑定 `{source_file, page, section, fig_or_table_id, quote_anchor, numbers}`，并生成含 `[过渡]`/`[讲解重点]`/`[预判 Q&A]` 且经过重叠度去重检查的演讲备注。
-3. **`scripts/build_deck.py`（双通道可编辑 `.pptx` 生成与证据表导出）**：提供 `--auto` 一键直跑与分步精修模式。若输入含 `.pptx` 模板，优先使用 `python-pptx` 基于既有母版/layout 填槽；缺失 `python-pptx` 时自动切换纯标准库 OpenXML 引擎，在保留模板 `slideMasters`/`slideLayouts`/`theme`/`docProps` 前提下注入新幻灯片与备注页；无模板时生成合法 16:9 宽屏 `.pptx`（支持论文图片等比嵌入），同步导出 `evidence_map.{json,csv,md}` 与 `build_manifest.json`。
-4. **`scripts/render_and_preview.py`（导出渲染与字体审计）**：自动调用 `libreoffice`/`soffice` 与 `pdftoppm`/`fitz` 导出真实 PDF 与逐页 PNG，并调用 `fc-list` 检测字体缺失风险；无渲染工具时诚实标注 `render_status: "unavailable_fallback_svg"` 并从最终 `.pptx` XML 反解析导出 SVG 线框预览，绝不伪造已渲染 PDF/PNG 状态。
-5. **`scripts/verify_deck.py`（独立全链路对账核验）**：独立检查输入 SHA-256 不可变性、`.pptx` ZIP CRC 与全部 XML/rels/`Content_Types` 闭环、页数上限、演讲备注与页文字重叠率、图表编号与定量数字对原文的保真对账、`evidence_map` 全页覆盖、文本框字符溢出估算、`result.json` 契约键完整性以及渲染状态诚实性，核验失败返回非 0。
+1. **`scripts/ppt_common.py`（跨平台字体探测与公共底座）**：新增 `detect_cjk_and_latin_fonts()`（优先 `fc-list` 与系统字体目录扫描，东亚字体按 `Noto Sans CJK SC` → `Source Han Sans SC` → `WenQuanYi Zen Hei` → `Microsoft YaHei` → `PingFang SC` → `SimHei` 优先级选择，拉丁字体按 `Calibri` → `Liberation Sans` → `DejaVu Sans` → `Arial` 选择），新增 PDF 文本规范化 `normalize_pdf_text()`（清理空字节、连字与断行）与真实 Markdown 管道表解析 `parse_markdown_tables()`。
+2. **`scripts/extract_paper.py`（稳健 PDF 与结构提取）**：支持 `.pdf`（`pdftotext` → `fitz` → `pypdf`/`PyPDF2` → `pdfplumber`）、`.md`/`.txt`/`.tex`/`.json` 递归扫描（不写死文件名）；强化 `pypdf` 逐页容错、加密异常拦截与 `EMPTY_PDF_PAGES` / `OCR_REQUIRED` 告警，新增真实表格提取与 `template_hint` 模板优先排序；记录 `/input` SHA-256 并初始化诚实 `partial` `result.json`。
+3. **`scripts/outline_planner.py`（叙事规划与结构化组件提炼）**：维持 `max_slides`/受众/时长约束、一页一主张 Action Title 与去重三段式演讲备注；从原文核验锚点中提炼 `kpi_cards`（仅在数值与指标名明确对应时生成）、方法页 `pipeline_steps`（2–4 阶段流程卡片）与原文真实三线表 `table_data`（严禁编造数据或标签）。
+4. **`scripts/build_deck.py`（双通道学术级排版与 XML 顺序硬护栏）**：
+   - 修复 v1 中 `python-pptx` 分支简陋无样式、缺少 `a:ea`/`a:latin`、可能删除 `DATE` 占位符、`drop_rel` 异常、`notes_text_frame` 为空崩溃及模板布局评分不足等问题；
+   - 实现 `_apply_run_rpr_fonts()` 与 `_pptx_set_cell_borders()`，在 `python-pptx` 与纯标准库 OpenXML **双通道**中强制遵守 OOXML schema 元素顺序（`a:solidFill` 先于 `a:latin` → `a:ea` → `a:cs`；表格 `a:tcPr` 边框先于填充），并在模板字体缺失时自动替换为本机可用 CJK/Latin 字体且写入 `uncertainty`；
+   - 双通道统一实现顶部主题强调条、页眉章节徽标、结论式 Action Title、KPI 数值卡片、结构化学术三线对比表、方法阶段流程卡片、左文右图双栏、底部来源脚注条与页码，正文硬下限 `>= 11pt`；支持可选显式 `chart_data` 原生图表嵌入。
+5. **`scripts/render_and_preview.py`（渲染隔离与 `PIL` 视觉审计）**：为 LibreOffice `--headless` 分配独立临时 `UserInstallation` 防止并发锁冲突；导出真实 PDF/PNG 后使用 `PIL` 自动检测空白/纯色/低对比异常页，并合成运行期 `/app/output/preview/slides_overview.png` 网格缩略总览图（不混入提交包）；缺失渲染工具时诚实降级为 `unavailable_fallback_svg`。
+6. **`scripts/verify_deck.py`（扩展核验闭环）**：新增原生表格 `<p:graphicFrame>//a:tbl` 文本提取用于数值与图号对账、正文 `>= 11pt` 字号检查、中文 Run `a:ea` 字体与 `<a:rPr>` 顺序检查以及 `overview_png_path` 文件存在性校验；同步精简 `SKILL.md` 固化“渲染后必须视觉回读 `slides_overview.png` / 逐页 PNG，最多定向精修 2 轮”铁律。
 
-配套资源包括：`references/` 规则手册（4 篇）、`templates/` 声明式模板（2 份）与 `examples/` 合成最小示例（明确标注非正式测试案例）。所有提交文件均为 UTF-8 纯文本，零二进制文件、零凭证。
+所有提交文件均为 UTF-8 纯文本，零二进制文件、零凭证。
 
 ## 好效果
 
-当前离线开发阶段已完成自研端到端自测与负向篡改拦截验证（`python -B scripts/self_test.py`，基于系统临时目录中的合成论文与最小 `.pptx` 模板，**不代表平台正式测试案例分数**）：
-
-- **正例闭环验证**：完整跑通 `extract_paper → outline_planner → build_deck → render_and_preview → verify_deck`（覆盖无模板新建与 `.pptx` 模板继承两种模式），核验生成 `.pptx` ZIP CRC 合法、全部 XML 与 `.rels` 关系目标闭环无断链、模板主题与母版保留、全部正文页具非空分离式备注与 `evidence_map` 映射、无外部不存在的图号或改写数字。
-- **负向篡改拦截验证**：验证以下 6 类错误均可被 `verify_deck.py` 准确检出并返回非 0 退出码：
-  1. 捏造论文不存在的图号（如 `Fig. 9`）；
-  2. 篡改页面定量数字（如 `92.4%` → `95.0%`）；
-  3. 演讲备注直接复制粘贴页内文字（重叠率超阈）；
-  4. 删除某页 `evidence_map` 映射；
-  5. 超出 `max_slides` 页数上限；
-  6. 损坏 `.pptx` 包内 XML 结构。
-- **平台评测与局限说明**：本机环境仅含 Python 3.12 标准库与 `PIL`，未安装 `python-pptx`、`pypdf`/`fitz`、`pdftotext`、`libreoffice`、`pdftoppm` 与 `fc-list`，因此离线自测实际走纯标准库 OpenXML 与 SVG 线框降级通道；原生 `python-pptx`、`pdftotext`/`fitz`/`pypdf`、`libreoffice`/`pdftoppm` 与 `fc-list` 通道将在具备相应工具的评测容器中自动启用并需经平台固定 3 案例实测验证。本文档不虚构任何基准分数或对照增益数字。
+- **线上基线记录**：v1（Attempt `#180270`）线上实测得分 **`72.67`**（如实记录；v2 尚未提交线上评测，**本文档不虚构任何 v2 基准分数**）。
+- **离线双环境验证**：通过 `scripts/self_test.py` 在系统临时目录中执行端到端与负向篡改拦截验证（合成论文、最小模板 `.pptx` 与合成多页 PDF，**不代表平台正式测试案例分数**）：
+  - 原有 **8 项**全通过：无模板 `--auto`、模板继承 + PNG 嵌入、6 类负向篡改拦截（捏造 `Fig. 9`、篡改 `92.4%`→`95.0%`、备注复制粘贴、缺失 `evidence_map` 页、超 `max_slides`、损坏 `.pptx` XML）；
+  - 新增 **4 项边界验证**：中文论文含 KPI/流程卡片/三线对比表与双字体 XML 顺序校验、极紧 `max_slides=4` 预算、空/缺失 PDF 诚实告警与 `detect_cjk_and_latin_fonts()` 优先级校验；
+  - 若运行环境装有 `python-pptx` / `pypdf` / `PIL`，自动额外执行真 `python-pptx`（模板继承 + 备注 + 三线表 + 图表 + 双字体 `a:ea`/`a:latin` XML 顺序校验 + 二次打开）、真 `pypdf`（合成 3 页 PDF 页码/图号/数字提取与加密 PDF 拦截）以及 `PIL` 空白/低对比异常检测与 `slides_overview.png` 合成实测。
+- **已知局限**：`LibreOffice` / `pdftoppm` / `tesseract` / `fc-list` 仍取决于运行容器是否预装；无渲染工具时脚本诚实降级为 SVG 线框预览并保持 `partial` 状态。正式 3 案例实际表现与线上得分以平台评测为准。

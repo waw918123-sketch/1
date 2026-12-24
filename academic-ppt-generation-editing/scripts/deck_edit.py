@@ -37,6 +37,8 @@ from deck_io import (
     REL_TYPE_NOTES,
     REL_TYPE_SLIDE,
     atomic_write_json,
+    detect_cjk_and_latin_fonts,
+    ensure_run_fonts,
     extract_citations,
     extract_numeric_tokens,
     parse_pptx,
@@ -111,6 +113,29 @@ def _xml_bytes(root: ET.Element) -> bytes:
     return b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(root, encoding="utf-8")
 
 
+def _default_ns_xml_bytes(root: ET.Element, default_ns: str) -> bytes:
+    """无全局副作用地将单一默认命名空间 XML（.rels / Content_Types）序列化为无前缀合法字节串。"""
+    from xml.sax.saxutils import quoteattr
+
+    root_tag = root.tag.split("}", 1)[-1]
+    parts = [f"<{root_tag} xmlns={quoteattr(default_ns)}>"]
+    for child in root:
+        ctag = child.tag.split("}", 1)[-1]
+        attrs = " ".join(f"{k.split('}', 1)[-1]}={quoteattr(v)}" for k, v in child.attrib.items())
+        parts.append(f"<{ctag} {attrs}/>" if attrs else f"<{ctag}/>")
+    parts.append(f"</{root_tag}>")
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + "".join(parts)).encode("utf-8")
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef" for ch in text)
+
+
+def _apply_run_fonts(r_pr: ET.Element, override: bool = False) -> None:
+    fi = detect_cjk_and_latin_fonts()
+    ensure_run_fonts(r_pr, latin_font=fi["latin_font"], cjk_font=fi["cjk_font"], override=override)
+
+
 def _next_rid(rels_root: ET.Element) -> str:
     used = set()
     for rel in rels_root:
@@ -137,7 +162,6 @@ def _next_shape_id(sp_tree: ET.Element) -> int:
 
 
 def _ensure_content_type(ct_bytes: bytes, part_name: str | None = None, content_type: str | None = None, default_ext: str | None = None, default_mime: str | None = None) -> bytes:
-    ET.register_namespace("", NS["ct"])
     root = ET.fromstring(ct_bytes)
     changed = False
     if default_ext and default_mime:
@@ -158,17 +182,16 @@ def _ensure_content_type(ct_bytes: bytes, part_name: str | None = None, content_
         if not exists:
             ET.SubElement(root, f"{{{NS['ct']}}}Override", {"PartName": norm, "ContentType": content_type})
             changed = True
-    return _xml_bytes(root) if changed else ct_bytes
+    return _default_ns_xml_bytes(root, NS["ct"]) if changed else ct_bytes
 
 
 def _remove_content_type_override(ct_bytes: bytes, part_name: str) -> bytes:
-    ET.register_namespace("", NS["ct"])
     root = ET.fromstring(ct_bytes)
     norm = "/" + part_name.lstrip("/")
     for el in list(root.findall(f"{{{NS['ct']}}}Override")):
         if el.attrib.get("PartName", "") == norm:
             root.remove(el)
-    return _xml_bytes(root)
+    return _default_ns_xml_bytes(root, NS["ct"])
 
 
 def _get_slide_entries(pres_bytes: bytes, pres_rels_bytes: bytes) -> list[dict[str, Any]]:
@@ -207,10 +230,16 @@ def _paragraph_text(p_el: ET.Element) -> str:
 
 
 def _set_paragraph_text_preserve_style(p_el: ET.Element, new_text: str) -> None:
-    """替换段落文字并尽量保留第一个 run 的字号、颜色、字体样式。"""
+    """替换段落文字，保留首 run 字号/颜色并补齐中英双字体（a:solidFill 先于 a:latin/a:ea）。"""
     runs = p_el.findall(f"{{{NS['a']}}}r")
     if runs:
         first_r = runs[0]
+        r_pr = first_r.find(f"{{{NS['a']}}}rPr")
+        if r_pr is None:
+            r_pr = ET.Element(f"{{{NS['a']}}}rPr", {"lang": "zh-CN"})
+            first_r.insert(0, r_pr)
+        if _has_cjk(new_text) or r_pr.find(f"{{{NS['a']}}}ea") is None:
+            _apply_run_fonts(r_pr)
         t_el = first_r.find(f"{{{NS['a']}}}t")
         if t_el is None:
             t_el = ET.SubElement(first_r, f"{{{NS['a']}}}t")
@@ -220,38 +249,48 @@ def _set_paragraph_text_preserve_style(p_el: ET.Element, new_text: str) -> None:
     else:
         r_el = ET.SubElement(p_el, f"{{{NS['a']}}}r")
         r_pr = ET.SubElement(r_el, f"{{{NS['a']}}}rPr", {"lang": "zh-CN"})
-        _ = r_pr
+        _apply_run_fonts(r_pr)
         t_el = ET.SubElement(r_el, f"{{{NS['a']}}}t")
         t_el.text = new_text
 
 
 def _smart_compress_line(line: str, max_chars: int) -> str:
-    """压缩单条要点文本，硬性保护全部科学数字/单位与图表引用不被删除或取整。"""
+    """压缩单条要点文本，硬性保护全部科学数字/单位与图表引用不被删除或取整（保留原文空格）。"""
     if len(line) <= max_chars:
         return line
-    anchors = extract_numeric_tokens(line) + extract_citations(line)
-    # 先移除冗余连接/修饰词
+    # 记录规范化 token -> 原文精确片段，修复带空格单位（如 "12.5 ms"）被误判丢失重复回补的问题
+    raw_anchors = extract_numeric_tokens(line) + extract_citations(line)
+    anchor_norm_pairs: list[tuple[str, str]] = []
+    seen_norm: set[str] = set()
+    for a in raw_anchors:
+        na = re.sub(r"\s+", "", a)
+        if na and na not in seen_norm:
+            seen_norm.add(na)
+            pat = r"\s*".join(re.escape(ch) for ch in na)
+            m = re.search(pat, line, re.IGNORECASE)
+            anchor_norm_pairs.append((na, m.group(0) if m else a))
+
     compressed = line
     for filler in ("结果表明，", "实验表明，", "我们可以看到", "值得注意的是，", "进一步说明", "在本文提出的", "非常显著地", "明显地", "大幅度", "有效地"):
         compressed = compressed.replace(filler, "")
     compressed = re.sub(r"\s+", " ", compressed).strip()
     if len(compressed) <= max_chars:
         return compressed
-    # 若仍过长，提取子句优先保留含锚点片段，确保所有关键数字与引用都在
     clauses = re.split(r"[；;，,。]", compressed)
     kept: list[str] = []
     for cl in clauses:
         cl = cl.strip()
         if not cl:
             continue
-        has_anchor = any(a in cl for a in anchors)
+        cl_norm = re.sub(r"\s+", "", cl)
+        has_anchor = any(na in cl_norm for na, _ in anchor_norm_pairs)
         if has_anchor or not kept:
             kept.append(cl)
     result = "；".join(kept)
-    # 兜底校验：如果任何原锚点丢失，强制回补
-    missing = [a for a in anchors if a and a not in result]
+    res_norm = re.sub(r"\s+", "", result)
+    missing = [raw for na, raw in anchor_norm_pairs if na not in res_norm]
     if missing:
-        result = result + " (" + ", ".join(dict.fromkeys(missing)) + ")"
+        result = result + " (" + ", ".join(missing) + ")"
     return result
 
 
@@ -262,7 +301,7 @@ def _ensure_notes_part(
 ) -> tuple[str, bytes]:
     slide_part = slide_entry["part"]
     s_rels_path = slide_part.replace("ppt/slides/", "ppt/slides/_rels/") + ".rels"
-    ET.register_namespace("", "http://schemas.openxmlformats.org/package/2006/relationships")
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
     if s_rels_path in files:
         rels_root = ET.fromstring(files[s_rels_path])
         for rel in rels_root:
@@ -271,8 +310,11 @@ def _ensure_notes_part(
                 if n_part in files:
                     return n_part, files[n_part]
     else:
-        rels_root = ET.Element("{http://schemas.openxmlformats.org/package/2006/relationships}Relationships")
+        rels_root = ET.Element(f"{{{rel_ns}}}Relationships")
 
+    fi = detect_cjk_and_latin_fonts()
+    lat_esc = fi["latin_font"].replace('"', "&quot;")
+    cjk_esc = fi["cjk_font"].replace('"', "&quot;")
     num = _next_part_num(set(files.keys()), "ppt/notesSlides/notesSlide", ".xml")
     n_part = f"ppt/notesSlides/notesSlide{num}.xml"
     n_rels_path = f"ppt/notesSlides/_rels/notesSlide{num}.xml.rels"
@@ -286,7 +328,7 @@ def _ensure_notes_part(
         '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
         '<p:sp><p:nvSpPr><p:cNvPr id="2" name="NotesPlaceholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
         '<p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="5943600" cy="8229600"/></a:xfrm></p:spPr>'
-        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="1200"/><a:t></a:t></a:r></a:p></p:txBody></p:sp>'
+        f'<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="1200"><a:latin typeface="{lat_esc}"/><a:ea typeface="{cjk_esc}"/></a:rPr><a:t></a:t></a:r></a:p></p:txBody></p:sp>'
         '</p:spTree></p:cSld></p:notes>'
     ).encode("utf-8")
     files[n_part] = n_xml
@@ -300,10 +342,10 @@ def _ensure_notes_part(
     rid = _next_rid(rels_root)
     ET.SubElement(
         rels_root,
-        "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship",
+        f"{{{rel_ns}}}Relationship",
         {"Id": rid, "Type": REL_TYPE_NOTES, "Target": f"../notesSlides/notesSlide{num}.xml"},
     )
-    files[s_rels_path] = _xml_bytes(rels_root)
+    files[s_rels_path] = _default_ns_xml_bytes(rels_root, rel_ns)
     files["[Content_Types].xml"] = _ensure_content_type(
         files["[Content_Types].xml"],
         part_name=n_part,
@@ -333,7 +375,8 @@ def _set_notes_text(notes_bytes: bytes, new_text: str) -> bytes:
     for ln in lines:
         p = ET.SubElement(target_tx, f"{{{NS['a']}}}p")
         r = ET.SubElement(p, f"{{{NS['a']}}}r")
-        ET.SubElement(r, f"{{{NS['a']}}}rPr", {"lang": "zh-CN", "sz": "1200"})
+        r_pr = ET.SubElement(r, f"{{{NS['a']}}}rPr", {"lang": "zh-CN", "sz": "1200"})
+        _apply_run_fonts(r_pr)
         t = ET.SubElement(r, f"{{{NS['a']}}}t")
         t.text = ln
     return _xml_bytes(root)
@@ -383,6 +426,7 @@ def _append_textbox_to_slide(slide_root: ET.Element, name: str, x: int, y: int, 
     r_pr = ET.SubElement(r, f"{{{NS['a']}}}rPr", {"lang": "zh-CN", "sz": str(font_pt * 100)})
     sf = ET.SubElement(r_pr, f"{{{NS['a']}}}solidFill")
     ET.SubElement(sf, f"{{{NS['a']}}}srgbClr", {"val": color})
+    _apply_run_fonts(r_pr)
     t = ET.SubElement(r, f"{{{NS['a']}}}t")
     t.text = text
 
@@ -487,14 +531,24 @@ def _apply_ops_to_zip(
 
             s_root = ET.fromstring(files[entry["part"]])
             count = 0
+            tx_targets: list[ET.Element] = []
             for sp in s_root.findall(f".//{{{NS['p']}}}sp"):
                 c_nv = sp.find(f"{{{NS['p']}}}nvSpPr/{{{NS['p']}}}cNvPr")
                 sp_name = c_nv.attrib.get("name", "") if c_nv is not None else ""
                 if shape_filter and sp_name != shape_filter:
                     continue
                 tx = sp.find(f"{{{NS['p']}}}txBody")
-                if tx is None:
+                if tx is not None:
+                    tx_targets.append(tx)
+            # 同步覆盖表格单元格文本（<p:graphicFrame>/<a:tbl>）
+            for gf in s_root.findall(f".//{{{NS['p']}}}graphicFrame"):
+                c_nv = gf.find(f"{{{NS['p']}}}nvGraphicFramePr/{{{NS['p']}}}cNvPr")
+                gf_name = c_nv.attrib.get("name", "") if c_nv is not None else ""
+                if shape_filter and gf_name != shape_filter:
                     continue
+                for tc_tx in gf.findall(f".//{{{NS['a']}}}tc/{{{NS['a']}}}txBody"):
+                    tx_targets.append(tc_tx)
+            for tx in tx_targets:
                 for p_el in tx.findall(f"{{{NS['a']}}}p"):
                     ptxt = _paragraph_text(p_el)
                     if find_s in ptxt:
@@ -560,7 +614,8 @@ def _apply_ops_to_zip(
                 else:
                     p_new = ET.SubElement(tx, f"{{{NS['a']}}}p")
                     r = ET.SubElement(p_new, f"{{{NS['a']}}}r")
-                    ET.SubElement(r, f"{{{NS['a']}}}rPr", {"lang": "zh-CN", "sz": "1600"})
+                    r_pr = ET.SubElement(r, f"{{{NS['a']}}}rPr", {"lang": "zh-CN", "sz": "1600"})
+                    _apply_run_fonts(r_pr)
                     t = ET.SubElement(r, f"{{{NS['a']}}}t")
                     t.text = new_txt
 
@@ -653,12 +708,12 @@ def _apply_ops_to_zip(
             used_ids = [int(el.attrib.get("id", "255")) for el in sld_id_lst.findall(f"{{{NS['p']}}}sldId")]
             new_sld_id = str(max(used_ids, default=255) + 1)
 
-            ET.register_namespace("", "http://schemas.openxmlformats.org/package/2006/relationships")
+            rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
             pres_rels_root = ET.fromstring(files["ppt/_rels/presentation.xml.rels"])
             new_rid = _next_rid(pres_rels_root)
             ET.SubElement(
                 pres_rels_root,
-                "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship",
+                f"{{{rel_ns}}}Relationship",
                 {"Id": new_rid, "Type": REL_TYPE_SLIDE, "Target": f"slides/slide{s_num}.xml"},
             )
             new_sld_el = ET.Element(f"{{{NS['p']}}}sldId", {"id": new_sld_id, f"{{{NS['r']}}}id": new_rid})
@@ -687,7 +742,10 @@ def _apply_ops_to_zip(
                 for line in body_text.splitlines():
                     p = ET.SubElement(last_tx, f"{{{NS['a']}}}p")
                     r = ET.SubElement(p, f"{{{NS['a']}}}r")
-                    ET.SubElement(r, f"{{{NS['a']}}}rPr", {"lang": "zh-CN", "sz": "1700"})
+                    r_pr = ET.SubElement(r, f"{{{NS['a']}}}rPr", {"lang": "zh-CN", "sz": "1700"})
+                    sf = ET.SubElement(r_pr, f"{{{NS['a']}}}solidFill")
+                    ET.SubElement(sf, f"{{{NS['a']}}}srgbClr", {"val": "1F2937"})
+                    _apply_run_fonts(r_pr)
                     t = ET.SubElement(r, f"{{{NS['a']}}}t")
                     t.text = line
             if op.get("source_ref"):
@@ -728,7 +786,7 @@ def _apply_ops_to_zip(
                 "</Relationships>"
             ).encode("utf-8")
             files["ppt/presentation.xml"] = _xml_bytes(pres_root)
-            files["ppt/_rels/presentation.xml.rels"] = _xml_bytes(pres_rels_root)
+            files["ppt/_rels/presentation.xml.rels"] = _default_ns_xml_bytes(pres_rels_root, rel_ns)
             ct = _ensure_content_type(files["[Content_Types].xml"], s_part, "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")
             ct = _ensure_content_type(ct, n_part, "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml")
             files["[Content_Types].xml"] = ct
@@ -746,13 +804,13 @@ def _apply_ops_to_zip(
             for el in list(sld_id_lst.findall(f"{{{NS['p']}}}sldId")):
                 if el.attrib.get("id") == entry["slide_id"]:
                     sld_id_lst.remove(el)
-            ET.register_namespace("", "http://schemas.openxmlformats.org/package/2006/relationships")
+            rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
             pres_rels_root = ET.fromstring(files["ppt/_rels/presentation.xml.rels"])
             for rel in list(pres_rels_root):
                 if rel.attrib.get("Id") == entry["rid"]:
                     pres_rels_root.remove(rel)
             files["ppt/presentation.xml"] = _xml_bytes(pres_root)
-            files["ppt/_rels/presentation.xml.rels"] = _xml_bytes(pres_rels_root)
+            files["ppt/_rels/presentation.xml.rels"] = _default_ns_xml_bytes(pres_rels_root, rel_ns)
 
             # 删除孤立 slide 及其专属 notes 部件
             s_rels_part = entry["part"].replace("ppt/slides/", "ppt/slides/_rels/") + ".rels"
@@ -784,14 +842,18 @@ def _apply_ops_to_zip(
             target_indices_before.append(entry["index"])
             new_caption = str(op["caption"])
             chart_id = op.get("chart_id")
+            shape_filter = op.get("shape_name")
             s_root = ET.fromstring(files[entry["part"]])
             updated = False
             for sp in s_root.findall(f".//{{{NS['p']}}}sp"):
                 c_nv = sp.find(f"{{{NS['p']}}}nvSpPr/{{{NS['p']}}}cNvPr")
                 sp_name = c_nv.attrib.get("name", "") if c_nv is not None else ""
-                if (chart_id and sp_name == f"ChartCaption_{chart_id}") or (
-                    not chart_id and sp_name.startswith("ChartCaption_")
-                ):
+                match_cap = (
+                    (shape_filter and sp_name == shape_filter)
+                    or (chart_id and sp_name == f"ChartCaption_{chart_id}")
+                    or (not shape_filter and not chart_id and sp_name.startswith("ChartCaption_"))
+                )
+                if match_cap:
                     tx = sp.find(f"{{{NS['p']}}}txBody")
                     if tx is not None:
                         p_els = tx.findall(f"{{{NS['a']}}}p")
@@ -880,12 +942,12 @@ def _apply_ops_to_zip(
             files[m_part] = img_bytes
 
             s_rels_part = entry["part"].replace("ppt/slides/", "ppt/slides/_rels/") + ".rels"
-            ET.register_namespace("", "http://schemas.openxmlformats.org/package/2006/relationships")
+            rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
             s_rels_root = ET.fromstring(files[s_rels_part])
             new_rid = _next_rid(s_rels_root)
             ET.SubElement(
                 s_rels_root,
-                "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship",
+                f"{{{rel_ns}}}Relationship",
                 {"Id": new_rid, "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", "Target": f"../media/image{m_num}.{ext}"},
             )
             blip = target_pic.find(f".//{{{NS['a']}}}blip")
@@ -894,7 +956,7 @@ def _apply_ops_to_zip(
             blip.attrib[f"{{{NS['r']}}}embed"] = new_rid
 
             files[entry["part"]] = _xml_bytes(s_root)
-            files[s_rels_part] = _xml_bytes(s_rels_root)
+            files[s_rels_part] = _default_ns_xml_bytes(s_rels_root, rel_ns)
             files["[Content_Types].xml"] = _ensure_content_type(files["[Content_Types].xml"], default_ext=ext, default_mime=mime)
             touched_parts.update({entry["part"], s_rels_part, m_part, "[Content_Types].xml"})
             op_summaries.append({

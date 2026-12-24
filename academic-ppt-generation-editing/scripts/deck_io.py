@@ -94,8 +94,198 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# OOXML CT_TextCharacterProperties 子元素顺序基准（确保 solidFill 等先于 latin/ea/cs）
+_RPR_ORDER = {
+    "ln": 1,
+    "noFill": 2, "solidFill": 2, "gradFill": 2, "blipFill": 2, "pattFill": 2, "grpFill": 2,
+    "effectLst": 3, "effectDag": 3,
+    "highlight": 4,
+    "uLnTx": 5, "uLn": 5,
+    "uFillTx": 6, "uFill": 6,
+    "latin": 7,
+    "ea": 8,
+    "cs": 9,
+    "sym": 10,
+    "hlinkClick": 11,
+    "hlinkMouseOver": 12,
+    "rtl": 13,
+    "extLst": 14,
+}
+
+# 中英双字体候选优先级（Linux 容器优先 Noto/WenQuanYi，Windows 兜底微软雅黑/Calibri）
+_CJK_FONT_PRIORITY = (
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Source Han Sans CN",
+    "WenQuanYi Zen Hei",
+    "WenQuanYi Micro Hei",
+    "Droid Sans Fallback",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "SimHei",
+    "DengXian",
+    "Microsoft JhengHei",
+    "Noto Serif CJK SC",
+)
+_LATIN_FONT_PRIORITY = (
+    "Liberation Sans",
+    "DejaVu Sans",
+    "Calibri",
+    "Arial",
+    "Segoe UI",
+    "Noto Sans",
+    "Helvetica",
+)
+
+_FONT_CACHE: dict[str, Any] | None = None
+
+
+def _local_tag(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _scan_system_fonts() -> tuple[list[str], list[str]]:
+    """探测系统全部字体家族与支持中文的字体家族（不截断前 40，避免漏掉 CJK）。"""
+    import subprocess
+
+    fc_list = shutil.which("fc-list")
+    all_fams: set[str] = set()
+    cjk_fams: set[str] = set()
+
+    if fc_list:
+        for args, target in (
+            ([fc_list, ":", "family"], all_fams),
+            ([fc_list, ":lang=zh", "family"], cjk_fams),
+        ):
+            try:
+                proc = subprocess.run(args, capture_output=True, text=True, timeout=10, check=False)
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        for part in line.split(","):
+                            fam = part.strip()
+                            if fam:
+                                target.add(fam)
+            except Exception:
+                pass
+    elif os.name == "nt":
+        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        if fonts_dir.exists():
+            win_map = {
+                "msyh.ttc": "Microsoft YaHei",
+                "msyhbd.ttc": "Microsoft YaHei",
+                "simhei.ttf": "SimHei",
+                "simsun.ttc": "SimSun",
+                "deng.ttf": "DengXian",
+                "calibri.ttf": "Calibri",
+                "arial.ttf": "Arial",
+                "segoeui.ttf": "Segoe UI",
+            }
+            cjk_keys = {"msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "deng.ttf"}
+            try:
+                existing = {p.name.lower() for p in fonts_dir.iterdir() if p.is_file()}
+            except Exception:
+                existing = set()
+            for fname, fam in win_map.items():
+                if fname in existing:
+                    all_fams.add(fam)
+                    if fname in cjk_keys:
+                        cjk_fams.add(fam)
+
+    return sorted(all_fams), sorted(cjk_fams)
+
+
+def detect_cjk_and_latin_fonts(force_refresh: bool = False) -> dict[str, Any]:
+    """探测并返回当前环境最合适的中英双字体（a:ea + a:latin）。"""
+    global _FONT_CACHE
+    if _FONT_CACHE is not None and not force_refresh:
+        return dict(_FONT_CACHE)
+
+    all_fams, cjk_fams = _scan_system_fonts()
+    all_lower = {f.lower(): f for f in all_fams}
+    cjk_lower = {f.lower(): f for f in cjk_fams}
+
+    cjk_font = ""
+    cjk_detected = False
+    for cand in _CJK_FONT_PRIORITY:
+        if cand.lower() in cjk_lower:
+            cjk_font = cjk_lower[cand.lower()]
+            cjk_detected = True
+            break
+    if not cjk_font:
+        for cand in _CJK_FONT_PRIORITY:
+            if cand.lower() in all_lower:
+                cjk_font = all_lower[cand.lower()]
+                cjk_detected = True
+                break
+    if not cjk_font and cjk_fams:
+        cjk_font = cjk_fams[0]
+        cjk_detected = True
+    if not cjk_font:
+        cjk_font = "Microsoft YaHei" if os.name == "nt" else "Noto Sans CJK SC"
+
+    latin_font = ""
+    latin_detected = False
+    for cand in _LATIN_FONT_PRIORITY:
+        if cand.lower() in all_lower:
+            latin_font = all_lower[cand.lower()]
+            latin_detected = True
+            break
+    if not latin_font:
+        latin_font = "Calibri" if os.name == "nt" else "Liberation Sans"
+
+    info = {
+        "cjk_font": cjk_font,
+        "latin_font": latin_font,
+        "cjk_font_detected": cjk_detected,
+        "latin_font_detected": latin_detected,
+        "all_fonts_count": len(all_fams),
+        "cjk_fonts_available": cjk_fams[:20],
+        "all_fonts_sample": all_fams[:40],
+        "all_fonts_lower": sorted(all_lower.keys()),
+    }
+    _FONT_CACHE = info
+    return dict(info)
+
+
+def ensure_run_fonts(
+    r_pr: ET.Element,
+    latin_font: str | None = None,
+    cjk_font: str | None = None,
+    override: bool = False,
+) -> None:
+    """在 a:rPr 中补齐 a:latin 与 a:ea，并严格维持 OOXML Schema 子元素顺序（solidFill 先于 latin/ea）。"""
+    if latin_font is None or cjk_font is None:
+        detected = detect_cjk_and_latin_fonts()
+        latin_font = latin_font or detected["latin_font"]
+        cjk_font = cjk_font or detected["cjk_font"]
+
+    a_ns = NS["a"]
+    for tag, fam in (("latin", latin_font), ("ea", cjk_font)):
+        el = r_pr.find(f"{{{a_ns}}}{tag}")
+        if el is None:
+            el = ET.Element(f"{{{a_ns}}}{tag}", {"typeface": fam})
+            r_pr.append(el)
+        elif override or not el.attrib.get("typeface"):
+            el.attrib["typeface"] = fam
+
+    # 按 ECMA-376 CT_TextCharacterProperties 顺序稳定重排子元素
+    children = list(r_pr)
+    if len(children) > 1:
+        ordered = sorted(
+            enumerate(children),
+            key=lambda item: (_RPR_ORDER.get(_local_tag(item[1].tag), 99), item[0]),
+        )
+        new_children = [c for _, c in ordered]
+        if new_children != children:
+            for c in children:
+                r_pr.remove(c)
+            for c in new_children:
+                r_pr.append(c)
+
+
 def probe_environment() -> dict[str, Any]:
-    """探测当前运行环境可用的 Python 库与命令行渲染/解析工具。"""
+    """探测当前运行环境可用的 Python 库、命令行渲染/解析工具及中英双字体。"""
     py_mods: dict[str, bool] = {}
     for mod in ("pptx", "PIL", "lxml", "pypdf", "fitz", "matplotlib", "pandas"):
         try:
@@ -115,32 +305,20 @@ def probe_environment() -> dict[str, Any]:
         else "unavailable_fallback_svg"
     )
     pptx_backend = "python-pptx" if py_mods["pptx"] else "stdlib-openxml"
-
-    fonts_sample: list[str] = []
-    if cli_tools["fc-list"]:
-        import subprocess
-
-        try:
-            proc = subprocess.run(
-                [cli_tools["fc-list"], ":", "family"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if proc.returncode == 0:
-                families = sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
-                fonts_sample = families[:40]
-        except Exception:
-            fonts_sample = []
+    font_info = detect_cjk_and_latin_fonts()
 
     return {
         "python_modules": py_mods,
         "cli_tools": {k: bool(v) for k, v in cli_tools.items()},
         "pptx_backend": pptx_backend,
         "render_backend": render_backend,
-        "fonts_detected_count": len(fonts_sample),
-        "fonts_sample": fonts_sample,
+        "cjk_font": font_info["cjk_font"],
+        "latin_font": font_info["latin_font"],
+        "cjk_font_detected": font_info["cjk_font_detected"],
+        "latin_font_detected": font_info["latin_font_detected"],
+        "cjk_fonts_available": font_info["cjk_fonts_available"],
+        "fonts_detected_count": font_info["all_fonts_count"],
+        "fonts_sample": font_info["all_fonts_sample"],
         "probed_at": utc_now_iso(),
     }
 
@@ -422,7 +600,7 @@ def _extract_chart_summary(zf: zipfile.ZipFile, chart_path: str) -> dict[str, An
     root = ET.fromstring(zf.read(chart_path))
     title_texts = [el.text for el in root.findall(f".//{{{NS['c']}}}title//{{{NS['a']}}}t") if el.text]
     chart_types: list[str] = []
-    for ct in ("barChart", "lineChart", "scatterChart", "pieChart", "areaChart", "radarChart"):
+    for ct in ("barChart", "bar3DChart", "lineChart", "scatterChart", "pieChart", "pie3DChart", "doughnutChart", "areaChart", "radarChart"):
         if root.find(f".//{{{NS['c']}}}{ct}") is not None:
             chart_types.append(ct)
     series_list: list[dict[str, Any]] = []
@@ -793,3 +971,109 @@ def validate_pptx_integrity(pptx_path: Path) -> list[str]:
                 errors.append(f"[Content_Types].xml 校验异常: {exc}")
 
     return errors
+
+
+def export_deck_inventory(parsed: dict[str, Any], out_dir: Path, deck_label: str | None = None) -> dict[str, Any]:
+    """导出逐页结构清单 deck_inventory.{json,md}，供 Agent 精准定位 slide_id 与编辑目标。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slides_inv: list[dict[str, Any]] = []
+    md_lines = [
+        f"# 演示稿逐页结构清单（{deck_label or parsed['file_name']}）",
+        "",
+        f"- 总页数：`{parsed['slide_count']}` | 画布尺寸（EMU）：`{parsed['slide_size_emu']['cx']} × {parsed['slide_size_emu']['cy']}`",
+        f"- 母版数：`{len(parsed['masters'])}` | 版式数：`{len(parsed['layouts'])}` | 主题数：`{len(parsed['themes'])}`",
+        f"- 文件 SHA-256：`{parsed['file_sha256']}`",
+        "",
+        "| 页码 | slide_id | 标题 | 正文行数 | 图表 | 图片 | 表格 | 备注字数 | raw_sha256(前12) |",
+        "|---:|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for sl in parsed["slides"]:
+        title_clean = (sl["title"] or "(无标题)").replace("\n", " ").replace("|", "/")[:48]
+        md_lines.append(
+            f"| {sl['index']} | `{sl['slide_id']}` | {title_clean} | {len(sl['lines'])} | "
+            f"{len(sl['charts'])} | {len(sl['images'])} | {len(sl['tables'])} | {len(sl['notes_text'])} | `{sl['raw_sha256'][:12]}` |"
+        )
+        slides_inv.append({
+            "index": sl["index"],
+            "slide_id": sl["slide_id"],
+            "part": sl["part"],
+            "layout_part": sl.get("layout_part"),
+            "title": sl["title"],
+            "shapes_summary": [
+                {
+                    "name": sh["name"],
+                    "placeholder_type": sh["placeholder_type"],
+                    "line_count": len([p for p in sh["paragraphs"] if p["text"].strip()]),
+                    "text_preview": sh["text"][:160],
+                }
+                for sh in sl["shapes"]
+                if sh["text"].strip()
+            ],
+            "bullets_or_lines": sl["lines"],
+            "charts": [
+                {
+                    "name": c.get("name"),
+                    "path": c.get("path"),
+                    "title": c.get("title"),
+                    "chart_types": c.get("chart_types", []),
+                    "point_count": c.get("point_count", 0),
+                }
+                for c in sl["charts"]
+            ],
+            "images": [
+                {
+                    "name": im.get("name"),
+                    "part": im.get("part"),
+                    "pixel_size": im.get("pixel_size"),
+                    "pixel_aspect": im.get("pixel_aspect"),
+                    "box_aspect": im.get("box_aspect"),
+                }
+                for im in sl["images"]
+            ],
+            "tables": [
+                {"name": t.get("name"), "row_count": len(t.get("rows", [])), "col_count": max((len(r) for r in t.get("rows", [])), default=0)}
+                for t in sl["tables"]
+            ],
+            "fonts_used": sl["fonts_used"],
+            "numeric_tokens": sl["numeric_tokens"],
+            "citations": sl["citations"],
+            "notes_preview": sl["notes_text"][:300],
+            "notes_chars": len(sl["notes_text"]),
+            "raw_sha256": sl["raw_sha256"],
+            "notes_raw_sha256": sl.get("notes_raw_sha256"),
+        })
+
+    md_lines.extend(["", "## 逐页详情（编辑定位用 `slide_id`）", ""])
+    for sl_i in slides_inv:
+        md_lines.append(f"### 第 {sl_i['index']} 页 · `slide_id={sl_i['slide_id']}` · {sl_i['title'] or '(无标题)'}")
+        if sl_i["bullets_or_lines"]:
+            md_lines.append("- 文本摘要：" + " / ".join(ln.replace("\n", " ")[:60] for ln in sl_i["bullets_or_lines"][:6]))
+        if sl_i["numeric_tokens"]:
+            md_lines.append("- 数值锚点：" + ", ".join(dict.fromkeys(sl_i["numeric_tokens"])))
+        if sl_i["citations"]:
+            md_lines.append("- 引用锚点：" + ", ".join(dict.fromkeys(sl_i["citations"])))
+        if sl_i["charts"]:
+            md_lines.append("- 图表：" + "; ".join(f"{c['name']}({','.join(c['chart_types'])},{c['point_count']}pts)" for c in sl_i["charts"]))
+        if sl_i["images"]:
+            md_lines.append("- 图片：" + "; ".join(f"{im['name']}({im['pixel_size']}, aspect={im['pixel_aspect']})" for im in sl_i["images"]))
+        if sl_i["tables"]:
+            md_lines.append("- 表格：" + "; ".join(f"{t['name']}({t['row_count']}x{t['col_count']})" for t in sl_i["tables"]))
+        if sl_i["notes_preview"]:
+            md_lines.append("- 备注摘要：" + sl_i["notes_preview"].replace("\n", " ")[:180])
+        md_lines.append(f"- 哈希：`raw={sl_i['raw_sha256'][:16]}` | 字体：{', '.join(sl_i['fonts_used']) or '继承母版'}")
+        md_lines.append("")
+
+    inv_doc = {
+        "deck_file": deck_label or parsed["file_name"],
+        "deck_sha256": parsed["file_sha256"],
+        "slide_count": parsed["slide_count"],
+        "slide_size_emu": parsed["slide_size_emu"],
+        "masters": parsed["masters"],
+        "layouts": parsed["layouts"],
+        "themes": [{"part": t["part"], "name": t["name"], "fonts": t["fonts"], "colors": t["colors"]} for t in parsed["themes"]],
+        "slides": slides_inv,
+        "exported_at": utc_now_iso(),
+    }
+    atomic_write_json(out_dir / "deck_inventory.json", inv_doc)
+    atomic_write_text(out_dir / "deck_inventory.md", "\n".join(md_lines).rstrip() + "\n")
+    return inv_doc

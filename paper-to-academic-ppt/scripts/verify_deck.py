@@ -49,7 +49,11 @@ NS = {
     "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
 }
 
-SKIP_CONTENT_SHAPE_NAMES = {"SlideNumber", "EvidenceFooter", "CoverFooter", "CoverMeta", "RoleBadge", "VisualHeader"}
+SKIP_CONTENT_SHAPE_NAMES = {
+    "SlideNumber", "EvidenceFooter", "CoverFooter", "CoverMeta",
+    "RoleBadge", "VisualHeader", "DeckHeaderTag", "CoverBadge",
+    "PipelineStepNum", "PipelineArrow",
+}
 
 
 def _resolve_rel_target(rels_file: str, target: str) -> str:
@@ -113,6 +117,18 @@ def _extract_slide_texts_and_boxes(sroot: ET.Element) -> tuple[str, str, list[di
                     "min_font_pt": fpt,
                     "text": joined,
                 })
+    # 提取原生表格 (<p:graphicFrame>//a:tbl) 文本用于数值与图号保真对账
+    for gf in sp_tree.findall("p:graphicFrame", NS):
+        for tr in gf.findall(".//a:tbl/a:tr", NS):
+            cell_texts: list[str] = []
+            for tc in tr.findall("a:tc", NS):
+                ct = "".join((t.text or "") for t in tc.findall(".//a:t", NS)).strip()
+                if ct:
+                    cell_texts.append(ct)
+            if cell_texts:
+                row_line = " | ".join(cell_texts)
+                all_parts.append(row_line)
+                main_parts.append(row_line)
     return "\n".join(main_parts), "\n".join(all_parts), boxes
 
 
@@ -201,6 +217,8 @@ def verify_all(
     missing_notes: list[int] = []
     layout_overflows: list[str] = []
     font_too_small: list[str] = []
+    missing_ea_font_runs: list[str] = []
+    bad_rpr_order_runs: list[str] = []
 
     try:
         with zipfile.ZipFile(pptx_path, "r") as zf:
@@ -300,12 +318,30 @@ def verify_all(
                 if len(notes_txt.strip()) < 15:
                     missing_notes.append(idx)
 
-                # 文本框溢出与最小字号估算
+                # 文本框溢出、最小字号与 CJK 字体/XML 顺序检查
+                for rpr in sroot.findall(".//a:rPr", NS):
+                    tags = [el.tag.split("}")[-1] for el in list(rpr)]
+                    if "solidFill" in tags and "latin" in tags and tags.index("solidFill") > tags.index("latin"):
+                        bad_rpr_order_runs.append(f"slide {idx}")
+                        break
+                    if "latin" in tags and "ea" in tags and tags.index("latin") > tags.index("ea"):
+                        bad_rpr_order_runs.append(f"slide {idx}")
+                        break
+                for r_el in sroot.findall(".//a:r", NS):
+                    rt_el = r_el.find("a:t", NS)
+                    rtxt = rt_el.text if rt_el is not None and rt_el.text else ""
+                    if re.search(r"[\u4e00-\u9fff]", rtxt):
+                        rpr = r_el.find("a:rPr", NS)
+                        ea_el = rpr.find("a:ea", NS) if rpr is not None else None
+                        if ea_el is None or not (ea_el.attrib.get("typeface") or "").strip():
+                            missing_ea_font_runs.append(f"slide {idx}: {rtxt[:12]}")
+                            break
                 for b in boxes:
                     bname = b["name"]
                     if bname in SKIP_CONTENT_SHAPE_NAMES:
                         continue
-                    if b["min_font_pt"] < 8.5 and len(b["text"]) > 10:
+                    floor_pt = 10.8 if bname == "BodyBullets" else 8.5
+                    if b["min_font_pt"] < floor_pt and len(b["text"]) > 10:
                         font_too_small.append(f"slide {idx} {bname}: {b['min_font_pt']}pt")
                     est_lines = estimate_text_wrap_lines(b["text"], max(b["w_pt"] - 8, 12), b["min_font_pt"])
                     needed_h = est_lines * b["min_font_pt"] * 1.18
@@ -465,7 +501,15 @@ def verify_all(
     add_check(
         "font_size_floor",
         not font_too_small,
-        "正文字号均不低于 8.5pt。" if not font_too_small else f"字号偏小: {font_too_small[:6]}",
+        "正文字号均不低于 11pt（辅助文字 >= 8.5pt）。" if not font_too_small else f"字号偏小: {font_too_small[:6]}",
+        severity="warn",
+    )
+    add_check(
+        "cjk_dual_fonts_and_xml_order",
+        not missing_ea_font_runs and not bad_rpr_order_runs,
+        "中文文本 Run 均含 a:ea 东亚字体且 a:solidFill 先于 a:latin/a:ea。"
+        if (not missing_ea_font_runs and not bad_rpr_order_runs)
+        else f"缺失 a:ea={missing_ea_font_runs[:4]}，rPr 顺序异常={sorted(set(bad_rpr_order_runs))[:4]}",
         severity="warn",
     )
 
@@ -515,6 +559,9 @@ def verify_all(
             if not svgs_ok:
                 honest = False
                 detail = "声明 unavailable_fallback_svg 但 SVG 线框文件缺失！"
+        if honest and rrep.get("overview_png_path") and not Path(rrep["overview_png_path"]).exists():
+            honest = False
+            detail = f"声明 overview_png_path 但文件缺失: {rrep['overview_png_path']}"
         add_check("render_status_honesty", honest, detail)
     else:
         add_check("render_status_honesty", True, "未提供 render_report.json，跳过渲染诚实性检查。", severity="warn")

@@ -20,13 +20,15 @@ if str(SCRIPT_DIR) not in sys.path:
 from adapt_deck import adapt_deck, extract_content_from_pptx, load_content_json, load_content_markdown  # noqa: E402
 from audit_consistency import audit_deck, render_deviation_markdown  # noqa: E402
 from inspect_template import inspect_template  # noqa: E402
-from render_verify import render_and_verify  # noqa: E402
+from render_verify import build_slides_overview_png, inspect_rendered_pngs, render_and_verify  # noqa: E402
+from run_adapt import main as run_adapt_main  # noqa: E402
 from template_common import (  # noqa: E402
     EMU_PER_INCH,
     NS,
     init_result_skeleton,
     read_json,
     sha256_file,
+    template_parts_hashes,
     update_result_json,
     write_json,
 )
@@ -244,6 +246,149 @@ def _build_synthetic_template(tpl_path: Path) -> None:
         zf.writestr("ppt/slideLayouts/_rels/slideLayout3.xml.rels", l_rels.encode("utf-8"))
 
 
+def _build_blank_logo_template(tpl_path: Path, empty_ea: bool = True) -> None:
+    """合成仅含 Blank 版式且带大页眉横条与左上 Logo 的模板（测试降级避让与空 ea 自动探测）。"""
+    cx, cy = 12192000, 6858000
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+        '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
+        '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
+        '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
+        '<Override PartName="/ppt/presProps.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"/>'
+        '</Types>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
+        '</Relationships>'
+    )
+    presentation = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:presentation xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
+        '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
+        '<p:sldIdLst/>'
+        f'<p:sldSz cx="{cx}" cy="{cy}" type="screen16x9"/>'
+        '<p:notesSz cx="6858000" cy="9144000"/>'
+        '</p:presentation>'
+    )
+    pres_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>'
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps" Target="presProps.xml"/>'
+        '</Relationships>'
+    )
+    ea_val = "" if empty_ea else "Microsoft YaHei"
+    theme1 = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<a:theme xmlns:a="{NS["a"]}" name="BlankBrand">'
+        '<a:themeElements>'
+        '<a:clrScheme name="BlankBrand">'
+        '<a:dk1><a:srgbClr val="111827"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+        '<a:dk2><a:srgbClr val="1E3A8A"/></a:dk2><a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>'
+        '<a:accent1><a:srgbClr val="2563EB"/></a:accent1><a:accent2><a:srgbClr val="0F766E"/></a:accent2>'
+        '<a:accent3><a:srgbClr val="D97706"/></a:accent3><a:accent4><a:srgbClr val="475569"/></a:accent4>'
+        '<a:accent5><a:srgbClr val="64748B"/></a:accent5><a:accent6><a:srgbClr val="94A3B8"/></a:accent6>'
+        '<a:hlink><a:srgbClr val="1D4ED8"/></a:hlink><a:folHlink><a:srgbClr val="4338CA"/></a:folHlink>'
+        '</a:clrScheme>'
+        '<a:fontScheme name="Minimal">'
+        f'<a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="{ea_val}"/><a:cs typeface=""/></a:majorFont>'
+        f'<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="{ea_val}"/><a:cs typeface=""/></a:minorFont>'
+        '</a:fontScheme>'
+        '<a:fmtScheme name="Basic"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
+        '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
+        '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+        '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>'
+        '</a:themeElements></a:theme>'
+    )
+    # 顶部 0.9 in 深色横条（非占位符固定保留区！）+ 底部 0.5 in 装饰带
+    header_h = int(0.9 * EMU_PER_INCH)
+    bot_h = int(0.5 * EMU_PER_INCH)
+    master = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:sldMaster xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
+        '<p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
+        '<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+        f'<p:sp><p:nvSpPr><p:cNvPr id="2" name="HeaderBanner"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f'<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{header_h}"/></a:xfrm>'
+        f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="dk2"/></a:solidFill></p:spPr></p:sp>'
+        f'<p:sp><p:nvSpPr><p:cNvPr id="3" name="BottomStrip"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f'<p:spPr><a:xfrm><a:off x="0" y="{cy - bot_h}"/><a:ext cx="{cx}" cy="{bot_h}"/></a:xfrm>'
+        f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="lt2"/></a:solidFill></p:spPr></p:sp>'
+        '</p:spTree></p:cSld>'
+        '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" '
+        'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+        '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
+        '<p:txStyles/></p:sldMaster>'
+    )
+    master_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
+        '</Relationships>'
+    )
+    l1 = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:sldLayout xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}" type="blank">'
+        '<p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+        '</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>'
+    )
+    l_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
+        '</Relationships>'
+    )
+    pres_props = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentationPr xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}"/>'
+    with zipfile.ZipFile(tpl_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
+        zf.writestr("ppt/presentation.xml", presentation.encode("utf-8"))
+        zf.writestr("ppt/_rels/presentation.xml.rels", pres_rels.encode("utf-8"))
+        zf.writestr("ppt/presProps.xml", pres_props.encode("utf-8"))
+        zf.writestr("ppt/theme/theme1.xml", theme1.encode("utf-8"))
+        zf.writestr("ppt/slideMasters/slideMaster1.xml", master.encode("utf-8"))
+        zf.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", master_rels.encode("utf-8"))
+        zf.writestr("ppt/slideLayouts/slideLayout1.xml", l1.encode("utf-8"))
+        zf.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", l_rels.encode("utf-8"))
+
+
+def _assert_rpr_schema_order(pptx_path: Path) -> None:
+    """校验全部 slide XML 中 <a:rPr> 内 a:solidFill 严格先于 a:latin 与 a:ea，且双字体均存在。"""
+    import xml.etree.ElementTree as ET
+
+    a_ns = NS["a"]
+    checked_runs = 0
+    with zipfile.ZipFile(pptx_path, "r") as zf:
+        for name in sorted(zf.namelist()):
+            if not (name.startswith("ppt/slides/slide") and name.endswith(".xml")):
+                continue
+            root = ET.fromstring(zf.read(name))
+            for r_el in root.findall(f".//{{{a_ns}}}r"):
+                t_el = r_el.find(f"{{{a_ns}}}t")
+                if t_el is None or not (t_el.text or "").strip():
+                    continue
+                rpr = r_el.find(f"{{{a_ns}}}rPr")
+                assert rpr is not None, f"{name} 存在缺失 rPr 的非空 run"
+                tags = [ch.tag.split("}")[-1] for ch in list(rpr)]
+                assert "latin" in tags and "ea" in tags, f"{name} run 缺少 latin/ea 双字体: {tags}"
+                if "solidFill" in tags:
+                    assert tags.count("solidFill") == 1, f"{name} 存在重复 solidFill: {tags}"
+                    assert tags.index("solidFill") < tags.index("latin"), f"{name} solidFill 晚于 latin: {tags}"
+                    assert tags.index("latin") < tags.index("ea"), f"{name} latin 晚于 ea: {tags}"
+                checked_runs += 1
+    assert checked_runs > 0, "未检出任何文本 run"
+
+
 def _mutate_pptx(src: Path, dst: Path, fn) -> None:
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
         for info in zin.infolist():
@@ -345,7 +490,7 @@ def run_self_test() -> int:
                         "当前环境若缺少 LibreOffice 或中文字体，须在报告中诚实标注渲染与字体回退风险。",
                     ],
                     "tables": [
-                        {"headers": ["维度", "目标阈值", "状态"], "rows": [["母版哈希", "100% 一致", "PASS"], ["图片畸变", "< 1.0%", "PASS"], ["正文最小字号", ">= 11pt", "PASS"]]}
+                        {"id": "Table 1", "caption": "核心校验阈值总览", "headers": ["维度", "目标阈值", "状态"], "rows": [["母版哈希", "100% 一致", "PASS"], ["图片畸变", "< 1.0%", "PASS"], ["正文最小字号", ">= 11pt", "PASS"]]}
                     ],
                     "notes": "总结局限性并回应可能审稿问题。",
                     "source_ref": "Section 4, Limitations (synthetic)",
@@ -537,7 +682,117 @@ def run_self_test() -> int:
             return s.encode("utf-8")
         _assert_tamper_caught("low_contrast", _m_low_contrast, ["LOW_CONTRAST"])
 
-        print("[ALL PASS] 全部正向全链路、旧稿迁移、溢出保护与 8 项负向篡改测试均通过！")
+        # --- Test E: run_adapt.py --auto 非固定嵌套文件名 + 锁页数自动识别 + Blank 避让 ---
+        auto_in = root / "auto_input"
+        (auto_in / "brand").mkdir(parents=True)
+        (auto_in / "drafts").mkdir(parents=True)
+        nested_tpl = auto_in / "brand" / "conference_style_kit.pptx"
+        nested_draft = auto_in / "drafts" / "lab_paper_v3_slides.pptx"
+        nested_case = auto_in / "case.json"
+        nested_task = auto_in / "task.md"
+        nested_tpl.write_bytes(tpl.read_bytes())
+        nested_draft.write_bytes(out_pptx.read_bytes())
+        write_json(nested_case, {
+            "case_id": "AUTO-NONFIXED-002",
+            "constraints": {"fixed_slide_count": True, "slide_count": 6},
+            "output_contract": {"deck_file": "str", "evidence_map": "list", "deviation_summary": "dict", "render_status": "str"},
+        })
+        nested_task.write_text("# Task\n请保持严格 6 页并套入会议品牌样式。\n", encoding="utf-8")
+        auto_work = root / "auto_work"
+        auto_out = root / "auto_out"
+        rc_auto = run_adapt_main([
+            "--auto",
+            "--input-dir", str(auto_in),
+            "--work-dir", str(auto_work),
+            "--out-dir", str(auto_out),
+        ])
+        assert rc_auto == 0, f"run_adapt.py --auto 失败: rc={rc_auto}"
+        im = read_json(auto_work / "input_manifest.json")
+        assert im["detected_template_pptx"].endswith("conference_style_kit.pptx"), f"模板误识别: {im}"
+        assert im["detected_source_pptx"].endswith("lab_paper_v3_slides.pptx"), f"草稿误识别: {im}"
+        assert im["auto_no_split"] is True, "未能自动识别锁页数约束"
+        auto_res = read_json(auto_out / "result.json")
+        assert auto_res["case_id"] == "AUTO-NONFIXED-002"
+        assert all(k in auto_res for k in ("deck_file", "evidence_map", "deviation_summary", "render_status"))
+        auto_ver = read_json(auto_out / "verification_report.json")
+        assert auto_ver["overall_status"] == "pass" and auto_ver["checks"]["all_inputs_immutable"]["ok"] is True
+        print("[PASS] Test E: run_adapt.py --auto（非固定嵌套文件名自动区分模板/草稿 + 锁页数 + 全输入哈希不变）通过")
+
+        # --- Test F: PIL 空白/裁剪检测与 slides_overview.png 合成 ---
+        if importlib.util.find_spec("PIL") is not None:
+            qa_dir = root / "pil_qa"
+            qa_dir.mkdir()
+            p1, p2, p3 = qa_dir / "slide-1.png", qa_dir / "slide-2.png", qa_dir / "slide-3.png"
+            _write_png(p1, 480, 270, (19, 64, 116))
+            _write_png(p2, 480, 270, (42, 157, 143))
+            from PIL import Image  # type: ignore
+
+            Image.new("RGB", (480, 270), (255, 255, 255)).save(p3, format="PNG")
+            qa = inspect_rendered_pngs([p1, p2, p3], expected_aspect=16 / 9)
+            assert qa["checked"] is True and 3 in qa["blank_pages"], f"未检出空白页: {qa}"
+            ov = build_slides_overview_png([p1, p2, p3], qa_dir / "slides_overview.png", cols=2, flagged_slides={3})
+            assert ov is not None and ov.is_file() and ov.stat().st_size > 1000
+            print("[PASS] Test F: PIL 空白检测与 slides_overview.png 网格总览合成通过")
+        else:
+            print("[SKIP] Test F: 当前解释器未安装 PIL，跳过 PNG 质检测试")
+
+        # --- Test G: 真 python-pptx 套模写入通道（若环境已装 python-pptx） ---
+        if importlib.util.find_spec("pptx") is not None:
+            pptx_eng_out = out_dir / "adapted_python_pptx.pptx"
+            pptx_eng_man = adapt_deck(
+                tpl, load_content_json(content_json), pptx_eng_out,
+                profile=profile, engine="python-pptx", case_json_path=case_json, source_paths=[content_json],
+            )
+            assert pptx_eng_man["engine_used"] == "python-pptx"
+            _assert_rpr_schema_order(pptx_eng_out)
+            pptx_eng_ver = verify_adaptation(pptx_eng_out, template_path=tpl)
+            assert pptx_eng_ver["overall_status"] == "pass", f"python-pptx 通道终检失败: {pptx_eng_ver['errors']}"
+            assert pptx_eng_ver["checks"]["independent_audit"]["template_parts_intact"] is True
+            assert pptx_eng_ver["checks"]["independent_audit"]["all_layouts_inherited"] is True
+            # 验证原生表格与备注留存、图片畸变 <1%
+            with zipfile.ZipFile(pptx_eng_out, "r") as zf:
+                s6_xml = zf.read("ppt/slides/slide6.xml").decode("utf-8")
+                assert "<a:tbl>" in s6_xml, "python-pptx 通道丢失了原生表格！"
+                assert any("notesSlide" in n for n in zf.namelist()), "python-pptx 通道丢失了备注页！"
+            eng_audit = audit_deck(pptx_eng_out, template_path=tpl, manifest=pptx_eng_man)
+            for sl in eng_audit["slides"]:
+                for im_info in sl.get("images", []):
+                    assert im_info["distortion_pct"] < 1.0, f"python-pptx 图片畸变 >= 1%: {im_info}"
+            assert eng_audit["summary"]["errors"] == 0, f"python-pptx 审计错误: {eng_audit['findings']}"
+            print("[PASS] Test G: 真 python-pptx 写入通道（layout 继承 + theme 零变 + XML 顺序 + 双字体 + 原生表格 + 畸变 <1%）通过")
+        else:
+            print("[SKIP] Test G: 当前解释器未安装 python-pptx，跳过真 python-pptx 通道测试")
+
+        # --- Test H: 递归多页溢出拆分 + Blank 模板 Logo 避让 + 空 a:ea 自动探测 ---
+        blank_tpl = root / "blank_brand_template.pptx"
+        _build_blank_logo_template(blank_tpl, empty_ea=True)
+        blank_prof = inspect_template(blank_tpl)
+        assert blank_prof["recommended_fonts"]["fonts"]["minor_ea"].lower() != "calibri", "空 ea 不得回退成纯拉丁字体 Calibri！"
+        super_long = [
+            f"条目 {i}: 用于验证多页递归拆分（>2 页）与 Blank 版式顶部 0.9 in 页眉横条避让的长文本段落。"
+            f" Extended English validation sentence {i} ensuring >=11pt readability across split slides."
+            for i in range(1, 33)
+        ]
+        blank_data = {
+            "metadata": {"title": "Blank Fallback Test", "footer_text": "Brand Blank Deck"},
+            "slides": [
+                {"role": "cover", "title": "Blank 模板自适应封面", "subtitle": "无占位符 + 固定页眉横条"},
+                {"role": "content", "title": "超长 32 条递归续页页", "bullets": super_long},
+            ],
+        }
+        blank_out = out_dir / "blank_adapted.pptx"
+        blank_man = adapt_deck(blank_tpl, blank_data, blank_out, profile=blank_prof, allow_split=True)
+        assert blank_man["slide_count"] >= 3, f"32 条超长要点应拆为 >=3 页，实际 {blank_man['slide_count']}"
+        assert blank_man["fonts_used"]["minor_ea"].lower() != "calibri", "写入东亚字体不得为 Calibri"
+        assert all((s["body_pt"] or 15) >= 11.0 for s in blank_man["slides"])
+        with zipfile.ZipFile(blank_out, "r") as zf:
+            s2 = zf.read("ppt/slides/slide2.xml").decode("utf-8")
+            m_y = re.search(r'name="Title".*?<a:off x="\d+" y="(\d+)"', s2, flags=re.S)
+            assert m_y and int(m_y.group(1)) >= int(0.95 * EMU_PER_INCH), f"Blank 标题未避让 0.9 in 页眉横条: {m_y}"
+        assert verify_adaptation(blank_out, template_path=blank_tpl, manifest_path=None)["overall_status"] == "pass"
+        print("[PASS] Test H: 递归多页溢出拆分 + Blank 模板横条避让 + 空 a:ea 自动探测通过")
+
+        print("[ALL PASS] 全部可执行回归测试（含自动入口、溢出保护、8 项负向篡改）均通过！")
     return 0
 
 

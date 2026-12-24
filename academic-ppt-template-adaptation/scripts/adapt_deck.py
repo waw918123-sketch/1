@@ -28,18 +28,24 @@ from template_common import (  # noqa: E402
     REL_TYPE_NOTES_MASTER,
     REL_TYPE_SLIDE,
     compute_contain_fit,
+    contains_cjk,
+    discover_installed_fonts,
     extract_placeholder_meta,
     extract_shape_text,
+    extract_text_from_pdf,
     fit_font_size_to_box,
     get_image_size,
+    is_boilerplate_text,
     list_slides_in_order,
     parse_rels,
     pick_high_contrast_scheme_color,
     read_json,
     read_text_safe,
     read_xml_part,
+    select_font_pair,
     sha256_bytes,
     sha256_file,
+    template_parts_hashes,
     wcag_contrast,
     wcag_pass,
     write_json,
@@ -188,8 +194,39 @@ def load_content_markdown(path: Path) -> Dict[str, Any]:
     return {"metadata": meta, "slides": slides, "source_file": path.name}
 
 
+def _iter_tree_items(sp_tree: Any, p_ns: str) -> List[Any]:
+    """递归展开 <p:grpSp> 组合形状，返回全部 sp / pic / graphicFrame 元素。"""
+    out: List[Any] = []
+    for child in sp_tree:
+        tag = child.tag
+        if tag in (f"{{{p_ns}}}sp", f"{{{p_ns}}}pic", f"{{{p_ns}}}graphicFrame"):
+            out.append(child)
+        elif tag == f"{{{p_ns}}}grpSp":
+            out.extend(_iter_tree_items(child, p_ns))
+    return out
+
+
+def _extract_table_from_frame(gf_elem: Any, a_ns: str) -> Optional[Dict[str, Any]]:
+    tbl = gf_elem.find(f".//{{{a_ns}}}tbl")
+    if tbl is None:
+        return None
+    rows_data: List[List[str]] = []
+    for tr in tbl.findall(f"{{{a_ns}}}tr"):
+        row_vals: List[str] = []
+        for tc in tr.findall(f"{{{a_ns}}}tc"):
+            txt = "".join(t.text or "" for t in tc.findall(f".//{{{a_ns}}}t")).strip()
+            row_vals.append(txt)
+        if any(row_vals):
+            rows_data.append(row_vals)
+    if not rows_data:
+        return None
+    if len(rows_data) == 1:
+        return {"headers": rows_data[0], "rows": []}
+    return {"headers": rows_data[0], "rows": rows_data[1:]}
+
+
 def extract_content_from_pptx(source_pptx: Path, extract_dir: Path) -> Dict[str, Any]:
-    """用纯标准库 OpenXML 从旧版草稿 .pptx 提取标题、正文、嵌入图片与备注。"""
+    """用纯标准库 OpenXML 从旧版草稿 .pptx 提取标题、正文、表格、嵌入图片与备注（含组合形状）。"""
     extract_dir.mkdir(parents=True, exist_ok=True)
     p_ns, a_ns, r_ns = NS["p"], NS["a"], NS["r"]
     slides: List[Dict[str, Any]] = []
@@ -208,44 +245,72 @@ def extract_content_from_pptx(source_pptx: Path, extract_dir: Path) -> Dict[str,
             subtitle = ""
             bullets: List[str] = []
             figs: List[Dict[str, str]] = []
+            tables: List[Dict[str, Any]] = []
+            table_caption = ""
+            source_ref_txt = ""
+            pending_fig_captions: List[str] = []
+            pic_counter = 0
             if sp_tree is not None:
-                for sp in sp_tree.findall(f"{{{p_ns}}}sp"):
-                    sm = extract_placeholder_meta(sp)
-                    txt = sm["text"]
-                    if not txt:
-                        continue
-                    if sm["ph_type"] in ("ctrTitle", "title") and not title:
-                        title = txt.replace("\n", " ").strip()
-                    elif sm["ph_type"] == "subTitle" and not subtitle:
-                        subtitle = txt.replace("\n", " ").strip()
-                    elif sm["ph_type"] in ("ftr", "sldNum", "dt"):
-                        continue
-                    else:
-                        if not title and item["index"] == 1:
-                            title = txt.splitlines()[0].strip()
-                            rest = txt.splitlines()[1:]
-                            if rest and not subtitle:
-                                subtitle = " ".join(r.strip() for r in rest if r.strip())
+                for elem in _iter_tree_items(sp_tree, p_ns):
+                    if elem.tag == f"{{{p_ns}}}sp":
+                        sm = extract_placeholder_meta(elem)
+                        txt = sm["text"]
+                        if not txt or is_boilerplate_text(txt):
+                            continue
+                        nlow = sm["name"].lower()
+                        if sm["ph_type"] in ("ctrTitle", "title") and not title:
+                            title = txt.replace("\n", " ").strip()
+                        elif sm["ph_type"] == "subTitle" and not subtitle:
+                            subtitle = txt.replace("\n", " ").strip()
+                        elif sm["ph_type"] in ("ftr", "sldNum", "dt"):
+                            continue
+                        elif nlow in ("footer", "slidenumber"):
+                            continue
+                        elif nlow == "sourceref":
+                            source_ref_txt = re.sub(r"(?i)^source\s*[:：]\s*", "", txt.replace("\n", " ").strip())
+                        elif nlow.startswith("caption_table"):
+                            table_caption = txt.replace("\n", " ").strip()
+                        elif nlow.startswith("caption"):
+                            pending_fig_captions.append(txt.replace("\n", " ").strip())
                         else:
-                            for ln in txt.splitlines():
-                                if ln.strip():
-                                    bullets.append(ln.strip())
-                for p_idx, pic in enumerate(sp_tree.findall(f"{{{p_ns}}}pic"), start=1):
-                    blip = pic.find(f".//{{{a_ns}}}blip")
-                    if blip is None:
-                        continue
-                    rid = blip.attrib.get(f"{{{r_ns}}}embed", "")
-                    rel = rels.get(rid)
-                    if not rel or rel["external"] or rel["resolved"] not in zf.namelist():
-                        continue
-                    img_bytes = zf.read(rel["resolved"])
-                    ext = Path(rel["resolved"]).suffix or ".png"
-                    out_img = extract_dir / f"s{item['index']:02d}_pic{p_idx}{ext}"
-                    out_img.write_bytes(img_bytes)
-                    # 尽量从图片描述取图注
-                    c_nv = pic.find(f"./{{{p_ns}}}nvPicPr/{{{p_ns}}}cNvPr")
-                    descr = (c_nv.attrib.get("descr") or c_nv.attrib.get("title") or "") if c_nv is not None else ""
-                    figs.append({"path": str(out_img), "id": "", "caption": descr})
+                            if not title and item["index"] == 1:
+                                lines = txt.splitlines()
+                                title = lines[0].strip()
+                                rest = lines[1:]
+                                if rest and not subtitle:
+                                    subtitle = " ".join(r.strip() for r in rest if r.strip())
+                            else:
+                                for ln in txt.splitlines():
+                                    cleaned = re.sub(r"^[•·\-*]\s+", "", ln.strip())
+                                    if cleaned and not is_boilerplate_text(cleaned):
+                                        bullets.append(cleaned)
+                    elif elem.tag == f"{{{p_ns}}}pic":
+                        blip = elem.find(f".//{{{a_ns}}}blip")
+                        if blip is None:
+                            continue
+                        rid = blip.attrib.get(f"{{{r_ns}}}embed", "")
+                        rel = rels.get(rid)
+                        if not rel or rel["external"] or rel["resolved"] not in zf.namelist():
+                            continue
+                        pic_counter += 1
+                        img_bytes = zf.read(rel["resolved"])
+                        ext = Path(rel["resolved"]).suffix or ".png"
+                        out_img = extract_dir / f"s{item['index']:02d}_pic{pic_counter}{ext}"
+                        out_img.write_bytes(img_bytes)
+                        c_nv = elem.find(f"./{{{p_ns}}}nvPicPr/{{{p_ns}}}cNvPr")
+                        descr = (c_nv.attrib.get("descr") or c_nv.attrib.get("title") or "") if c_nv is not None else ""
+                        figs.append({"path": str(out_img), "id": "", "caption": descr})
+                    elif elem.tag == f"{{{p_ns}}}graphicFrame":
+                        tb = _extract_table_from_frame(elem, a_ns)
+                        if tb:
+                            tables.append(tb)
+
+            # 回填提取到的独立图注/表注形状（避免误塞正文导致 DANGLING_FIGURE_REF）
+            for ci, cap_txt in enumerate(pending_fig_captions):
+                if ci < len(figs) and not figs[ci].get("caption"):
+                    figs[ci]["caption"] = cap_txt
+            if table_caption and tables and not tables[0].get("caption"):
+                tables[0]["caption"] = table_caption
 
             notes_text = ""
             for rel in rels.values():
@@ -255,12 +320,20 @@ def extract_content_from_pptx(source_pptx: Path, extract_dir: Path) -> Dict[str,
                         chunks = []
                         for sp in nroot.findall(f".//{{{p_ns}}}sp"):
                             sm = extract_placeholder_meta(sp)
-                            if sm["ph_type"] == "body" and sm["text"]:
+                            if sm["ph_type"] == "body" and sm["text"] and not is_boilerplate_text(sm["text"]):
                                 chunks.append(sm["text"])
                         notes_text = "\n".join(chunks)
                     break
 
-            role = "cover" if item["index"] == 1 else ("two_content" if (figs and bullets) else "content")
+            low_title = title.lower()
+            if item["index"] == 1:
+                role = "cover"
+            elif any(k in low_title for k in ("conclusion", "summary", "limitation", "结论", "总结", "局限")):
+                role = "conclusion"
+            elif figs and bullets:
+                role = "two_content"
+            else:
+                role = "content"
             if item["index"] == 1 and title:
                 meta["title"] = title
             slides.append(
@@ -271,12 +344,79 @@ def extract_content_from_pptx(source_pptx: Path, extract_dir: Path) -> Dict[str,
                         "subtitle": subtitle,
                         "bullets": bullets,
                         "figures": figs,
+                        "tables": tables,
                         "notes": notes_text,
+                        "source_ref": source_ref_txt,
                     },
                     item["index"],
                 )
             )
     return {"metadata": meta, "slides": slides, "source_file": source_pptx.name}
+
+
+def extract_content_from_pdf_or_txt(
+    path: Path, asset_images: Optional[List[Path]] = None, max_slides: int = 12
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """无 JSON/MD/草稿 PPT 时，从论文 PDF 或 TXT 自动切片生成可编辑演示草稿。"""
+    ext = path.suffix.lower()
+    warn: Optional[str] = None
+    chunks: List[Tuple[str, List[str], str]] = []
+    if ext == ".pdf":
+        pages, method, warn = extract_text_from_pdf(path)
+        if not pages:
+            return {"metadata": {"title": path.stem}, "slides": []}, warn
+        for pg in pages[: max_slides - 1]:
+            lines = [re.sub(r"\s+", " ", ln).strip() for ln in pg["text"].splitlines() if ln.strip()]
+            if not lines:
+                continue
+            heading = lines[0][:72]
+            body = [ln[:220] for ln in lines[1:7]] or [lines[0][:220]]
+            chunks.append((heading, body, f"{path.name} p.{pg['page']} ({method})"))
+    else:
+        text, _ = read_text_safe(path)
+        paras = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]
+        step = max(1, min(4, len(paras) // max(1, min(5, len(paras))) or 1))
+        for i in range(0, min(len(paras), (max_slides - 1) * step), step):
+            grp = paras[i : i + step]
+            heading = grp[0][:68]
+            body = [g[:220] for g in grp[1:]] if len(grp) > 1 else [grp[0][:220]]
+            chunks.append((heading, body, f"{path.name} section {i // step + 1}"))
+
+    if not chunks:
+        return {"metadata": {"title": path.stem}, "slides": []}, warn
+
+    slides: List[Dict[str, Any]] = [
+        _normalize_slide_dict(
+            {
+                "role": "cover",
+                "title": chunks[0][0],
+                "subtitle": f"Auto-extracted draft from {path.name}",
+                "notes": f"自动提取自 {path.name}，建议按原论文证据逐页精修。",
+                "source_ref": chunks[0][2],
+            },
+            1,
+        )
+    ]
+    imgs = list(asset_images or [])
+    for idx, (hd, b_lines, src_ref) in enumerate(chunks[1:], start=2):
+        figs = []
+        if imgs:
+            img_p = imgs.pop(0)
+            figs.append({"path": str(img_p), "id": f"Fig. {idx - 1}", "caption": img_p.stem})
+        slides.append(
+            _normalize_slide_dict(
+                {
+                    "role": "two_content" if figs else "content",
+                    "title": hd,
+                    "bullets": b_lines[:5],
+                    "figures": figs,
+                    "notes": f"来源定位：{src_ref}",
+                    "source_ref": src_ref,
+                },
+                idx,
+            )
+        )
+    return {"metadata": {"title": chunks[0][0]}, "slides": slides, "source_file": path.name}, warn
 
 
 # -------------------- 版式匹配与槽位计算 --------------------
@@ -323,20 +463,88 @@ def _find_ph(layout: Dict[str, Any], want_types: Tuple[str, ...], used_keys: set
     return None
 
 
-def _default_margins(cx: int, cy: int) -> Dict[str, int]:
+def _default_margins(cx: int, cy: int, reserved_regions: Optional[List[Dict[str, Any]]] = None) -> Dict[str, int]:
     mx = int(round(0.6 * EMU_PER_INCH))
     mt = int(round(0.45 * EMU_PER_INCH))
     footer_h = int(round(0.36 * EMU_PER_INCH))
     mb = int(round(0.2 * EMU_PER_INCH))
+    footer_y = cy - mb - footer_h
+    pad_gap = int(round(0.10 * EMU_PER_INCH))
+    title_pad_l = 0
+    title_pad_r = 0
+
+    for reg in reserved_regions or []:
+        bb = reg.get("bbox")
+        if not bb or bb.get("cx", 0) <= 0 or bb.get("cy", 0) <= 0:
+            continue
+        x0, y0, w, h = int(bb["x"]), int(bb["y"]), int(bb["cx"]), int(bb["cy"])
+        x1, y1 = x0 + w, y0 + h
+        # 顶部横条或较宽页眉区域：下推内容顶部，避免遮挡
+        if y0 < int(cy * 0.22) and y1 <= int(cy * 0.28):
+            if w >= int(cx * 0.35):
+                mt = max(mt, y1 + pad_gap)
+            elif h >= int(0.28 * EMU_PER_INCH):
+                # 角落 Logo：给标题区预留水平避让空间，过高则同时下推正文
+                if x0 < cx // 2:
+                    title_pad_l = max(title_pad_l, max(0, x1 + pad_gap - mx))
+                else:
+                    title_pad_r = max(title_pad_r, max(0, (cx - mx) - (x0 - pad_gap)))
+        # 底部横条/页脚装饰条：上抬页脚基准线，避免压住装饰带
+        elif y0 >= int(cy * 0.78) and y1 >= int(cy * 0.85) and w >= int(cx * 0.35):
+            footer_y = min(footer_y, y0 - pad_gap - footer_h)
+
+    footer_y = max(mt + int(2.2 * EMU_PER_INCH), footer_y)
     return {
         "left": mx,
         "right": mx,
         "top": mt,
         "bottom": mb,
-        "footer_y": cy - mb - footer_h,
+        "footer_y": footer_y,
         "footer_h": footer_h,
         "content_w": cx - 2 * mx,
+        "title_pad_l": title_pad_l,
+        "title_pad_r": title_pad_r,
     }
+
+
+def _split_bullets_to_fit(
+    bullets: List[str],
+    box_w_emu: int,
+    box_h_emu: int,
+    start_pt: float,
+    min_pt: float,
+    line_spacing: float,
+    space_after_pt: float,
+    fallback_risk: bool,
+    max_chunks: int = 6,
+) -> List[List[str]]:
+    """按 11pt 可读下限贪心分块，避免单次二分后仍严重溢出。"""
+    chunks: List[List[str]] = []
+    cur: List[str] = []
+    for item in bullets:
+        cand = cur + [item]
+        fit = fit_font_size_to_box(
+            cand, box_w_emu, box_h_emu, start_pt=min_pt, min_pt=min_pt,
+            line_spacing=line_spacing, space_after_pt=space_after_pt, fallback_risk=fallback_risk,
+        )
+        if not fit["overflows"] or not cur:
+            cur = cand
+        else:
+            chunks.append(cur)
+            cur = [item]
+            if len(chunks) >= max_chunks - 1:
+                continue
+    if cur:
+        chunks.append(cur)
+    # 超过 max_chunks 时并入末页并交由偏差报告提示精简
+    if len(chunks) > max_chunks:
+        merged = chunks[: max_chunks - 1]
+        tail: List[str] = []
+        for ch in chunks[max_chunks - 1 :]:
+            tail.extend(ch)
+        merged.append(tail)
+        return merged
+    return chunks
 
 
 def _compute_slide_plan(
@@ -346,11 +554,11 @@ def _compute_slide_plan(
     profile: Dict[str, Any],
     footer_text: str,
     allow_split: bool,
+    resolved_font_pack: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """为单页计算版式、占位符 bbox、字号阶梯、WCAG 配色与图表 contain 坐标。"""
     canvas = profile["canvas"]
     cx, cy = int(canvas["cx_emu"]), int(canvas["cy_emu"])
-    margins = _default_margins(cx, cy)
     scale_h = max(0.75, min(1.25, (cy / EMU_PER_INCH) / 7.5))
 
     theme = profile.get("primary_theme") or {"colors": {}, "fonts": {"major": {}, "minor": {}}}
@@ -358,16 +566,21 @@ def _compute_slide_plan(
     t_fonts = theme.get("fonts") or {"major": {}, "minor": {}}
     high_risk = set(profile.get("high_risk_missing_fonts") or [])
 
-    major_latin = t_fonts.get("major", {}).get("latin") or "Calibri"
-    major_ea = t_fonts.get("major", {}).get("ea") or major_latin
-    minor_latin = t_fonts.get("minor", {}).get("latin") or "Calibri"
-    minor_ea = t_fonts.get("minor", {}).get("ea") or minor_latin
+    if resolved_font_pack is None:
+        resolved_font_pack = select_font_pair(t_fonts, substitute_missing=True)
+    f_map = resolved_font_pack["fonts"]
+    major_latin = f_map["major_latin"]
+    major_ea = f_map["major_ea"]
+    minor_latin = f_map["minor_latin"]
+    minor_ea = f_map["minor_ea"]
     title_fb_risk = (major_latin in high_risk) or (major_ea in high_risk)
     body_fb_risk = (minor_latin in high_risk) or (minor_ea in high_risk)
 
     layout, is_fb, fb_msg = _select_layout(profile, slide_data["role"], slide_data.get("layout_hint", ""))
     master = next((m for m in profile.get("masters", []) if m["part"] == layout["master_part"]), None)
-    clr_map = master.get("clr_map", {}) if master else {}
+    reserved_regions = list((master.get("reserved_regions") if master else []) or []) + list(layout.get("reserved_regions") or [])
+    margins = _default_margins(cx, cy, reserved_regions)
+    clr_map = layout.get("clr_map") or (master.get("clr_map", {}) if master else {})
     bg_hex = layout.get("bg_hex") or "#FFFFFF"
 
     deviations: List[Dict[str, Any]] = []
@@ -391,9 +604,10 @@ def _compute_slide_plan(
     muted_slot, muted_hex, _ = pick_high_contrast_scheme_color(
         bg_hex, t_colors, clr_map, candidates=("tx2", "tx1", "lt2", "lt1"), min_ratio=4.5
     )
-    accent_slot, _, _ = pick_high_contrast_scheme_color(
+    accent_slot, accent_hex, _ = pick_high_contrast_scheme_color(
         bg_hex, t_colors, clr_map, candidates=("accent1", "accent2", "dk2", "lt1"), min_ratio=3.0
     )
+    table_hdr_text_hex = "#FFFFFF" if wcag_contrast("#FFFFFF", accent_hex) >= wcag_contrast("#111827", accent_hex) else "#111827"
 
     # 兜底：若模板主题槽位都不达标，显式使用深黑/纯白并记录偏差
     title_direct_hex = None
@@ -426,19 +640,21 @@ def _compute_slide_plan(
                 ph_num = ip
                 break
 
-    # 缺标题占位符时安全降级 bbox
+    # 缺标题占位符时安全降级 bbox（自动避让母版/版式 Logo 与横条）
     is_cover = slide_data["role"] == "cover"
     if ph_title and ph_title.get("bbox"):
         title_box = dict(ph_title["bbox"])
         title_ph_meta = {"ph_type": ph_title["ph_type"], "ph_idx": ph_title.get("ph_idx")}
     else:
+        t_left = margins["left"] + (0 if is_cover else margins["title_pad_l"])
+        t_w = max(int(3.0 * EMU_PER_INCH), margins["content_w"] - (0 if is_cover else (margins["title_pad_l"] + margins["title_pad_r"])))
         title_box = (
-            {"x": margins["left"], "y": int(cy * 0.30), "cx": margins["content_w"], "cy": int(cy * 0.22)}
+            {"x": t_left, "y": max(margins["top"], int(cy * 0.30)), "cx": t_w, "cy": int(cy * 0.22)}
             if is_cover
-            else {"x": margins["left"], "y": margins["top"], "cx": margins["content_w"], "cy": int(0.82 * EMU_PER_INCH)}
+            else {"x": t_left, "y": margins["top"], "cx": t_w, "cy": int(0.82 * EMU_PER_INCH)}
         )
         title_ph_meta = None
-        deviations.append({"slide": slide_num, "category": "placeholder_fallback", "severity": "info", "message": "版式缺少 title 占位符，使用版心基准坐标写入"})
+        deviations.append({"slide": slide_num, "category": "placeholder_fallback", "severity": "info", "message": "版式缺少 title 占位符，使用避让固定元素后的版心基准坐标写入"})
 
     # 封面副标题
     sub_box = None
@@ -502,7 +718,6 @@ def _compute_slide_plan(
     source_h = int(0.30 * EMU_PER_INCH) if src_ref else 0
 
     if not is_cover:
-        # 避免正文压到来源注脚
         safe_bottom = margins["footer_y"] - int(0.10 * EMU_PER_INCH) - source_h
         if figs and bullets:
             if ph_body_1 and ph_body_1.get("bbox") and ph_body_2 and ph_body_2.get("bbox"):
@@ -543,7 +758,6 @@ def _compute_slide_plan(
             body_ph_meta = {"ph_type": ph_body_1["ph_type"], "ph_idx": ph_body_1.get("ph_idx")} if ph_body_1 else None
 
         if tables and body_box:
-            # 表格占据下半部，保证文字与表格不重叠
             body_box["cy"] = max(int(1.2 * EMU_PER_INCH), int(body_box["cy"] * 0.45))
 
     # 正文字号阶梯拟合（严格 < title_pt，且 >= 11pt）
@@ -562,31 +776,49 @@ def _compute_slide_plan(
             fallback_risk=body_fb_risk,
         )
 
-    # 溢出时支持自动续页（保留可读下限字号）
-    if body_fit.get("overflows") and allow_split and len(bullets) >= 4:
-        mid = len(bullets) // 2
-        first_data = dict(slide_data, bullets=bullets[:mid], tables=[])
-        cont_title = slide_data["title"]
-        if "(cont.)" not in cont_title and "（续）" not in cont_title:
-            cont_title = f"{cont_title} (cont.)"
-        second_data = dict(
-            slide_data,
-            title=cont_title,
-            bullets=bullets[mid:],
-            figures=[],
-            role="content",
+    # 溢出时支持多页自动续页（保留可读下限字号 >=11pt，最多拆为 6 页）
+    if body_fit.get("overflows") and allow_split and len(bullets) >= 2 and body_box:
+        chunks = _split_bullets_to_fit(
+            bullets, body_box["cx"], body_box["cy"],
+            start_pt=body_start, min_pt=body_min,
+            line_spacing=1.28, space_after_pt=6.0,
+            fallback_risk=body_fb_risk, max_chunks=6,
         )
-        p1, d1 = _compute_slide_plan(first_data, slide_num, total_slides, profile, footer_text, allow_split=False)
-        p2, d2 = _compute_slide_plan(second_data, slide_num + 1, total_slides + 1, profile, footer_text, allow_split=False)
-        d1.append(
-            {
-                "slide": slide_num,
-                "category": "overflow_split",
-                "severity": "info",
-                "message": "正文超出可用版心且拒绝压至 <10pt，已自动拆分为续页",
-            }
-        )
-        return p1 + p2, d1 + d2
+        if len(chunks) > 1:
+            all_plans: List[Dict[str, Any]] = []
+            all_devs: List[Dict[str, Any]] = []
+            for ci, ch in enumerate(chunks):
+                if ci == 0:
+                    sub_d = dict(slide_data, bullets=ch, tables=[])
+                else:
+                    base_title = slide_data["title"]
+                    if "(cont." not in base_title and "（续" not in base_title:
+                        c_title = f"{base_title} (cont.)" if len(chunks) == 2 else f"{base_title} (cont. {ci + 1})"
+                    else:
+                        c_title = base_title
+                    sub_d = dict(
+                        slide_data,
+                        title=c_title,
+                        bullets=ch,
+                        figures=[],
+                        tables=tables if ci == len(chunks) - 1 else [],
+                        role="content",
+                    )
+                sp, sd_list = _compute_slide_plan(
+                    sub_d, slide_num + ci, total_slides + len(chunks) - 1,
+                    profile, footer_text, allow_split=False, resolved_font_pack=resolved_font_pack,
+                )
+                all_plans.extend(sp)
+                all_devs.extend(sd_list)
+            all_devs.append(
+                {
+                    "slide": slide_num,
+                    "category": "overflow_split",
+                    "severity": "info",
+                    "message": f"正文超出可用版心且拒绝压至 <10pt，已自动拆分为 {len(chunks)} 页",
+                }
+            )
+            return all_plans, all_devs
 
     if body_fit.get("overflows"):
         deviations.append(
@@ -714,6 +946,30 @@ def _compute_slide_plan(
             "cy": source_h,
         }
 
+    # 表格与可选表注框
+    table_box = None
+    table_caption = None
+    table_caption_box = None
+    if tables and not is_cover:
+        tb0 = tables[0]
+        tb_id = str(tb0.get("id") or "").strip()
+        tb_cap = str(tb0.get("caption") or "").strip()
+        if tb_id and tb_id.lower() not in tb_cap.lower():
+            tb_cap = f"{tb_id}: {tb_cap}".strip(": ")
+        cap_space = int(0.30 * EMU_PER_INCH) if tb_cap else 0
+        tb_y = (body_box["y"] + body_box["cy"] + int(0.18 * EMU_PER_INCH)) if body_box else full_body_box["y"]
+        tb_bottom = margins["footer_y"] - int(0.14 * EMU_PER_INCH) - source_h
+        if tb_cap:
+            table_caption = tb_cap
+            table_caption_box = {"x": margins["left"], "y": tb_y, "cx": margins["content_w"], "cy": cap_space}
+            tb_y += cap_space + int(0.04 * EMU_PER_INCH)
+        table_box = {
+            "x": margins["left"],
+            "y": tb_y,
+            "cx": margins["content_w"],
+            "cy": max(int(1.0 * EMU_PER_INCH), tb_bottom - tb_y),
+        }
+
     plan: Dict[str, Any] = {
         "slide_num": slide_num,
         "role": slide_data["role"],
@@ -734,6 +990,8 @@ def _compute_slide_plan(
             "body_hex": body_direct_hex,
             "muted_slot": muted_slot,
             "accent_slot": accent_slot,
+            "accent_hex": accent_hex,
+            "table_hdr_text_hex": table_hdr_text_hex,
         },
         "title": {
             "text": slide_data["title"] or f"Slide {slide_num}",
@@ -765,20 +1023,9 @@ def _compute_slide_plan(
         ),
         "figures": placed_figures,
         "tables": tables,
-        "table_box": (
-            {
-                "x": margins["left"],
-                "y": (body_box["y"] + body_box["cy"] + int(0.18 * EMU_PER_INCH)) if body_box else full_body_box["y"],
-                "cx": margins["content_w"],
-                "cy": max(
-                    int(1.2 * EMU_PER_INCH),
-                    (margins["footer_y"] - int(0.14 * EMU_PER_INCH) - source_h)
-                    - ((body_box["y"] + body_box["cy"] + int(0.18 * EMU_PER_INCH)) if body_box else full_body_box["y"]),
-                ),
-            }
-            if (tables and not is_cover)
-            else None
-        ),
+        "table_box": table_box,
+        "table_caption": table_caption,
+        "table_caption_box": table_caption_box,
         "caption_pt": caption_pt,
         "footer": {
             "text": footer_text,
@@ -842,6 +1089,7 @@ def _sp_xml(
     ph = _ph_xml(ph_meta)
     p_elems = []
     for para in paragraphs:
+        lang = "zh-CN" if contains_cjk(para) else "en-US"
         bu_xml = '<a:buChar char="•"/>' if bullet else '<a:buNone/>'
         ind_xml = ' marL="228600" indent="-171450"' if bullet else ""
         sp_after = int(round(space_after_pt * 100))
@@ -853,14 +1101,14 @@ def _sp_xml(
             f'{bu_xml}'
             f'</a:pPr>'
             f'<a:r>'
-            f'<a:rPr lang="zh-CN" sz="{sz}"{b_attr} dirty="0">'
+            f'<a:rPr lang="{lang}" sz="{sz}"{b_attr} dirty="0">'
             f'{clr}'
             f'<a:latin typeface="{xml_escape(latin, True)}"/>'
             f'<a:ea typeface="{xml_escape(ea, True)}"/>'
             f'</a:rPr>'
             f'<a:t>{xml_escape(para)}</a:t>'
             f'</a:r>'
-            f'<a:endParaRPr lang="zh-CN" sz="{sz}"/>'
+            f'<a:endParaRPr lang="{lang}" sz="{sz}"/>'
             f'</a:p>'
         )
     if not p_elems:
@@ -924,6 +1172,7 @@ def _table_xml(
     accent_slot: str,
     body_slot: str,
     body_hex: Optional[str],
+    hdr_text_hex: str = "#FFFFFF",
     font_pt: float = 11.0,
 ) -> str:
     headers = [str(h) for h in (table.get("headers") or [])]
@@ -939,14 +1188,15 @@ def _table_xml(
     grid_cols = "".join(f'<a:gridCol w="{col_w}"/>' for _ in range(ncols))
 
     def _cell(val: str, is_hdr: bool) -> str:
+        lang = "zh-CN" if contains_cjk(val) else "en-US"
         bg = f'<a:solidFill><a:schemeClr val="{xml_escape(accent_slot, True)}"/></a:solidFill>' if is_hdr else '<a:noFill/>'
-        fg = '<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>' if is_hdr else _color_xml(body_slot, body_hex)
+        fg = f'<a:solidFill><a:srgbClr val="{hdr_text_hex.lstrip("#").upper()}"/></a:solidFill>' if is_hdr else _color_xml(body_slot, body_hex)
         b_attr = ' b="1"' if is_hdr else ' b="0"'
         return (
             f'<a:tc>'
             f'<a:txBody><a:bodyPr/><a:lstStyle/>'
             f'<a:p><a:pPr algn="ctr"/>'
-            f'<a:r><a:rPr lang="zh-CN" sz="{sz}"{b_attr}>{fg}'
+            f'<a:r><a:rPr lang="{lang}" sz="{sz}"{b_attr}>{fg}'
             f'<a:latin typeface="{xml_escape(latin, True)}"/><a:ea typeface="{xml_escape(ea, True)}"/>'
             f'</a:rPr><a:t>{xml_escape(val)}</a:t></a:r>'
             f'</a:p></a:txBody>'
@@ -1045,13 +1295,24 @@ def _build_slide_xml(plan: Dict[str, Any], img_rids: List[str], slide_idx: int, 
             )
             sp_id += 1
 
-    # 表格
+    # 表格与可选表注
     if plan.get("tables") and plan.get("table_box"):
+        if plan.get("table_caption") and plan.get("table_caption_box"):
+            shapes.append(
+                _sp_xml(
+                    sp_id, "Caption_Table", plan["table_caption_box"], [plan["table_caption"]],
+                    plan["caption_pt"], fonts["minor_latin"], fonts["minor_ea"],
+                    colors["muted_slot"], colors["body_hex"],
+                    bold=True, align="l", anchor="b", line_spc_pct=110000, space_after_pt=0.0,
+                )
+            )
+            sp_id += 1
         shapes.append(
             _table_xml(
                 sp_id, "DataTable", plan["table_box"], plan["tables"][0],
                 fonts["minor_latin"], fonts["minor_ea"],
                 colors["accent_slot"], colors["body_slot"], colors["body_hex"],
+                hdr_text_hex=colors.get("table_hdr_text_hex", "#FFFFFF"),
                 font_pt=max(10.0, (plan["body"]["font_pt"] if plan.get("body") else 12.0) - 1.5),
             )
         )
@@ -1111,10 +1372,12 @@ def _build_slide_xml(plan: Dict[str, Any], img_rids: List[str], slide_idx: int, 
     )
 
 
-def _build_notes_xml(notes_text: str, slide_num: int) -> str:
+def _build_notes_xml(notes_text: str, slide_num: int, latin: str = "Calibri", ea: str = "Noto Sans CJK SC") -> str:
     paras = [ln.strip() for ln in (notes_text or "").splitlines() if ln.strip()] or [""]
     p_xml = "".join(
-        f'<a:p><a:r><a:rPr lang="zh-CN" sz="1200"/><a:t>{xml_escape(ln)}</a:t></a:r></a:p>'
+        f'<a:p><a:r><a:rPr lang="{"zh-CN" if contains_cjk(ln) else "en-US"}" sz="1200">'
+        f'<a:latin typeface="{xml_escape(latin, True)}"/><a:ea typeface="{xml_escape(ea, True)}"/></a:rPr>'
+        f'<a:t>{xml_escape(ln)}</a:t></a:r></a:p>'
         for ln in paras
     )
     return (
@@ -1251,7 +1514,9 @@ def _write_deck_openxml(
                     n_rels.append(
                         f'<Relationship Id="rId2" Type="{REL_TYPE_NOTES_MASTER}" Target="{xml_escape(_rel_path(notes_part, notes_master_part), True)}"/>'
                     )
-                new_files[notes_part] = _build_notes_xml(plan["notes"], idx).encode("utf-8")
+                new_files[notes_part] = _build_notes_xml(
+                    plan["notes"], idx, plan["fonts"]["minor_latin"], plan["fonts"]["minor_ea"]
+                ).encode("utf-8")
                 new_files[notes_rels_part] = (
                     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                     f'<Relationships xmlns="{NS["rel"]}">{"".join(n_rels)}</Relationships>'
@@ -1278,17 +1543,23 @@ def _write_deck_openxml(
         else:
             pres_xml = pres_xml.replace("</p:presentation>", new_lst + "</p:presentation>", 1)
 
-        # 精准更新 presentation.xml.rels
+        # 精准更新 presentation.xml.rels（兼容自闭合与成对标签）
         pres_rels_xml = zin.read("ppt/_rels/presentation.xml.rels").decode("utf-8")
         for rid in drop_rids:
-            pres_rels_xml = re.sub(rf'<Relationship\b[^>]*\bId="{re.escape(rid)}"[^>]*/>\s*', "", pres_rels_xml)
+            pres_rels_xml = re.sub(
+                rf'<Relationship\b[^>]*\bId="{re.escape(rid)}"[^>]*(?:/>|>\s*</Relationship>)\s*',
+                "", pres_rels_xml, flags=re.S,
+            )
         pres_rels_xml = pres_rels_xml.replace("</Relationships>", "".join(new_pres_rel_tags) + "</Relationships>", 1)
 
         # 精准更新 [Content_Types].xml
         ct_xml = zin.read("[Content_Types].xml").decode("utf-8")
         for dp in drop_parts:
             if dp.endswith(".xml") and "/_rels/" not in dp:
-                ct_xml = re.sub(rf'<Override\b[^>]*\bPartName="/{re.escape(dp)}"[^>]*/>\s*', "", ct_xml)
+                ct_xml = re.sub(
+                    rf'<Override\b[^>]*\bPartName="/{re.escape(dp)}"[^>]*(?:/>|>\s*</Override>)\s*',
+                    "", ct_xml, flags=re.I | re.S,
+                )
         existing_exts = {m.group(1).lower() for m in re.finditer(r'<Default\b[^>]*\bExtension="([^"]+)"', ct_xml, flags=re.I)}
         new_defaults = [
             f'<Default Extension="{ext}" ContentType="{IMG_CONTENT_TYPES[ext]}"/>'
@@ -1319,18 +1590,47 @@ def _write_deck_openxml(
 
 # -------------------- 可选 python-pptx 写入通道 --------------------
 
+def _restore_untouched_template_parts(template_path: Path, out_pptx: Path) -> List[str]:
+    """确保 python-pptx 保存后母版/版式/主题原字节零漂移，返回被还原的 part 名。"""
+    restored: List[str] = []
+    tpl_parts: Dict[str, bytes] = {}
+    with zipfile.ZipFile(template_path, "r") as zt:
+        for name in zt.namelist():
+            if (
+                (name.startswith("ppt/slideMasters/") or name.startswith("ppt/slideLayouts/") or name.startswith("ppt/theme/"))
+                and name.endswith(".xml")
+                and "/_rels/" not in name
+            ):
+                tpl_parts[name] = zt.read(name)
+    with zipfile.ZipFile(out_pptx, "r") as zo:
+        for name, orig in tpl_parts.items():
+            if name in zo.namelist() and sha256_bytes(zo.read(name)) != sha256_bytes(orig):
+                restored.append(name)
+    if not restored:
+        return []
+    tmp_out = out_pptx.with_suffix(".tmp_restore.pptx")
+    with zipfile.ZipFile(out_pptx, "r") as zin, zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            if info.filename in restored:
+                zout.writestr(info, tpl_parts[info.filename])
+            else:
+                zout.writestr(info, zin.read(info.filename))
+    tmp_out.replace(out_pptx)
+    return restored
+
+
 def _write_deck_python_pptx(
     template_path: Path,
     out_pptx: Path,
     plans: List[Dict[str, Any]],
-) -> None:
-    """使用 python-pptx 在原始模板上增删幻灯片，同时绑定 ea 字体与 schemeClr。"""
+) -> List[str]:
+    """使用 python-pptx 在原始模板上真实继承版式写入（严格 OOXML 顺序、原生表格、清理残留占位符）。"""
     from pptx import Presentation  # type: ignore
     from pptx.dml.color import RGBColor  # type: ignore
-    from pptx.enum.text import PP_ALIGN  # type: ignore
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN  # type: ignore
     from pptx.oxml.ns import qn  # type: ignore
     from pptx.oxml.xmlchemy import OxmlElement  # type: ignore
-    from pptx.util import Pt  # type: ignore
+    from pptx.util import Emu, Pt  # type: ignore
 
     prs = Presentation(str(template_path))
     # 清空旧示例页但保留母版/版式/主题
@@ -1352,110 +1652,295 @@ def _write_deck_python_pptx(
             part_name = lo.name
         layout_map[part_name] = lo
 
-    def _style_run(run: Any, font_pt: float, latin: str, ea: str, slot: str, direct_hex: Optional[str], bold: bool) -> None:
+    # DrawingML CT_TextCharacterProperties 合法子元素顺序锚点
+    _AFTER_FILL_TAGS = {
+        qn("a:effectLst"), qn("a:effectDag"), qn("a:highlight"),
+        qn("a:uLnTx"), qn("a:uLn"), qn("a:uFillTx"), qn("a:uFill"),
+        qn("a:latin"), qn("a:ea"), qn("a:cs"), qn("a:sym"),
+        qn("a:hlinkClick"), qn("a:hlinkMouseOver"), qn("a:rtl"), qn("a:extLst"),
+    }
+    _AFTER_LATIN_TAGS = {
+        qn("a:cs"), qn("a:sym"), qn("a:hlinkClick"), qn("a:hlinkMouseOver"),
+        qn("a:rtl"), qn("a:extLst"),
+    }
+    _FILL_TAGS = {qn("a:noFill"), qn("a:solidFill"), qn("a:gradFill"), qn("a:blipFill"), qn("a:pattFill"), qn("a:grpFill")}
+
+    def _style_run(
+        run: Any, font_pt: float, latin: str, ea: str, slot: str,
+        direct_hex: Optional[str], bold: bool, text_for_lang: str = "",
+    ) -> None:
         run.font.size = Pt(font_pt)
-        run.font.name = latin
         run.font.bold = bold
         rPr = run._r.get_or_add_rPr()
+        rPr.set("lang", "zh-CN" if contains_cjk(text_for_lang or run.text or "") else "en-US")
+        rPr.set("dirty", "0")
+
+        # 清理旧填充与旧字体节点，杜绝重复节点与顺序违规
         for child in list(rPr):
-            if child.tag in (qn("a:solidFill"), qn("a:ea")):
+            if child.tag in _FILL_TAGS or child.tag in (qn("a:latin"), qn("a:ea")):
                 rPr.remove(child)
+
+        # 1) 插入 a:solidFill（严格位于 a:ln 之后、a:latin/a:ea 之前）
         sf = OxmlElement("a:solidFill")
         if direct_hex:
             hx = direct_hex.lstrip("#").upper()
-            run.font.color.rgb = RGBColor(int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
-            # 确保 solidFill 位于 latin/ea 之前（符合 OOXML XSD 顺序）
-            sf_existing = rPr.find(qn("a:solidFill"))
-            if sf_existing is not None:
-                rPr.remove(sf_existing)
-                rPr.insert(0, sf_existing)
+            srgb = OxmlElement("a:srgbClr")
+            srgb.set("val", hx)
+            sf.append(srgb)
         else:
             sc = OxmlElement("a:schemeClr")
             sc.set("val", slot)
             sf.append(sc)
-            rPr.insert(0, sf)
+
+        ln_el = rPr.find(qn("a:ln"))
+        if ln_el is not None:
+            rPr.insert(list(rPr).index(ln_el) + 1, sf)
+        else:
+            insert_idx = 0
+            for ci, ch in enumerate(list(rPr)):
+                if ch.tag in _AFTER_FILL_TAGS:
+                    insert_idx = ci
+                    break
+                insert_idx = ci + 1
+            rPr.insert(insert_idx, sf)
+
+        # 2) 按顺序插入 a:latin 与 a:ea（严格位于 a:cs/a:sym/a:hlinkClick 之前）
+        latin_el = OxmlElement("a:latin")
+        latin_el.set("typeface", latin)
         ea_el = OxmlElement("a:ea")
         ea_el.set("typeface", ea)
-        rPr.append(ea_el)
+        pos = len(list(rPr))
+        for ci, ch in enumerate(list(rPr)):
+            if ch.tag in _AFTER_LATIN_TAGS:
+                pos = ci
+                break
+        rPr.insert(pos, latin_el)
+        rPr.insert(pos + 1, ea_el)
+
+    def _set_tf_defaults(tf: Any, anchor: Any, l_emu: int = 91440, r_emu: int = 91440, t_emu: int = 45720, b_emu: int = 45720) -> None:
+        tf.word_wrap = True
+        tf.vertical_anchor = anchor
+        tf.margin_left = Emu(l_emu)
+        tf.margin_right = Emu(r_emu)
+        tf.margin_top = Emu(t_emu)
+        tf.margin_bottom = Emu(b_emu)
+
+    def _set_para_spacing_and_bullet(p: Any, line_spc_pct: int, space_after_pt: float, bullet: bool) -> None:
+        pPr = p._p.get_or_add_pPr()
+        for tag in (qn("a:lnSpc"), qn("a:spcAft"), qn("a:buNone"), qn("a:buChar"), qn("a:buAutoNum")):
+            old = pPr.find(tag)
+            if old is not None:
+                pPr.remove(old)
+        ln_spc = OxmlElement("a:lnSpc")
+        spc_pct = OxmlElement("a:spcPct")
+        spc_pct.set("val", str(line_spc_pct))
+        ln_spc.append(spc_pct)
+        pPr.append(ln_spc)
+        spc_aft = OxmlElement("a:spcAft")
+        spc_pts = OxmlElement("a:spcPts")
+        spc_pts.set("val", str(int(round(space_after_pt * 100))))
+        spc_aft.append(spc_pts)
+        pPr.append(spc_aft)
+        if bullet:
+            pPr.set("marL", "228600")
+            pPr.set("indent", "-171450")
+            bu = OxmlElement("a:buChar")
+            bu.set("char", "•")
+            pPr.append(bu)
+        else:
+            pPr.append(OxmlElement("a:buNone"))
+
+    def _ph_type_aliases(pt: str) -> set[str]:
+        if pt in ("ctrTitle", "title"):
+            return {"ctrTitle", "title"}
+        if pt in ("body", "obj"):
+            return {"body", "obj"}
+        return {pt} if pt else set()
 
     total = len(plans)
     for idx, plan in enumerate(plans, start=1):
         lo = layout_map.get(plan["layout_part"]) or prs.slide_layouts[0]
         slide = prs.slides.add_slide(lo)
         fonts, colors = plan["fonts"], plan["colors"]
+        claimed_ids: set[int] = set()
 
         def _get_or_box(ph_meta: Optional[Dict[str, Any]], bbox: Dict[str, int]) -> Any:
             if ph_meta:
-                for shp in slide.placeholders:
-                    try:
-                        if ph_meta.get("ph_idx") is not None and str(shp.placeholder_format.idx) == str(ph_meta["ph_idx"]):
-                            shp.left, shp.top, shp.width, shp.height = bbox["x"], bbox["y"], bbox["cx"], bbox["cy"]
-                            return shp
-                    except Exception:
-                        continue
-            return slide.shapes.add_textbox(bbox["x"], bbox["y"], bbox["cx"], bbox["cy"])
+                want_idx = str(ph_meta["ph_idx"]) if ph_meta.get("ph_idx") is not None else None
+                want_aliases = _ph_type_aliases(str(ph_meta.get("ph_type") or ""))
+                cand_match = None
+                # 1) 优先按 idx 精确匹配（跳过已占用）
+                if want_idx is not None:
+                    for shp in slide.placeholders:
+                        if shp.shape_id in claimed_ids:
+                            continue
+                        try:
+                            if str(shp.placeholder_format.idx) == want_idx:
+                                cand_match = shp
+                                break
+                        except Exception:
+                            continue
+                # 2) idx 为空或未命中时按占位符 type 语义匹配
+                if cand_match is None and want_aliases:
+                    for shp in slide.placeholders:
+                        if shp.shape_id in claimed_ids:
+                            continue
+                        ph_el = shp._element.find(f".//{qn('p:nvPr')}/{qn('p:ph')}")
+                        st = ph_el.attrib.get("type", "") or "body" if ph_el is not None else ""
+                        if st in want_aliases:
+                            cand_match = shp
+                            break
+                if cand_match is not None:
+                    claimed_ids.add(cand_match.shape_id)
+                    cand_match.left = Emu(bbox["x"])
+                    cand_match.top = Emu(bbox["y"])
+                    cand_match.width = Emu(bbox["cx"])
+                    cand_match.height = Emu(bbox["cy"])
+                    return cand_match
+            shp = slide.shapes.add_textbox(Emu(bbox["x"]), Emu(bbox["y"]), Emu(bbox["cx"]), Emu(bbox["cy"]))
+            claimed_ids.add(shp.shape_id)
+            return shp
 
         # 标题
         t = plan["title"]
         t_shp = _get_or_box(t["ph_meta"], t["bbox"])
         t_shp.name = "Title"
         tf = t_shp.text_frame
-        tf.word_wrap = True
         tf.clear()
+        _set_tf_defaults(tf, MSO_ANCHOR.MIDDLE if plan["role"] == "cover" else MSO_ANCHOR.BOTTOM)
         p0 = tf.paragraphs[0]
         p0.alignment = PP_ALIGN.CENTER if plan["role"] == "cover" else PP_ALIGN.LEFT
+        _set_para_spacing_and_bullet(p0, 115000, 0.0, bullet=False)
         r0 = p0.add_run()
         r0.text = t["text"]
-        _style_run(r0, t["font_pt"], fonts["major_latin"], fonts["major_ea"], colors["title_slot"], colors["title_hex"], True)
+        _style_run(r0, t["font_pt"], fonts["major_latin"], fonts["major_ea"], colors["title_slot"], colors["title_hex"], True, t["text"])
 
         if plan.get("subtitle"):
             sub = plan["subtitle"]
             s_shp = _get_or_box(sub["ph_meta"], sub["bbox"])
+            s_shp.name = "Subtitle"
             stf = s_shp.text_frame
-            stf.word_wrap = True
             stf.clear()
+            _set_tf_defaults(stf, MSO_ANCHOR.TOP)
             sp0 = stf.paragraphs[0]
             sp0.alignment = PP_ALIGN.CENTER if plan["role"] == "cover" else PP_ALIGN.LEFT
+            _set_para_spacing_and_bullet(sp0, 120000, 4.0, bullet=False)
             sr0 = sp0.add_run()
             sr0.text = sub["text"]
-            _style_run(sr0, sub["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False)
+            _style_run(sr0, sub["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False, sub["text"])
 
         if plan.get("body"):
             bd = plan["body"]
             b_shp = _get_or_box(bd["ph_meta"], bd["bbox"])
             b_shp.name = "Body"
             btf = b_shp.text_frame
-            btf.word_wrap = True
             btf.clear()
+            _set_tf_defaults(btf, MSO_ANCHOR.TOP)
             for bi, line in enumerate(bd["bullets"]):
                 bp = btf.paragraphs[0] if bi == 0 else btf.add_paragraph()
+                bp.alignment = PP_ALIGN.LEFT
+                _set_para_spacing_and_bullet(bp, 126000, 6.0, bullet=True)
                 br = bp.add_run()
-                br.text = f"• {line}"
-                _style_run(br, bd["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["body_slot"], colors["body_hex"], False)
+                br.text = line
+                _style_run(br, bd["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["body_slot"], colors["body_hex"], False, line)
 
         for fg in plan.get("figures") or []:
             fit = fg["fit"]
-            slide.shapes.add_picture(fg["path"], fit["x"], fit["y"], width=fit["cx"], height=fit["cy"])
+            pic = slide.shapes.add_picture(fg["path"], Emu(fit["x"]), Emu(fit["y"]), width=Emu(fit["cx"]), height=Emu(fit["cy"]))
+            pic.name = f"Figure_{fg.get('id') or idx}"
+            c_nv = pic._element.find(f"./{qn('p:nvPicPr')}/{qn('p:cNvPr')}")
+            if c_nv is not None and fg.get("caption"):
+                c_nv.set("descr", fg["caption"])
+            c_nv_pic = pic._element.find(f"./{qn('p:nvPicPr')}/{qn('p:cNvPicPr')}")
+            if c_nv_pic is not None and c_nv_pic.find(qn("a:picLocks")) is None:
+                lk = OxmlElement("a:picLocks")
+                lk.set("noChangeAspect", "1")
+                c_nv_pic.append(lk)
+            claimed_ids.add(pic.shape_id)
             if fg.get("caption") and fg.get("caption_box"):
                 cb = fg["caption_box"]
-                c_shp = slide.shapes.add_textbox(cb["x"], cb["y"], cb["cx"], cb["cy"])
+                c_shp = slide.shapes.add_textbox(Emu(cb["x"]), Emu(cb["y"]), Emu(cb["cx"]), Emu(cb["cy"]))
                 c_shp.name = f"Caption_{fg.get('id') or idx}"
                 ctf = c_shp.text_frame
-                ctf.word_wrap = True
+                ctf.clear()
+                _set_tf_defaults(ctf, MSO_ANCHOR.TOP, 45720, 45720, 22860, 22860)
                 cp = ctf.paragraphs[0]
                 cp.alignment = PP_ALIGN.CENTER
+                _set_para_spacing_and_bullet(cp, 115000, 0.0, bullet=False)
                 cr = cp.add_run()
                 cr.text = fg["caption"]
-                _style_run(cr, plan["caption_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False)
+                _style_run(cr, plan["caption_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False, fg["caption"])
+
+        # 原生表格写入（修复 v1 python-pptx 静默丢表 bug！）
+        if plan.get("tables") and plan.get("table_box"):
+            if plan.get("table_caption") and plan.get("table_caption_box"):
+                tcb = plan["table_caption_box"]
+                tc_shp = slide.shapes.add_textbox(Emu(tcb["x"]), Emu(tcb["y"]), Emu(tcb["cx"]), Emu(tcb["cy"]))
+                tc_shp.name = "Caption_Table"
+                tctf = tc_shp.text_frame
+                tctf.clear()
+                _set_tf_defaults(tctf, MSO_ANCHOR.BOTTOM, 45720, 45720, 0, 22860)
+                tcp = tctf.paragraphs[0]
+                tcp.alignment = PP_ALIGN.LEFT
+                tcr = tcp.add_run()
+                tcr.text = plan["table_caption"]
+                _style_run(tcr, plan["caption_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], True, plan["table_caption"])
+
+            tb_data = plan["tables"][0]
+            headers = [str(h) for h in (tb_data.get("headers") or [])]
+            rows = [[str(c) for c in r] for r in (tb_data.get("rows") or [])]
+            ncols = max([len(headers)] + [len(r) for r in rows] + [1])
+            nrows = (1 if headers else 0) + len(rows)
+            if nrows > 0:
+                tbb = plan["table_box"]
+                row_h = max(int(0.32 * EMU_PER_INCH), tbb["cy"] // nrows)
+                tbl_gf = slide.shapes.add_table(nrows, ncols, Emu(tbb["x"]), Emu(tbb["y"]), Emu(tbb["cx"]), Emu(row_h * nrows))
+                tbl_gf.name = "DataTable"
+                tbl = tbl_gf.table
+                tb_font_pt = max(10.0, min(12.5, (plan["body"]["font_pt"] if plan.get("body") else 12.0) - 1.5))
+                all_rows = ([headers] if headers else []) + rows
+                for ri, rvals in enumerate(all_rows):
+                    is_hdr = bool(headers) and ri == 0
+                    tbl.rows[ri].height = Emu(row_h)
+                    for ci in range(ncols):
+                        val = rvals[ci] if ci < len(rvals) else ""
+                        cell = tbl.cell(ri, ci)
+                        cell.margin_left = Emu(63500)
+                        cell.margin_right = Emu(63500)
+                        cell.margin_top = Emu(31750)
+                        cell.margin_bottom = Emu(31750)
+                        if is_hdr:
+                            cell.fill.solid()
+                            hx = colors.get("accent_hex", "#134074").lstrip("#").upper()
+                            cell.fill.fore_color.rgb = RGBColor(int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+                        else:
+                            cell.fill.background()
+                        ctf = cell.text_frame
+                        ctf.clear()
+                        ctf.word_wrap = True
+                        cp = ctf.paragraphs[0]
+                        cp.alignment = PP_ALIGN.CENTER
+                        cr = cp.add_run()
+                        cr.text = val
+                        _style_run(
+                            cr, tb_font_pt, fonts["minor_latin"], fonts["minor_ea"],
+                            colors["body_slot"],
+                            colors.get("table_hdr_text_hex", "#FFFFFF") if is_hdr else colors["body_hex"],
+                            is_hdr, val,
+                        )
 
         if plan.get("source_ref"):
             sr = plan["source_ref"]
             sb = sr["bbox"]
-            sr_shp = slide.shapes.add_textbox(sb["x"], sb["y"], sb["cx"], sb["cy"])
+            sr_shp = slide.shapes.add_textbox(Emu(sb["x"]), Emu(sb["y"]), Emu(sb["cx"]), Emu(sb["cy"]))
             sr_shp.name = "SourceRef"
-            srun = sr_shp.text_frame.paragraphs[0].add_run()
-            srun.text = f"Source: {sr['text']}"
-            _style_run(srun, sr["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False)
+            srtf = sr_shp.text_frame
+            srtf.clear()
+            _set_tf_defaults(srtf, MSO_ANCHOR.BOTTOM, 45720, 45720, 0, 0)
+            srun = srtf.paragraphs[0].add_run()
+            sr_txt = f"Source: {sr['text']}"
+            srun.text = sr_txt
+            _style_run(srun, sr["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False, sr_txt)
 
         if plan.get("show_footer"):
             ftr = plan["footer"]
@@ -1464,25 +1949,43 @@ def _write_deck_python_pptx(
                 f_shp.name = "Footer"
                 ftf = f_shp.text_frame
                 ftf.clear()
-                fr = ftf.paragraphs[0].add_run()
+                _set_tf_defaults(ftf, MSO_ANCHOR.MIDDLE, 45720, 45720, 0, 0)
+                fp0 = ftf.paragraphs[0]
+                fp0.alignment = PP_ALIGN.LEFT
+                fr = fp0.add_run()
                 fr.text = ftr["text"]
-                _style_run(fr, ftr["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False)
+                _style_run(fr, ftr["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False, ftr["text"])
             nb = plan["slide_num_box"]
             n_shp = _get_or_box(nb["ph_meta"], nb["bbox"])
             n_shp.name = "SlideNumber"
             ntf = n_shp.text_frame
             ntf.clear()
+            _set_tf_defaults(ntf, MSO_ANCHOR.MIDDLE, 45720, 45720, 0, 0)
             np0 = ntf.paragraphs[0]
             np0.alignment = PP_ALIGN.RIGHT
             nr = np0.add_run()
-            nr.text = f"{idx} / {total}"
-            _style_run(nr, nb["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False)
+            ntxt = f"{idx} / {total}"
+            nr.text = ntxt
+            _style_run(nr, nb["font_pt"], fonts["minor_latin"], fonts["minor_ea"], colors["muted_slot"], colors["body_hex"], False, ntxt)
+
+        # 移除未认领的克隆空占位符（仅当前 slide.xml，绝不修改 slideLayout！）
+        sp_tree = slide.shapes._spTree
+        for shp in list(slide.placeholders):
+            if shp.shape_id not in claimed_ids:
+                try:
+                    sp_tree.remove(shp._element)
+                except ValueError:
+                    pass
 
         if plan.get("notes"):
-            slide.notes_slide.notes_text_frame.text = plan["notes"]
+            try:
+                slide.notes_slide.notes_text_frame.text = plan["notes"]
+            except Exception:
+                pass
 
     out_pptx.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out_pptx))
+    return _restore_untouched_template_parts(template_path, out_pptx)
 
 
 # -------------------- 主流程 --------------------
@@ -1508,12 +2011,28 @@ def adapt_deck(
     if not slides_raw:
         raise ValueError("输入内容不含任何幻灯片页")
 
+    # 统一探测本机可用拉丁/东亚双字体（模板未声明或本机缺失时诚实记录替代映射）
+    theme_fonts = (profile.get("primary_theme") or {}).get("fonts") or {"major": {}, "minor": {}}
+    font_method, font_tokens = discover_installed_fonts()
+    resolved_font_pack = select_font_pair(theme_fonts, method=font_method, installed_tokens=font_tokens, substitute_missing=True)
+
     plans: List[Dict[str, Any]] = []
     all_devs: List[Dict[str, Any]] = []
+    for sub in resolved_font_pack.get("substitutions") or []:
+        all_devs.append(
+            {
+                "slide": 0,
+                "category": "font_substitution",
+                "severity": "info" if sub["reason"] == "template_empty" else "warning",
+                "message": f"字体槽位 {sub['slot']}: {sub['from']} -> {sub['to']} ({sub['reason']})",
+            }
+        )
+
     cur_num = 1
     for sd in slides_raw:
         sub_plans, sub_devs = _compute_slide_plan(
-            sd, cur_num, len(slides_raw), profile, footer_text, allow_split=allow_split
+            sd, cur_num, len(slides_raw), profile, footer_text,
+            allow_split=allow_split, resolved_font_pack=resolved_font_pack,
         )
         plans.extend(sub_plans)
         all_devs.extend(sub_devs)
@@ -1530,9 +2049,19 @@ def adapt_deck(
     elif chosen == "python-pptx" and not has_pptx:
         raise RuntimeError("请求 --engine python-pptx，但环境未安装 python-pptx")
 
+    restored_parts: List[str] = []
     if chosen == "python-pptx":
         try:
-            _write_deck_python_pptx(template_path, out_pptx, plans)
+            restored_parts = _write_deck_python_pptx(template_path, out_pptx, plans)
+            if restored_parts:
+                all_devs.append(
+                    {
+                        "slide": 0,
+                        "category": "template_bytes_restored",
+                        "severity": "info",
+                        "message": f"python-pptx 重写序列化了 {len(restored_parts)} 个未改动的母版/版式/主题 XML，已按原字节还原以确保 SHA-256 严格一致",
+                    }
+                )
         except Exception as exc:
             if engine == "auto":
                 all_devs.append(
@@ -1554,20 +2083,23 @@ def adapt_deck(
     if case_json_path and case_json_path.is_file():
         input_hashes[case_json_path.name] = sha256_file(case_json_path)
     for sp in source_paths or []:
-        if sp.is_file():
+        if sp.is_file() and sp.name not in input_hashes:
             input_hashes[sp.name] = sha256_file(sp)
 
     manifest: Dict[str, Any] = {
         "engine_used": chosen,
         "template_file": template_path.name,
         "template_sha256": tpl_sha_before,
-        "template_part_hashes": profile.get("part_hashes") or {},
+        "template_part_hashes": profile.get("part_hashes") or template_parts_hashes(template_path),
         "input_hashes": input_hashes,
         "output_pptx": out_pptx.name,
         "output_pptx_sha256": sha256_file(out_pptx),
         "footer_text": footer_text,
         "slide_count": len(plans),
         "allow_split": allow_split,
+        "fonts_used": resolved_font_pack["fonts"],
+        "font_substitutions": resolved_font_pack["substitutions"],
+        "template_parts_restored": restored_parts,
         "high_risk_missing_fonts": profile.get("high_risk_missing_fonts") or [],
         "adaptation_deviations": all_devs,
         "slides": [

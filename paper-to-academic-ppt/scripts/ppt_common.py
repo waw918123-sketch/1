@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,54 @@ from typing import Any
 # 核心标准字体候选（优先无衬线跨平台安全字体）
 DEFAULT_LATIN_FONT = "Arial"
 DEFAULT_EA_FONT = "Noto Sans CJK SC"
+
+# 中英文跨平台字体探测优先级（消灭 Linux LibreOffice 方块乱码）
+CJK_FONT_PRIORITY: tuple[str, ...] = (
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Zen Hei",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "SimHei",
+    # 兜底近亲字体（仅在主优先级均缺失时使用）
+    "Noto Sans SC",
+    "WenQuanYi Micro Hei",
+    "Hiragino Sans GB",
+    "Droid Sans Fallback",
+    "Noto Sans CJK TC",
+)
+
+LATIN_FONT_PRIORITY: tuple[str, ...] = (
+    "Calibri",
+    "Liberation Sans",
+    "DejaVu Sans",
+    "Arial",
+)
+
+# 常见字体文件名到字体族名映射（无 fc-list 时扫描系统字体目录）
+_FONT_FILE_HINTS: tuple[tuple[str, str], ...] = (
+    ("notosanscjksc", "Noto Sans CJK SC"),
+    ("notosanscjk-regular", "Noto Sans CJK SC"),
+    ("notosanscjk", "Noto Sans CJK SC"),
+    ("notosanssc", "Noto Sans SC"),
+    ("sourcehansanssc", "Source Han Sans SC"),
+    ("sourcehansanscn", "Source Han Sans SC"),
+    ("wqy-zenhei", "WenQuanYi Zen Hei"),
+    ("zenhei", "WenQuanYi Zen Hei"),
+    ("wqy-microhei", "WenQuanYi Micro Hei"),
+    ("microhei", "WenQuanYi Micro Hei"),
+    ("msyh", "Microsoft YaHei"),
+    ("pingfang", "PingFang SC"),
+    ("simhei", "SimHei"),
+    ("hiraginosansgb", "Hiragino Sans GB"),
+    ("droidsansfallback", "Droid Sans Fallback"),
+    ("calibri", "Calibri"),
+    ("liberationsans", "Liberation Sans"),
+    ("dejavusans", "DejaVu Sans"),
+    ("arial", "Arial"),
+)
+
+_FONT_DETECT_CACHE: dict[str, Any] | None = None
 
 # 常见科研数值与单位正则（保留原字符串便于严格溯源）
 UNIT_PATTERN = (
@@ -109,6 +158,162 @@ SECTION_ROLE_KEYWORDS = {
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _list_installed_fonts_via_fc() -> set[str]:
+    fc_list = shutil.which("fc-list")
+    if not fc_list:
+        return set()
+    try:
+        proc = subprocess.run([fc_list, ":", "family"], capture_output=True, text=True, timeout=15)
+        if proc.returncode != 0:
+            return set()
+        found: set[str] = set()
+        for ln in proc.stdout.splitlines():
+            for fam in ln.split(","):
+                f = fam.strip()
+                if f:
+                    found.add(f)
+        return found
+    except Exception:
+        return set()
+
+
+def _list_installed_fonts_via_dirs() -> set[str]:
+    """在无 fc-list 时通过系统常见字体目录快速扫描可用字体族名。"""
+    candidate_dirs: list[Path] = []
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+    if windir:
+        candidate_dirs.append(Path(windir) / "Fonts")
+    candidate_dirs.extend([
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+        Path.home() / ".local/share/fonts",
+        Path.home() / ".fonts",
+        Path("/System/Library/Fonts"),
+        Path("/Library/Fonts"),
+    ])
+    found: set[str] = set()
+    for d in candidate_dirs:
+        if not d.exists() or not d.is_dir():
+            continue
+        try:
+            for root_dir, _dirs, files in os.walk(d):
+                for fn in files:
+                    low = fn.lower()
+                    if not low.endswith((".ttf", ".ttc", ".otf")):
+                        continue
+                    compact = re.sub(r"[\s_\-]+", "", low)
+                    for hint, fam in _FONT_FILE_HINTS:
+                        h_comp = re.sub(r"[\s_\-]+", "", hint)
+                        if h_comp in compact:
+                            found.add(fam)
+        except OSError:
+            continue
+    return found
+
+
+def detect_cjk_and_latin_fonts(force_refresh: bool = False) -> dict[str, Any]:
+    """自动探测跨平台中文字体（ea）与拉丁字体（latin），优先避免 LibreOffice 方块乱码。"""
+    global _FONT_DETECT_CACHE
+    if _FONT_DETECT_CACHE is not None and not force_refresh:
+        return dict(_FONT_DETECT_CACHE)
+
+    fc_fonts = _list_installed_fonts_via_fc()
+    dir_fonts: set[str] = set()
+    source = "default"
+    if fc_fonts:
+        source = "fc-list"
+    else:
+        dir_fonts = _list_installed_fonts_via_dirs()
+        if dir_fonts:
+            source = "font_dirs"
+
+    all_fonts = fc_fonts | dir_fonts
+    lower_map = {f.lower(): f for f in all_fonts}
+
+    ea_hits: list[str] = []
+    for cand in CJK_FONT_PRIORITY:
+        if cand.lower() in lower_map:
+            ea_hits.append(cand)
+    latin_hits: list[str] = []
+    for cand in LATIN_FONT_PRIORITY:
+        if cand.lower() in lower_map:
+            latin_hits.append(cand)
+
+    ea_font = ea_hits[0] if ea_hits else DEFAULT_EA_FONT
+    latin_font = latin_hits[0] if latin_hits else DEFAULT_LATIN_FONT
+    info: dict[str, Any] = {
+        "latin": latin_font,
+        "ea": ea_font,
+        "cs": latin_font,
+        "source": source,
+        "ea_installed": bool(ea_hits),
+        "latin_installed": bool(latin_hits),
+        "detected_ea_candidates": ea_hits,
+        "detected_latin_candidates": latin_hits,
+        "installed_families_lower": sorted(lower_map.keys())[:200],
+    }
+    _FONT_DETECT_CACHE = info
+    return dict(info)
+
+
+def normalize_pdf_text(text: str) -> str:
+    """清理 PDF 提取文本中的空字节、常见连字、软连字符与异常换行。"""
+    if not text:
+        return ""
+    s = text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").replace("\u00ad", "")
+    lig_map = {
+        "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl",
+        "\ufb03": "ffi", "\ufb04": "ffl", "\u00a0": " ",
+    }
+    for bad, good in lig_map.items():
+        if bad in s:
+            s = s.replace(bad, good)
+    # 合并明显被硬断行的英文单词（如 "accur-\nacy" -> "accuracy"）
+    s = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", s)
+    return s
+
+
+def parse_markdown_tables(text: str, source_file: str = "", page: int = 1, section: str = "") -> list[dict[str, Any]]:
+    """从 Markdown/文本中解析结构化表格（仅提取真实存在的管道表格，绝不捏造）。"""
+    lines = (text or "").splitlines()
+    tables: list[dict[str, Any]] = []
+    i = 0
+    while i < len(lines) - 1:
+        hdr_ln = lines[i].strip()
+        sep_ln = lines[i + 1].strip()
+        if "|" in hdr_ln and "|" in sep_ln and re.match(r"^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$", sep_ln):
+            headers = [c.strip() for c in hdr_ln.strip("|").split("|")]
+            rows: list[list[str]] = []
+            j = i + 2
+            while j < len(lines):
+                rln = lines[j].strip()
+                if not rln or "|" not in rln or re.match(r"^\|?\s*[-:\s|]+\|?$", rln):
+                    break
+                cells = [c.strip() for c in rln.strip("|").split("|")]
+                if len(cells) < len(headers):
+                    cells.extend([""] * (len(headers) - len(cells)))
+                elif len(cells) > len(headers):
+                    cells = cells[:len(headers)]
+                rows.append(cells)
+                j += 1
+            if headers and rows:
+                caption = ""
+                if i > 0 and re.match(r"^(?:Table|Tbl|表)\s*\.?\s*\d+", lines[i - 1].strip(), re.I):
+                    caption = lines[i - 1].strip()
+                tables.append({
+                    "headers": headers,
+                    "rows": rows,
+                    "caption": caption,
+                    "source_file": source_file,
+                    "page": page,
+                    "section": section,
+                })
+            i = j
+            continue
+        i += 1
+    return tables
 
 
 def detect_tools() -> dict[str, Any]:

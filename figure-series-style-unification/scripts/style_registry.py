@@ -16,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from series_common import (  # noqa: E402
     DEFAULT_STYLE_CORE,
     LOCKED_STYLE_KEYS,
+    build_series_color_remap,
     canonical_hash,
     compute_rules_sha256,
     is_rainbow_like_name,
@@ -25,6 +26,7 @@ from series_common import (  # noqa: E402
     validate_style_core,
     write_json,
 )
+from series_visuals import extract_palette_from_reference_images  # noqa: E402
 
 
 def _merge_style_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -43,6 +45,7 @@ def build_style_config(
     base_style: dict[str, Any] | None = None,
     override_style: dict[str, Any] | None = None,
     palette_name: str = "okabe_ito_scientific",
+    input_dir: Path | None = None,
 ) -> dict[str, Any]:
     if mode in ("extend", "replace"):
         if base_style is None:
@@ -63,20 +66,39 @@ def build_style_config(
         style_cfg["locked_hash_preserved"] = True
         style_cfg["updated_at"] = utc_now_iso()
         style_cfg["rules_sha256"] = recomputed
+        style_cfg.setdefault("palette_source", base_style.get("palette_source", "default_okabe_ito_scientific"))
     else:
         if is_rainbow_like_name(palette_name):
             raise ValueError(f"禁止使用彩虹色板: {palette_name}")
         style_cfg = copy.deepcopy(DEFAULT_STYLE_CORE)
+        palette_source = "default_okabe_ito_scientific"
+        palette_note = ""
+
+        # 若存在参考图且提供 input_dir，自动提取参考图主色板（无 PIL 时安全回退默认色板）
+        ref_rels = list(inventory.get("reference_images") or [])
+        if input_dir is not None and ref_rels:
+            ref_paths = [input_dir / r for r in ref_rels if (input_dir / r).is_file()]
+            extracted = extract_palette_from_reference_images(ref_paths, base_palette=style_cfg["palette"])
+            style_cfg["palette"] = extracted["palette"]
+            palette_source = str(extracted.get("source") or palette_source)
+            palette_note = str(extracted.get("note") or "")
+            if extracted.get("extracted") and palette_name == "okabe_ito_scientific":
+                palette_name = "reference_extracted_scientific"
+
         ref = inventory.get("reference_style") or {}
         if isinstance(ref, dict):
-            # 仅合并已知样式块，避免把杂项文本混入锁定核心
+            # 仅合并已知样式块，避免把杂项文本混入锁定核心；显式规则优先级高于参考图采样
             filtered = {k: ref[k] for k in LOCKED_STYLE_KEYS if k in ref}
             style_cfg = _merge_style_dict(style_cfg, filtered)
+            if "palette" in filtered:
+                palette_source = "case_explicit_style_rules"
             if "palette_name" in ref:
                 palette_name = str(ref["palette_name"])
         if override_style:
             filtered_ov = {k: override_style[k] for k in LOCKED_STYLE_KEYS if k in override_style}
             style_cfg = _merge_style_dict(style_cfg, filtered_ov)
+            if "palette" in filtered_ov:
+                palette_source = "cli_override_style"
             if "palette_name" in override_style:
                 palette_name = str(override_style["palette_name"])
 
@@ -90,9 +112,11 @@ def build_style_config(
 
         style_cfg.update(
             {
-                "schema_version": "1.0",
+                "schema_version": "2.0",
                 "case_id": inventory.get("case_id", "unknown-case"),
                 "palette_name": palette_name,
+                "palette_source": palette_source,
+                "palette_extraction_note": palette_note,
                 "operation_mode": "init",
                 "base_rules_sha256": None,
                 "locked_hash_preserved": True,
@@ -101,6 +125,15 @@ def build_style_config(
             }
         )
         style_cfg["rules_sha256"] = compute_rules_sha256(style_cfg)
+
+    # 确定性跨图颜色映射表（位于 LOCKED_STYLE_KEYS 之外，不扰动 rules_sha256）
+    src_colors = list((inventory.get("style_diffs") or {}).get("all_svg_colors") or [])
+    if src_colors and isinstance(style_cfg.get("palette"), dict):
+        merged_remap = dict(style_cfg.get("source_color_remap") or {})
+        new_remap = build_series_color_remap(src_colors, style_cfg["palette"])
+        for k, v in new_remap.items():
+            merged_remap.setdefault(k, v)
+        style_cfg["source_color_remap"] = dict(sorted(merged_remap.items()))
 
     style_cfg["case_id"] = inventory.get("case_id", style_cfg.get("case_id", "unknown-case"))
     errors = validate_style_core(style_cfg)
@@ -265,6 +298,7 @@ def validate_registry_pair(style_cfg: dict[str, Any], asset_mapping: dict[str, A
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建与校验 style_config.json 与 asset_mapping.json")
     parser.add_argument("--inventory", type=Path, help="series_inventory.json 路径")
+    parser.add_argument("--input-dir", type=Path, default=None, help="可选输入目录（用于参考图主色板提取）")
     parser.add_argument("--out-style", type=Path, help="输出 style_config.json 路径")
     parser.add_argument("--out-mapping", type=Path, help="输出 asset_mapping.json 路径")
     parser.add_argument("--override-style", type=Path, default=None, help="可选样式覆盖 JSON")
@@ -306,6 +340,7 @@ def main() -> int:
             base_style=base_style,
             override_style=override_style,
             palette_name=args.palette_name,
+            input_dir=args.input_dir,
         )
         asset_mapping = build_asset_mapping(
             inventory,

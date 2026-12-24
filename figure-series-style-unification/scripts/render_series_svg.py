@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 import math
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -18,14 +21,32 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from series_common import (  # noqa: E402
+    NUM_RE,
+    RASTER_EMBED_EXTENSIONS,
+    SHAPE_TAGS,
+    build_series_color_remap,
     detect_renderers,
     inspect_png_header,
+    normalize_color,
+    parse_svg_metrics,
     read_json,
     read_text_safe,
     utc_now_iso,
     write_json,
     write_text,
 )
+from series_visuals import render_svg_to_png_matplotlib  # noqa: E402
+
+SVG_NS = "http://www.w3.org/2000/svg"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+ET.register_namespace("", SVG_NS)
+ET.register_namespace("xlink", XLINK_NS)
+CSS_COLOR_RE = re.compile(r"(#[0-9a-fA-F]{3,8}\b|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*[\d.]+)?\s*\))")
+CSS_DECL_COLOR_RE = re.compile(r"(\b(?:fill|stroke|stop-color)\s*:\s*)([^;}\n]+)", re.IGNORECASE)
+CSS_DECL_FONT_RE = re.compile(r"(\bfont-family\s*:\s*)([^;}\n]+)", re.IGNORECASE)
+CSS_DECL_FS_RE = re.compile(r"(\bfont-size\s*:\s*)([^;}\n]+)", re.IGNORECASE)
+CSS_DECL_SW_RE = re.compile(r"(\bstroke-width\s*:\s*)([^;}\n]+)", re.IGNORECASE)
+CSS_MARKER_REF_RE = re.compile(r"url\(\s*#[^)]+\s*\)", re.IGNORECASE)
 
 
 def _display_text_width(text: str, font_size: float) -> float:
@@ -109,31 +130,322 @@ def _icon_svg(shape: str, cx: float, cy: float, r: float, stroke_color: str, str
     )
 
 
-def _try_inline_svg_asset(asset_path: Path, cx: float, cy: float, size: float) -> str | None:
-    """安全复用外部纯文本 SVG 素材（剥离 script/外链并居中缩放）。"""
+def _safe_id(raw: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw)).strip("_") or "asset"
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _parse_style_dict(style_str: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not style_str:
+        return out
+    for part in style_str.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _snap_numeric(val: float, allowed: list[float], min_floor: float | None = None) -> float:
+    if min_floor is not None:
+        val = max(val, min_floor)
+    if not allowed:
+        return round(val, 2)
+    return min(allowed, key=lambda cand: abs(cand - val))
+
+
+def _serialize_clean_svg_element(elem: ET.Element) -> str:
+    """无命名空间前缀序列化 SVG 节点，防止 ns0: 污染输出。"""
+    def _clean(node: ET.Element) -> ET.Element:
+        tag = _strip_ns(node.tag)
+        new_el = ET.Element(tag)
+        for ak, av in node.attrib.items():
+            if ak.lower().startswith("on"):
+                continue  # 剥离事件处理器
+            if ak.startswith("{"):
+                ns, local = ak[1:].split("}", 1)
+                if ns == XLINK_NS and local == "href":
+                    new_el.set("href", av)
+                continue
+            if ak.lower().startswith("xmlns"):
+                continue
+            new_el.set(ak, av)
+        new_el.text = node.text
+        for ch in node:
+            ctag = _strip_ns(ch.tag).lower()
+            if ctag in ("script", "foreignobject", "metadata", "marker"):
+                continue
+            new_el.append(_clean(ch))
+        new_el.tail = node.tail
+        return new_el
+
+    return ET.tostring(_clean(elem), encoding="unicode")
+
+
+def _remap_css_color_value(val: str, color_remap: dict[str, str], palette: dict[str, str]) -> str:
+    s = val.strip()
+    low = s.lower()
+    if low in ("none", "transparent", "inherit", "currentcolor") or low.startswith("url("):
+        return s
+    norm = normalize_color(s)
+    if not norm:
+        return s
+    if norm in color_remap:
+        return color_remap[norm]
+    extra = build_series_color_remap([norm], palette)
+    mapped = extra.get(norm, norm)
+    color_remap[norm] = mapped
+    return mapped
+
+
+def _normalize_element_style(
+    elem: ET.Element,
+    color_remap: dict[str, str],
+    palette: dict[str, str],
+    font_stack: str,
+    allowed_font_sizes: list[float],
+    min_font_size: float,
+    allowed_strokes: list[float],
+    allowed_radii: list[float],
+    accent_hex: str,
+    is_asset_icon: bool = False,
+) -> None:
+    tag = _strip_ns(elem.tag).lower()
+    attrib = elem.attrib
+    style_d = _parse_style_dict(attrib.get("style"))
+    has_style = "style" in attrib
+
+    for cname in ("fill", "stroke", "stop-color"):
+        if cname in style_d:
+            style_d[cname] = _remap_css_color_value(style_d[cname], color_remap, palette)
+        if cname in attrib:
+            attrib[cname] = _remap_css_color_value(attrib[cname], color_remap, palette)
+
+    if "font-family" in style_d:
+        style_d["font-family"] = font_stack
+    if "font-family" in attrib or tag in ("text", "tspan"):
+        attrib["font-family"] = font_stack
+
+    if "font-size" in style_d:
+        m = NUM_RE.search(style_d["font-size"])
+        if m:
+            snapped = _snap_numeric(float(m.group(0)), allowed_font_sizes, min_floor=min_font_size)
+            style_d["font-size"] = f"{snapped:g}"
+    if "font-size" in attrib:
+        m = NUM_RE.search(attrib["font-size"])
+        if m:
+            snapped = _snap_numeric(float(m.group(0)), allowed_font_sizes, min_floor=min_font_size)
+            attrib["font-size"] = f"{snapped:g}"
+
+    if "stroke-width" in style_d:
+        m = NUM_RE.search(style_d["stroke-width"])
+        if m and float(m.group(0)) > 0:
+            snapped = _snap_numeric(allowed_strokes[0] if is_asset_icon and not allowed_strokes else float(m.group(0)), allowed_strokes)
+            style_d["stroke-width"] = f"{snapped:g}"
+    if "stroke-width" in attrib:
+        m = NUM_RE.search(attrib["stroke-width"])
+        if m and float(m.group(0)) > 0:
+            snapped = _snap_numeric(float(m.group(0)), allowed_strokes)
+            attrib["stroke-width"] = f"{snapped:g}"
+
+    if tag == "rect":
+        for rk in ("rx", "ry"):
+            if rk in attrib:
+                m = NUM_RE.search(attrib[rk])
+                if not m or float(m.group(0)) <= 0:
+                    del attrib[rk]
+                else:
+                    snapped = _snap_numeric(float(m.group(0)), allowed_radii)
+                    attrib[rk] = f"{snapped:g}"
+
+    # 统一箭头 marker 引用
+    eff_stroke = normalize_color(style_d.get("stroke") or attrib.get("stroke"))
+    target_marker = "url(#arrow-accent)" if (eff_stroke and eff_stroke == accent_hex) else "url(#arrow-edge)"
+    for mk in ("marker-end", "marker-start", "marker-mid"):
+        if mk in style_d and CSS_MARKER_REF_RE.search(style_d[mk]):
+            style_d[mk] = target_marker
+        if mk in attrib and CSS_MARKER_REF_RE.search(attrib[mk]):
+            attrib[mk] = target_marker
+
+    if has_style and style_d:
+        attrib["style"] = "; ".join(f"{k}: {v}" for k, v in style_d.items())
+
+
+def _normalize_css_block(
+    css_text: str,
+    color_remap: dict[str, str],
+    palette: dict[str, str],
+    font_stack: str,
+    allowed_font_sizes: list[float],
+    min_font_size: float,
+    allowed_strokes: list[float],
+) -> str:
+    txt = CSS_DECL_COLOR_RE.sub(lambda m: m.group(1) + _remap_css_color_value(m.group(2), color_remap, palette), css_text)
+    txt = CSS_DECL_FONT_RE.sub(lambda m: m.group(1) + font_stack, txt)
+    def _fs_sub(m: re.Match[str]) -> str:
+        nm = NUM_RE.search(m.group(2))
+        if not nm:
+            return m.group(0)
+        return m.group(1) + f"{_snap_numeric(float(nm.group(0)), allowed_font_sizes, min_floor=min_font_size):g}px"
+    def _sw_sub(m: re.Match[str]) -> str:
+        nm = NUM_RE.search(m.group(2))
+        if not nm or float(nm.group(0)) <= 0:
+            return m.group(0)
+        return m.group(1) + f"{_snap_numeric(float(nm.group(0)), allowed_strokes):g}"
+    txt = CSS_DECL_FS_RE.sub(_fs_sub, txt)
+    txt = CSS_DECL_SW_RE.sub(_sw_sub, txt)
+    return txt
+
+
+def _try_inline_svg_asset(
+    asset_path: Path,
+    cx: float,
+    cy: float,
+    size: float,
+    asset_id: str,
+    seq: int,
+    style_cfg: dict[str, Any],
+    color_remap: dict[str, str],
+) -> str | None:
+    """安全复用外部纯文本 SVG 素材（剥离 script/外链，清洗为锁定色板/描边后内联）。"""
     if not asset_path.is_file() or asset_path.suffix.lower() != ".svg":
         return None
     try:
         raw, _ = read_text_safe(asset_path)
         root = ET.fromstring(raw)
-        vb = root.attrib.get("viewBox") or "0 0 24 24"
-        parts = [float(x) for x in vb.replace(",", " ").split()]
+        vb = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+        if vb:
+            parts = [float(x) for x in NUM_RE.findall(vb)]
+        else:
+            aw = float(NUM_RE.search(root.attrib.get("width", "24")).group(0)) if NUM_RE.search(root.attrib.get("width", "")) else 24.0
+            ah = float(NUM_RE.search(root.attrib.get("height", "24")).group(0)) if NUM_RE.search(root.attrib.get("height", "")) else 24.0
+            parts = [0.0, 0.0, aw, ah]
         if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
             parts = [0.0, 0.0, 24.0, 24.0]
+
+        palette = style_cfg["palette"]
+        typo = style_cfg["typography"]
+        font_stack = typo["font_stack"]
+        allowed_fs = sorted({round(float(v), 2) for v in typo["font_sizes"].values()})
+        min_fs = float(typo.get("min_font_size", 9))
+        allowed_sw = sorted({round(float(v), 2) for v in style_cfg["strokes"].values()})
+        allowed_rx = sorted({round(float(v), 2) for v in style_cfg["corner_radius"].values()})
+        accent_hex = normalize_color(palette.get("accent")) or "#d55e00"
+
+        # 预先补充该素材中的全部颜色到映射表
+        local_colors = [normalize_color(m) for m in CSS_COLOR_RE.findall(raw)]
+        local_colors_clean = [c for c in local_colors if c]
+        if local_colors_clean:
+            for k, v in build_series_color_remap(local_colors_clean, palette).items():
+                color_remap.setdefault(k, v)
+
+        inner_parts: list[str] = []
+        has_primitive = False
+        for child in root:
+            ctag = _strip_ns(child.tag).lower()
+            if ctag in ("script", "foreignobject", "metadata", "title", "desc"):
+                continue
+            if ctag == "image":
+                href = child.attrib.get("href") or child.attrib.get(f"{{{XLINK_NS}}}href") or ""
+                if not href.startswith("data:image/"):
+                    continue
+            if ctag == "style" and child.text:
+                child.text = _normalize_css_block(child.text, color_remap, palette, font_stack, allowed_fs, min_fs, allowed_sw)
+            for node in child.iter():
+                ntag = _strip_ns(node.tag).lower()
+                if ntag in SHAPE_TAGS:
+                    has_primitive = True
+                if ntag in ("script", "foreignobject", "metadata"):
+                    continue
+                _normalize_element_style(node, color_remap, palette, font_stack, allowed_fs, min_fs, allowed_sw, allowed_rx, accent_hex, is_asset_icon=True)
+            inner_parts.append(_serialize_clean_svg_element(child))
+
+        if not inner_parts or not has_primitive:
+            return None
         scale = min(size / parts[2], size / parts[3])
         tx = cx - (parts[0] + parts[2] / 2.0) * scale
         ty = cy - (parts[1] + parts[3] / 2.0) * scale
-        inner_parts: list[str] = []
-        for child in root:
-            tag = child.tag.split("}", 1)[-1].lower()
-            if tag in ("script", "foreignobject", "image"):
-                continue
-            inner_parts.append(ET.tostring(child, encoding="unicode"))
-        if not inner_parts:
-            return None
-        return f'<g transform="translate({tx:.1f},{ty:.1f}) scale({scale:.4f})">{"".join(inner_parts)}</g>'
+        safe_aid = _safe_id(asset_id)
+        return (
+            f'<g id="asset_{safe_aid}_{seq}" data-asset-id="{escape(asset_id)}" data-asset-embedded="svg" '
+            f'transform="translate({tx:.1f},{ty:.1f}) scale({scale:.4f})">{"".join(inner_parts)}</g>'
+        )
     except Exception:  # noqa: BLE001
         return None
+
+
+def _raster_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(ext, "image/png")
+
+
+def _try_inline_raster_asset(asset_path: Path, cx: float, cy: float, size: float, asset_id: str, seq: int) -> str | None:
+    """将 PNG/JPG/WebP 素材以等比 data URI 内联为 SVG <image>（拒绝超大文件 > 5MB）。"""
+    if not asset_path.is_file() or asset_path.suffix.lower() not in RASTER_EMBED_EXTENSIONS:
+        return None
+    try:
+        if asset_path.stat().st_size > 5 * 1024 * 1024:
+            return None
+        b64 = base64.b64encode(asset_path.read_bytes()).decode("ascii")
+        mime = _raster_mime(asset_path)
+        x = cx - size / 2.0
+        y = cy - size / 2.0
+        safe_aid = _safe_id(asset_id)
+        return (
+            f'<image id="asset_{safe_aid}_{seq}" data-asset-id="{escape(asset_id)}" '
+            f'data-asset-embedded="raster_data_uri" x="{x:.1f}" y="{y:.1f}" '
+            f'width="{size:.1f}" height="{size:.1f}" preserveAspectRatio="xMidYMid meet" '
+            f'href="data:{mime};base64,{b64}"/>'
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _embed_asset_markup(
+    ainfo: dict[str, Any],
+    asset_id: str,
+    input_dir: Path | None,
+    cx: float,
+    cy: float,
+    icon_r: float,
+    node_stroke: str,
+    strokes: dict[str, Any],
+    pal: dict[str, str],
+    style_cfg: dict[str, Any],
+    color_remap: dict[str, str],
+    inline_assets: bool,
+    seq: int,
+    warnings: list[str] | None = None,
+) -> str:
+    icon_shape = str(ainfo.get("icon_shape") or "rounded_rect")
+    rel_p = str(ainfo.get("path") or "").strip()
+    if inline_assets and input_dir and rel_p:
+        full_p = input_dir / rel_p
+        if full_p.is_file():
+            if full_p.suffix.lower() == ".svg":
+                inlined = _try_inline_svg_asset(full_p, cx, cy, icon_r * 2.0, asset_id, seq, style_cfg, color_remap)
+                if inlined:
+                    return inlined
+            elif full_p.suffix.lower() in RASTER_EMBED_EXTENSIONS:
+                inlined_r = _try_inline_raster_asset(full_p, cx, cy, icon_r * 2.0, asset_id, seq)
+                if inlined_r:
+                    return inlined_r
+        if warnings is not None:
+            warnings.append(f"素材文件缺失或不可内联，已诚实回退统一符号: asset_id={asset_id} path={rel_p}")
+        return (
+            f'<g id="asset_{_safe_id(asset_id)}_missing_{seq}" data-asset-id="{escape(asset_id)}" '
+            f'data-asset-embedded="fallback_missing">'
+            f'{_icon_svg(icon_shape, cx, cy, icon_r, node_stroke, strokes["icon"], pal["surface"])}</g>'
+        )
+    return _icon_svg(icon_shape, cx, cy, icon_r, node_stroke, strokes["icon"], pal["surface"])
 
 
 def _compute_node_layout(fig: dict[str, Any], style_cfg: dict[str, Any]) -> dict[str, dict[str, float]]:
@@ -210,7 +522,8 @@ def render_figure_svg(
     style_cfg: dict[str, Any],
     asset_mapping: dict[str, Any],
     input_dir: Path | None = None,
-    use_inline_svg_assets: bool = False,
+    use_inline_svg_assets: bool = True,
+    warnings_out: list[str] | None = None,
 ) -> str:
     pal = style_cfg["palette"]
     typo = style_cfg["typography"]
@@ -220,6 +533,7 @@ def render_figure_svg(
     arrow = style_cfg["arrow"]
     margin = float(style_cfg["canvas_rules"]["margin"])
     font_stack = typo["font_stack"]
+    color_remap = dict(style_cfg.get("source_color_remap") or {})
 
     w = int(fig.get("width", style_cfg["canvas_rules"]["default_width"]))
     h = int(fig.get("height", style_cfg["canvas_rules"]["default_height"]))
@@ -238,7 +552,8 @@ def render_figure_svg(
             f'data-figure-id="{escape(fig["figure_id"])}" '
             f'data-orientation="{escape(orient)}" '
             f'data-rules-sha256="{escape(rules_hash)}" '
-            f'data-operation-mode="{escape(op_mode)}">'
+            f'data-operation-mode="{escape(op_mode)}" '
+            f'data-rewrite-mode="synthesized">'
         ),
         "<defs>",
         (
@@ -320,6 +635,7 @@ def render_figure_svg(
 
     # 节点层
     used_legend_items: dict[str, tuple[str, str, str]] = {}
+    embed_seq = 0
     for node in fig.get("nodes", []):
         pos = positions.get(node["id"])
         if not pos:
@@ -347,14 +663,26 @@ def render_figure_svg(
             f'rx="{radius["badge"]}" fill="{node_stroke}"/>'
         )
 
-        # 复用素材 SVG（仅显式开启且安全）或使用统一矢量图标符号
-        inlined = None
-        if use_inline_svg_assets and input_dir and ainfo.get("path"):
-            inlined = _try_inline_svg_asset(input_dir / ainfo["path"], icon_cx, icon_cy, icon_r * 2.0)
-        if inlined:
-            parts.append(inlined)
-        else:
-            parts.append(_icon_svg(icon_shape, icon_cx, icon_cy, icon_r, node_stroke, strokes["icon"], pal["surface"]))
+        # 默认开启真实素材内联/嵌入（SVG 清洗重着色，位图等比 data URI；无文件纯符号画矢量图标；缺失文件诚实标记）
+        embed_seq += 1
+        parts.append(
+            _embed_asset_markup(
+                ainfo=ainfo,
+                asset_id=aid,
+                input_dir=input_dir,
+                cx=icon_cx,
+                cy=icon_cy,
+                icon_r=icon_r,
+                node_stroke=node_stroke,
+                strokes=strokes,
+                pal=pal,
+                style_cfg=style_cfg,
+                color_remap=color_remap,
+                inline_assets=use_inline_svg_assets,
+                seq=embed_seq,
+                warnings=warnings_out,
+            )
+        )
 
         text_x = pos["x"] + 50.0
         label_str = str(node.get("label", ""))
@@ -416,7 +744,290 @@ def render_figure_svg(
     return "\n".join(parts)
 
 
-def _export_png_optional(svg_path: Path, png_path: Path, renderers: dict[str, Any], dpi: int = 300) -> tuple[bool, str]:
+def normalize_existing_svg(
+    source_svg_path: Path,
+    source_rel: str,
+    fig: dict[str, Any],
+    style_cfg: dict[str, Any],
+    asset_mapping: dict[str, Any],
+    input_dir: Path | None = None,
+    inline_assets: bool = True,
+    warnings_out: list[str] | None = None,
+) -> str:
+    """直接归一化重写既有 SVG 图稿：统一配色/字体/字号阶梯/描边/圆角/箭头/画布边距，并真实内联素材，零篡改原 <text> 与节点数。"""
+    src_metrics = parse_svg_metrics(source_svg_path)
+    raw, _ = read_text_safe(source_svg_path)
+    root = ET.fromstring(raw)
+
+    pal = style_cfg["palette"]
+    typo = style_cfg["typography"]
+    fs = typo["font_sizes"]
+    strokes = style_cfg["strokes"]
+    radius = style_cfg["corner_radius"]
+    arrow = style_cfg["arrow"]
+    margin = float(style_cfg["canvas_rules"]["margin"])
+    font_stack = typo["font_stack"]
+    allowed_fs = sorted({round(float(v), 2) for v in fs.values()})
+    min_fs = float(typo.get("min_font_size", 9))
+    allowed_sw = sorted({round(float(v), 2) for v in strokes.values()})
+    allowed_rx = sorted({round(float(v), 2) for v in radius.values()})
+    accent_hex = normalize_color(pal.get("accent")) or "#d55e00"
+
+    # 全局确定性颜色映射表（合并当前图稿颜色）
+    color_remap = dict(style_cfg.get("source_color_remap") or {})
+    if src_metrics.get("colors"):
+        for k, v in build_series_color_remap(src_metrics["colors"], pal).items():
+            color_remap.setdefault(k, v)
+
+    # 解析原画布几何，保持原图朝向（严禁翻转横纵方向）
+    vb = src_metrics.get("viewBox")
+    if vb and vb[2] > 0 and vb[3] > 0:
+        vx0, vy0, vw, vh = vb
+    else:
+        vx0, vy0 = 0.0, 0.0
+        vw = float(src_metrics.get("width") or fig.get("width") or 1200.0)
+        vh = float(src_metrics.get("height") or fig.get("height") or 680.0)
+
+    orient = str(src_metrics.get("orientation") or fig.get("orientation") or "landscape")
+    if orient == "unknown":
+        orient = "landscape"
+
+    # 目标画布尺寸与边距留白（若需要内联底部素材条，则预留 58px 高度）
+    assets = asset_mapping.get("assets", {})
+    req_asset_ids: list[str] = []
+    for aid in (fig.get("required_assets") or []):
+        if aid and aid not in req_asset_ids:
+            req_asset_ids.append(str(aid))
+    for n in (fig.get("nodes") or []):
+        aid = str(n.get("asset_id") or "")
+        if aid and aid not in req_asset_ids:
+            req_asset_ids.append(aid)
+    for aid in sorted((src_metrics.get("assets_used") or {}).keys()):
+        if aid not in req_asset_ids:
+            req_asset_ids.append(aid)
+
+    strip_needed = bool(inline_assets and any(assets.get(aid, {}).get("path") for aid in req_asset_ids))
+    strip_h = 56.0 if strip_needed else 0.0
+    out_w = int(round(max(vw + margin * 2.0, float(fig.get("width") or vw))))
+    out_h = int(round(max(vh + margin * 2.0 + strip_h, float(fig.get("height") or vh))))
+    # 确保未翻转原朝向
+    if orient == "landscape" and out_w < out_h:
+        out_w = int(round(out_h * (vw / max(1.0, vh))))
+    elif orient == "portrait" and out_h < out_w:
+        out_h = int(round(out_w * (vh / max(1.0, vw))))
+
+    inner_w = max(1.0, out_w - margin * 2.0)
+    inner_h = max(1.0, out_h - margin * 2.0 - strip_h - 18.0)
+    scale = min(inner_w / max(1.0, vw), inner_h / max(1.0, vh))
+    tx = margin + (inner_w - vw * scale) / 2.0 - vx0 * scale
+    ty = margin + (inner_h - vh * scale) / 2.0 - vy0 * scale
+
+    # 递归重写子节点：保留原始 <text>、data-node-id、data-edge-id、data-asset-id
+    kept_defs_children: list[str] = []
+    body_parts: list[str] = []
+    embedded_done: set[str] = set()
+    embed_seq = 0
+
+    def _process_tree(elem: ET.Element, in_defs: bool = False) -> None:
+        nonlocal embed_seq
+        tag = _strip_ns(elem.tag).lower()
+        if tag in ("script", "foreignobject", "metadata"):
+            return
+        if tag == "marker":
+            return  # 旧箭头统一替换为标准 arrow-edge / arrow-accent
+        if tag == "style" and elem.text:
+            elem.text = _normalize_css_block(elem.text, color_remap, pal, font_stack, allowed_fs, min_fs, allowed_sw)
+            if in_defs:
+                kept_defs_children.append(_serialize_clean_svg_element(elem))
+            else:
+                body_parts.append(_serialize_clean_svg_element(elem))
+            return
+        if tag == "defs":
+            for dc in elem:
+                _process_tree(dc, in_defs=True)
+            return
+
+        for node in elem.iter():
+            ntag = _strip_ns(node.tag).lower()
+            if ntag in ("script", "foreignobject", "metadata", "marker"):
+                continue
+            if ntag == "style" and node.text:
+                node.text = _normalize_css_block(node.text, color_remap, pal, font_stack, allowed_fs, min_fs, allowed_sw)
+                continue
+            _normalize_element_style(node, color_remap, pal, font_stack, allowed_fs, min_fs, allowed_sw, allowed_rx, accent_hex)
+
+            # 内联局部 <image href="relative.png">
+            if ntag == "image" and inline_assets and input_dir:
+                href = node.attrib.get("href") or node.attrib.get(f"{{{XLINK_NS}}}href") or ""
+                if href and not href.startswith("data:image/") and not href.startswith(("http://", "https://")):
+                    cand = (source_svg_path.parent / href) if not (input_dir / href).is_file() else (input_dir / href)
+                    if cand.is_file() and cand.suffix.lower() in RASTER_EMBED_EXTENSIONS and cand.stat().st_size <= 5 * 1024 * 1024:
+                        b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
+                        node.set("href", f"data:{_raster_mime(cand)};base64,{b64}")
+                        node.set("data-asset-embedded", "raster_data_uri")
+                        if f"{{{XLINK_NS}}}href" in node.attrib:
+                            del node.attrib[f"{{{XLINK_NS}}}href"]
+                        if node.attrib.get("data-asset-id"):
+                            embedded_done.add(node.attrib["data-asset-id"])
+
+            # 若现有节点组带 data-asset-id 且本地素材存在，内联到节点内（放在左下/左上小角标位置不覆盖文字）
+            aid = node.attrib.get("data-asset-id", "")
+            if inline_assets and ntag == "g" and aid and aid in assets and assets[aid].get("path") and not node.attrib.get("data-asset-embedded"):
+                # 仅在没有子元素已标记 embedded 时追加
+                has_emb = any(sub.attrib.get("data-asset-embedded") for sub in node.iter())
+                if not has_emb:
+                    rect_el = next((sub for sub in node if _strip_ns(sub.tag).lower() == "rect"), None)
+                    if rect_el is not None:
+                        rx0 = float(NUM_RE.search(rect_el.attrib.get("x", "0")).group(0)) if NUM_RE.search(rect_el.attrib.get("x", "")) else 0.0
+                        ry0 = float(NUM_RE.search(rect_el.attrib.get("y", "0")).group(0)) if NUM_RE.search(rect_el.attrib.get("y", "")) else 0.0
+                        embed_seq += 1
+                        markup = _embed_asset_markup(
+                            ainfo=assets[aid],
+                            asset_id=aid,
+                            input_dir=input_dir,
+                            cx=rx0 + 18.0,
+                            cy=ry0 + 18.0,
+                            icon_r=11.0,
+                            node_stroke=pal.get(str(assets[aid].get("color_role") or "primary"), pal["primary"]),
+                            strokes=strokes,
+                            pal=pal,
+                            style_cfg=style_cfg,
+                            color_remap=color_remap,
+                            inline_assets=True,
+                            seq=embed_seq,
+                            warnings=warnings_out,
+                        )
+                        try:
+                            emb_el = ET.fromstring(markup)
+                            node.append(emb_el)
+                            embedded_done.add(aid)
+                        except ET.ParseError:
+                            pass
+
+        if in_defs:
+            kept_defs_children.append(_serialize_clean_svg_element(elem))
+        else:
+            body_parts.append(_serialize_clean_svg_element(elem))
+
+    for ch in root:
+        _process_tree(ch, in_defs=False)
+
+    # 补充尚未内联到节点组中的真实指定素材（放在底部 forge 附加素材条，不篡改 content_shape_count 与节点数）
+    remaining_assets = [
+        aid for aid in req_asset_ids
+        if aid not in embedded_done and aid in assets and str(assets[aid].get("path") or "").strip()
+    ]
+    asset_strip_parts: list[str] = []
+    if inline_assets and remaining_assets:
+        sy = out_h - margin - 26.0
+        asset_strip_parts.append('<g id="normalized-asset-strip" data-forge-added="true">')
+        asset_strip_parts.append(
+            f'<line x1="{margin:.1f}" y1="{sy - 18:.1f}" x2="{out_w - margin:.1f}" y2="{sy - 18:.1f}" '
+            f'stroke="{pal["border"]}" stroke-width="{strokes["divider"]}"/>'
+        )
+        asset_strip_parts.append(
+            f'<text x="{margin:.1f}" y="{sy + 4:.1f}" font-family="{escape(font_stack)}" '
+            f'font-size="{fs["legend"]}" font-weight="bold" fill="{pal["text_secondary"]}">复用素材:</text>'
+        )
+        cx_cur = margin + 78.0
+        for aid in remaining_assets:
+            ainfo = assets[aid]
+            role = str(ainfo.get("color_role") or "primary")
+            ncol = pal.get(role, pal["primary"])
+            embed_seq += 1
+            asset_strip_parts.append(
+                _embed_asset_markup(
+                    ainfo=ainfo,
+                    asset_id=aid,
+                    input_dir=input_dir,
+                    cx=cx_cur + 10.0,
+                    cy=sy,
+                    icon_r=9.0,
+                    node_stroke=ncol,
+                    strokes=strokes,
+                    pal=pal,
+                    style_cfg=style_cfg,
+                    color_remap=color_remap,
+                    inline_assets=True,
+                    seq=embed_seq,
+                    warnings=warnings_out,
+                )
+            )
+            lbl = str(ainfo.get("name") or aid)
+            asset_strip_parts.append(
+                f'<text x="{cx_cur + 26:.1f}" y="{sy + 4:.1f}" font-family="{escape(font_stack)}" '
+                f'font-size="{fs["legend"]}" fill="{pal["text_primary"]}">{escape(lbl)}</text>'
+            )
+            cx_cur += _display_text_width(lbl, fs["legend"]) + 52.0
+            if cx_cur > out_w - margin - 180:
+                break
+        asset_strip_parts.append("</g>")
+
+    rules_hash = style_cfg["rules_sha256"]
+    op_mode = asset_mapping.get("operation_mode", "init")
+    out_parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{out_w}" height="{out_h}" viewBox="0 0 {out_w} {out_h}" '
+            f'data-figure-id="{escape(fig["figure_id"])}" '
+            f'data-orientation="{escape(orient)}" '
+            f'data-rules-sha256="{escape(rules_hash)}" '
+            f'data-operation-mode="{escape(op_mode)}" '
+            f'data-rewrite-mode="normalized_existing_svg" '
+            f'data-source-svg="{escape(source_rel)}">'
+        ),
+        "<defs>",
+        (
+            f'<marker id="arrow-edge" viewBox="0 0 10 10" refX="9" refY="5" '
+            f'markerWidth="{arrow["size"]}" markerHeight="{arrow["head_width"]}" orient="auto-start-reverse">'
+            f'<path d="M 0 0 L 10 5 L 0 10 z" fill="{pal["edge"]}"/></marker>'
+        ),
+        (
+            f'<marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" '
+            f'markerWidth="{arrow["size"]}" markerHeight="{arrow["head_width"]}" orient="auto-start-reverse">'
+            f'<path d="M 0 0 L 10 5 L 0 10 z" fill="{pal["accent"]}"/></marker>'
+        ),
+        *kept_defs_children,
+        "</defs>",
+        f'<rect data-forge-added="true" x="0" y="0" width="{out_w}" height="{out_h}" fill="{pal["background"]}"/>',
+        (
+            f'<rect data-forge-added="true" x="{margin / 2:.1f}" y="{margin / 2:.1f}" '
+            f'width="{out_w - margin:.1f}" height="{out_h - margin:.1f}" '
+            f'rx="{radius["panel"]}" fill="{pal["surface"]}" stroke="{pal["border"]}" stroke-width="{strokes["frame"]}"/>'
+        ),
+        f'<g id="normalized-content" transform="translate({tx:.2f},{ty:.2f}) scale({scale:.4f})">',
+        *body_parts,
+        "</g>",
+        *asset_strip_parts,
+        (
+            f'<text data-forge-added="true" x="{out_w - margin:.1f}" y="{out_h - margin / 2 - 8:.1f}" '
+            f'text-anchor="end" font-family="{escape(font_stack)}" font-size="{fs["annotation"]}" '
+            f'fill="{pal["neutral"]}">style={rules_hash[:10]} | normalized</text>'
+        ),
+        "</svg>\n",
+    ]
+    out_svg = "\n".join(out_parts)
+
+    # 重写后零篡改自校验：原始 <text> 科学标签必须完整保留
+    out_root = ET.fromstring(out_svg)
+    out_all_text = " ".join(
+        " ".join("".join(el.itertext()).split())
+        for el in out_root.iter()
+        if _strip_ns(el.tag).lower() == "text"
+    )
+    for orig_txt in src_metrics.get("texts", []):
+        if orig_txt and orig_txt not in out_all_text:
+            raise ValueError(f"归一化重写后原始文本丢失: {source_rel} -> {orig_txt!r}")
+    return out_svg
+
+
+def _export_png_optional(
+    svg_path: Path,
+    png_path: Path,
+    renderers: dict[str, Any],
+    dpi: int = 300,
+    style_cfg: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
     if renderers.get("python_cairosvg"):
         try:
             import cairosvg  # type: ignore
@@ -447,6 +1058,8 @@ def _export_png_optional(svg_path: Path, png_path: Path, renderers: dict[str, An
             return True, "inkscape"
         except Exception as exc:  # noqa: BLE001
             return False, f"inkscape_failed: {exc}"
+    if renderers.get("python_matplotlib"):
+        return render_svg_to_png_matplotlib(svg_path, png_path, style_cfg=style_cfg)
     return False, "degraded_no_svg_rasterizer"
 
 
@@ -547,10 +1160,11 @@ def main() -> int:
     parser.add_argument("--mapping", type=Path, help="asset_mapping.json")
     parser.add_argument("--out-dir", type=Path, help="输出图稿目录（如 /app/output/figures）")
     parser.add_argument("--manifest", type=Path, default=None, help="可选 render_manifest.json 输出路径")
-    parser.add_argument("--input-dir", type=Path, default=None, help="可选输入目录（仅在开启内联 SVG 素材时使用）")
-    parser.add_argument("--inline-svg-assets", action="store_true", help="尝试内联复用纯文本 SVG 素材")
+    parser.add_argument("--input-dir", type=Path, default=None, help="输入目录（用于默认内联素材与归一化读取已有 SVG）")
+    parser.add_argument("--inline-svg-assets", action="store_true", help="显式开启真实素材内联（v2 已默认开启，保留兼容）")
+    parser.add_argument("--no-inline-assets", action="store_true", help="禁用真实素材内联，仅绘制统一矢量符号")
     parser.add_argument("--target", action="append", default=[], help="仅渲染指定 figure_id")
-    parser.add_argument("--try-png", action="store_true", help="若有 cairosvg/rsvg-convert/inkscape 则尝试导出 PNG 预览")
+    parser.add_argument("--try-png", action="store_true", help="若有 cairosvg/rsvg-convert/inkscape/matplotlib 则导出 PNG 预览")
     parser.add_argument("--audit-images", nargs="+", type=Path, default=None, help="对给定 PNG/JPG 位图列表做一致性审计")
     parser.add_argument("--out-audit", type=Path, default=None, help="位图审计 JSON 输出路径")
     args = parser.parse_args()
@@ -575,6 +1189,7 @@ def main() -> int:
     renderers = detect_renderers()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     targets = set(args.target or [])
+    inline_assets = not args.no_inline_assets
 
     rendered: list[dict[str, Any]] = []
     degradations: list[str] = []
@@ -588,17 +1203,38 @@ def main() -> int:
         if not svg_name.lower().endswith(".svg"):
             svg_name = f"{Path(svg_name).stem}.svg"
         svg_path = args.out_dir / svg_name
-        svg_text = render_figure_svg(
-            fig,
-            style_cfg,
-            asset_mapping,
-            input_dir=args.input_dir,
-            use_inline_svg_assets=args.inline_svg_assets,
-        )
+        src_rel = str(fig.get("source_file") or "").strip()
+        src_path = (args.input_dir / src_rel) if (args.input_dir and src_rel) else None
+        asset_warns: list[str] = []
+        rewrite_mode = "synthesized"
+        if src_path is not None and src_path.is_file() and src_path.suffix.lower() == ".svg":
+            svg_text = normalize_existing_svg(
+                src_path,
+                src_rel,
+                fig,
+                style_cfg,
+                asset_mapping,
+                input_dir=args.input_dir,
+                inline_assets=inline_assets,
+                warnings_out=asset_warns,
+            )
+            rewrite_mode = "normalized_existing_svg"
+        else:
+            svg_text = render_figure_svg(
+                fig,
+                style_cfg,
+                asset_mapping,
+                input_dir=args.input_dir,
+                use_inline_svg_assets=inline_assets,
+                warnings_out=asset_warns,
+            )
+        degradations.extend(f"{fid}: {w}" for w in asset_warns)
         write_text(svg_path, svg_text)
         rec: dict[str, Any] = {
             "figure_id": fid,
             "svg_file": svg_name,
+            "rewrite_mode": rewrite_mode,
+            "source_file": src_rel or None,
             "size_bytes": svg_path.stat().st_size,
             "png_file": None,
             "png_backend": None,
@@ -610,13 +1246,16 @@ def main() -> int:
                 png_path,
                 renderers,
                 dpi=int(style_cfg["canvas_rules"].get("preferred_dpi", 300)),
+                style_cfg=style_cfg,
             )
             rec["png_backend"] = backend
             if ok:
                 rec["png_file"] = png_path.name
                 png_paths.append(png_path)
+                if backend.startswith("matplotlib"):
+                    degradations.append(f"{fid}: PNG 预览由 matplotlib 兜底渲染 ({backend})，并非原生 cairosvg/rsvg-convert/inkscape 栅格化。")
             else:
-                degradations.append(f"{fid}: 未导出 PNG 预览 ({backend})；请在支持 cairosvg/rsvg-convert/inkscape 的环境执行栅格化，或使用生图模型按 prompts_pack.md 生成位图。")
+                degradations.append(f"{fid}: 未导出 PNG 预览 ({backend})；请在支持 cairosvg/rsvg-convert/inkscape/matplotlib 的环境执行栅格化，或使用生图模型按 prompts_pack.md 生成位图。")
         rendered.append(rec)
 
     manifest: dict[str, Any] = {

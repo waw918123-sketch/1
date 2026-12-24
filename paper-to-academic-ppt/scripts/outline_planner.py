@@ -100,11 +100,122 @@ def _find_sections_by_role(sections: list[dict[str, Any]], roles: tuple[str, ...
     return [s for s in sections if s.get("role") in roles]
 
 
+# 从锚点语境识别简洁指标标签（绝不捏造未知标签）
+_METRIC_LABEL_RULES: tuple[tuple[str, str, str], ...] = (
+    (r"p\s*[<>≤≥=]", "显著性", "Significance"),
+    (r"r[²2]\s*=", "拟合度 R²", "R² Fit"),
+    (r"accuracy|准确率|精度", "准确率", "Accuracy"),
+    (r"f1[\-\s]*score|\bf1\b", "F1 分数", "F1 Score"),
+    (r"auc|roc", "AUC", "AUC"),
+    (r"rmse", "RMSE", "RMSE"),
+    (r"mae", "MAE", "MAE"),
+    (r"latency|推理延迟|延迟|耗时", "延迟", "Latency"),
+    (r"throughput|吞吐", "吞吐量", "Throughput"),
+    (r"speedup|加速", "加速比", "Speedup"),
+    (r"precision|精确率", "精确率", "Precision"),
+    (r"recall|召回率", "召回率", "Recall"),
+    (r"error|误差", "误差", "Error"),
+    (r"loss|损失", "损失", "Loss"),
+)
+
+
+def _infer_kpi_label(num_raw: str, quote_anchor: str, lang: str) -> str:
+    combined = f"{num_raw} {quote_anchor}".lower()
+    # 先对自身是 p<... / R²=... 的表达式直接定名
+    if re.search(r"p\s*[<>≤≥=]", num_raw, re.I):
+        return "显著性" if lang == "zh" else "Significance"
+    if re.search(r"r[²2]\s*=", num_raw, re.I):
+        return "拟合度" if lang == "zh" else "Goodness of Fit"
+    # 其余在数值附近窗口 ±36 字符内匹配指标名，避免误配同句其它指标
+    pos = quote_anchor.lower().find(num_raw.lower())
+    window = quote_anchor[max(0, pos - 36):pos + len(num_raw) + 20] if pos >= 0 else quote_anchor
+    w_low = window.lower()
+    for pat, zh_lbl, en_lbl in _METRIC_LABEL_RULES:
+        if re.search(pat, w_low, re.I):
+            return zh_lbl if lang == "zh" else en_lbl
+    return ""
+
+
+def _build_kpi_cards(
+    matched_nums: list[str],
+    all_anchors: list[dict[str, Any]],
+    lang: str,
+    max_cards: int = 4,
+) -> list[dict[str, str]]:
+    """从经核验的数值锚点中提炼最多 4 张 KPI 数值卡片（值严格逐字保真）。"""
+    anchor_map = {a["raw"]: a for a in all_anchors}
+    cards: list[dict[str, str]] = []
+    seen_labels: set[str] = set()
+    for raw_n in matched_nums:
+        # 跳过纯 ± 误差或纯温度等非主指标
+        if re.search(r"°c|℃|^[-+−]?\d+k$", raw_n, re.I):
+            continue
+        anc = anchor_map.get(raw_n) or {}
+        lbl = _infer_kpi_label(raw_n, anc.get("quote_anchor", ""), lang)
+        if not lbl or lbl in seen_labels:
+            continue
+        seen_labels.add(lbl)
+        cards.append({"value": raw_n, "label": lbl})
+        if len(cards) >= max_cards:
+            break
+    return cards if len(cards) >= 2 else []
+
+
+def _build_pipeline_steps(sents: list[str], lang: str, max_steps: int = 4) -> list[dict[str, str]]:
+    """从方法段落提炼 2–4 个方法阶段流程卡片（不虚构步骤）。"""
+    steps: list[dict[str, str]] = []
+    for raw in sents:
+        c = _clean_sentence(raw)
+        if len(c) < 16:
+            continue
+        if re.match(r"^(?:fig(?:ure)?|table|eq(?:uation)?|图|表|公式)\s*\.?\s*\(?[\divx]+\)?", c, re.I):
+            continue
+        parts = re.split(r"[:：]", c, maxsplit=1)
+        if len(parts) == 2 and 3 <= len(parts[0]) <= 26:
+            st_title, st_desc = parts[0].strip(), parts[1].strip()
+        else:
+            words = c.split()
+            if lang == "en" and len(words) >= 4:
+                st_title = " ".join(words[:3]).rstrip(",;.")
+                st_desc = c
+            else:
+                st_title = c[:10].rstrip("，；、 ")
+                st_desc = c
+        st_title, _ = truncate_smart(st_title, 14 if lang == "zh" else 24)
+        st_desc, _ = truncate_smart(st_desc, 26 if lang == "zh" else 56)
+        steps.append({"step": f"{len(steps) + 1:02d}", "title": st_title, "desc": st_desc})
+        if len(steps) >= max_steps:
+            break
+    return steps if len(steps) >= 2 else []
+
+
+def _format_table_for_slide(raw_table: dict[str, Any] | None) -> dict[str, Any] | None:
+    """将提取的真实管道表格裁剪为适合 PPT 三线表呈现的紧凑尺寸。"""
+    if not raw_table:
+        return None
+    headers = [re.sub(r"\*{1,2}|`", "", str(h)).strip() for h in raw_table.get("headers", [])]
+    rows = [
+        [re.sub(r"\*{1,2}|`", "", str(cell)).strip() for cell in r]
+        for r in raw_table.get("rows", [])
+    ]
+    if len(headers) < 2 or not rows:
+        return None
+    # 控制可读性：最多 5 列、6 行数据
+    headers = headers[:5]
+    rows = [r[:5] for r in rows[:6]]
+    return {
+        "headers": headers,
+        "rows": rows,
+        "caption": re.sub(r"\*{1,2}|`", "", str(raw_table.get("caption", ""))).strip(),
+    }
+
+
 def _pick_bullets(
     sentences: list[str],
     max_items: int,
     lang: str,
     prefer_numbers: bool = True,
+    skip_pipe_rows: bool = False,
 ) -> tuple[list[str], list[str]]:
     """挑选最多 max_items 条高信息密度要点，并返回 (精炼要点列表, 剩余备用句列表供演讲备注使用)。"""
     max_len = 46 if lang == "zh" else 108
@@ -113,6 +224,8 @@ def _pick_bullets(
     for idx, raw in enumerate(sentences):
         c = _clean_sentence(raw)
         if len(c) < 10 or re.match(r"^[|\s:\-]+$", c):
+            continue
+        if skip_pipe_rows and c.count(" | ") >= 2:
             continue
         # 跳过纯图注重复行（保留在 visual 区域）
         if re.match(r"^(?:fig(?:ure)?|table|图|表)\s*\.?\s*\d+\s*[:：.]", c, re.I) and len(c) > 40:
@@ -281,9 +394,11 @@ def plan_deck(
     lang = lang_override if lang_override in ("zh", "en") else (paper.get("language") or "zh")
     sections: list[dict[str, Any]] = paper.get("sections", [])
     fig_tabs: list[dict[str, Any]] = paper.get("figures_tables", [])
+    raw_tables: list[dict[str, Any]] = paper.get("tables", [])
     anchors: list[dict[str, Any]] = paper.get("number_anchors", [])
     limitations: list[dict[str, Any]] = paper.get("limitations", [])
     images: list[dict[str, Any]] = digest.get("images", [])
+    used_table_indices: set[int] = set()
     primary_source = digest.get("source_files", ["paper"])[0] if digest.get("source_files") else "paper"
     for sf in digest.get("source_files", []):
         if sf.lower().endswith((".pdf", ".md", ".txt", ".tex")):
@@ -321,7 +436,29 @@ def plan_deck(
         max_bullets: int = 4,
     ) -> None:
         title, title_trunc = _make_action_title(role, title_src, fallback_title, lang)
-        bullets, extra_ctx = _pick_bullets(sents, max_items=max_bullets, lang=lang, prefer_numbers=prefer_numbers)
+
+        # 为结果/对比页优先匹配真实 Markdown 三线对比表（仅用原文已有表格）
+        slide_table = None
+        if role in ("result", "comparison") and raw_tables:
+            for tidx, rt in enumerate(raw_tables):
+                if tidx in used_table_indices:
+                    continue
+                if visual and visual.get("visual_type") == "table":
+                    slide_table = _format_table_for_slide(rt)
+                    used_table_indices.add(tidx)
+                    break
+                if not visual:
+                    slide_table = _format_table_for_slide(rt)
+                    used_table_indices.add(tidx)
+                    break
+
+        bullets, extra_ctx = _pick_bullets(
+            sents,
+            max_items=(3 if slide_table else max_bullets),
+            lang=lang,
+            prefer_numbers=prefer_numbers,
+            skip_pipe_rows=bool(slide_table),
+        )
         if not bullets:
             bullets = [
                 ("待补充：请结合原文该节核对要点（当前自动提取文本不足）。" if lang == "zh" else "Review source section to refine key points (limited extracted text).")
@@ -340,11 +477,25 @@ def plan_deck(
         if visual and visual.get("source_file"):
             src_file = visual["source_file"]
 
-        slide_blob = title + "\n" + "\n".join(bullets)
+        table_blob = ""
+        if slide_table:
+            table_blob = " ".join(slide_table["headers"]) + " " + " ".join(
+                c for row in slide_table["rows"] for c in row
+            )
+        slide_blob = title + "\n" + "\n".join(bullets) + ("\n" + table_blob if table_blob else "")
         matched_nums = _match_anchors_for_text(
             slide_blob + ("\n" + visual.get("caption", "") if visual else ""),
             anchors,
+            limit=12,
         )
+        # KPI 卡片（仅在关键结果/实验/结论页且存在明确指标标签与原文数值时生成）
+        kpi_cards: list[dict[str, str]] = []
+        if role in ("result", "comparison", "conclusion") and not slide_table:
+            kpi_cards = _build_kpi_cards(matched_nums, anchors, lang, max_cards=(3 if visual else 4))
+        # 方法阶段流程卡片（仅在核心方法页生成）
+        pipeline_steps: list[dict[str, str]] = []
+        if role == "method" and not visual:
+            pipeline_steps = _build_pipeline_steps(sents, lang, max_steps=4)
         quote_anchor = ""
         if visual and visual.get("caption"):
             quote_anchor = visual["caption"][:160]
@@ -375,7 +526,7 @@ def plan_deck(
                 ),
             }
 
-        draft_slides.append({
+        slide_obj: dict[str, Any] = {
             "role": role,
             "role_label": ROLE_LABELS[role][0 if lang == "zh" else 1],
             "title": title,
@@ -393,7 +544,14 @@ def plan_deck(
                 "numbers": matched_nums,
             }],
             "_extra_context": extra_ctx,
-        })
+        }
+        if kpi_cards:
+            slide_obj["kpi_cards"] = kpi_cards
+        if pipeline_steps:
+            slide_obj["pipeline_steps"] = pipeline_steps
+        if slide_table:
+            slide_obj["table_data"] = slide_table
+        draft_slides.append(slide_obj)
 
     # 1. Cover 封面页
     cover_title, cover_trunc = truncate_smart(paper.get("title") or "Academic Presentation", 56 if lang == "zh" else 88)

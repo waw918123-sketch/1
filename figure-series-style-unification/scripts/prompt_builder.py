@@ -133,15 +133,23 @@ def build_prompts_pack(
             else f"Match anchor figure '{anchor_figure}' visual grammar EXACTLY (same icon stroke, font family, corner radius, arrowhead, margin grid, and palette roles)."
         )
 
+        ref_images = list(inventory.get("reference_images") or [])
+        ref_img_line = (
+            f"Reference style images to attach: {', '.join(ref_images)}."
+            if ref_images
+            else "No external reference image provided; follow locked palette and anchor figure."
+        )
         positive_prompt = "\n".join(
             [
                 f"Task: [{fig_action}] Render scientific diagram '{fid}' — Title: \"{fig.get('title', fid)}\".",
-                f"Canvas: {fig.get('width', 1200)}x{fig.get('height', 680)} px, orientation={fig.get('orientation', 'landscape')}, flow={fig.get('flow_direction', 'LR')}, white background #ffffff.",
+                f"Canvas: {fig.get('width', 1200)}x{fig.get('height', 680)} px, orientation={fig.get('orientation', 'landscape')}, flow={fig.get('flow_direction', 'LR')}, white background {style_cfg['palette'].get('background', '#ffffff')}.",
                 ref_clause,
+                ref_img_line,
                 global_style_block,
-                f"Exact nodes ({len(fig.get('nodes', []))}):\n" + ("\n".join(node_lines) if node_lines else "(none declared)"),
-                f"Exact directed edges ({len(fig.get('edges', []))}):\n" + ("\n".join(edge_lines) if edge_lines else "(none declared)"),
+                f"Exact nodes ({len(fig.get('nodes', []))}):\n" + ("\n".join(node_lines) if node_lines else "(see source_file structure verbatim)"),
+                f"Exact directed edges ({len(fig.get('edges', []))}):\n" + ("\n".join(edge_lines) if edge_lines else "(see source_file structure verbatim)"),
                 f"Verbatim labels required (render identically, zero typo): {', '.join(repr(x) for x in exact_labels)}.",
+                "If image-generation/editing tools are available, invoke them with anchor figure + given asset references, then visually inspect every generated PNG (objects/assets/labels/palette/orientation); redraw targeted defects up to 2 rounds.",
                 "Output clean, high-contrast, publication-ready scientific diagram without decorative clutter.",
             ]
         )
@@ -169,11 +177,13 @@ def build_prompts_pack(
         )
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "generated_at": utc_now_iso(),
         "case_id": inventory.get("case_id", style_cfg.get("case_id", "unknown-case")),
         "operation_mode": mode,
         "rules_sha256": style_cfg["rules_sha256"],
+        "palette_source": style_cfg.get("palette_source", "default_okabe_ito_scientific"),
+        "reference_images": list(inventory.get("reference_images") or []),
         "anchor_figure": anchor_figure,
         "global_style_block": global_style_block,
         "prompt_count": len(prompts),

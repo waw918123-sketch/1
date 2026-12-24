@@ -20,11 +20,13 @@ from template_common import (  # noqa: E402
     REL_TYPE_MASTER,
     REL_TYPE_NOTES_MASTER,
     REL_TYPE_THEME,
+    apply_clr_map_override,
     check_font_availability,
     discover_installed_fonts,
     extract_bg_hex,
     extract_placeholder_meta,
     extract_shape_def_style,
+    get_xfrm_bbox,
     init_result_skeleton,
     list_slides_in_order,
     parse_clr_map,
@@ -33,6 +35,7 @@ from template_common import (  # noqa: E402
     parse_theme_info,
     probe_environment,
     read_xml_part,
+    select_font_pair,
     sha256_bytes,
     sha256_file,
     write_json,
@@ -68,6 +71,47 @@ def _match_master_ph(
             if m.get("ph_type") in ("ctrTitle", "title"):
                 return m
     return None
+
+
+def _is_full_canvas_bg(bb: Dict[str, int], cx: int, cy: int) -> bool:
+    if cx <= 0 or cy <= 0:
+        return False
+    return (bb["cx"] * bb["cy"]) >= 0.78 * (cx * cy)
+
+
+def _extract_reserved_regions(sp_tree: Optional[Any], cx: int, cy: int, scope: str) -> List[Dict[str, Any]]:
+    """提取母版或版式上的非占位符固定装饰/Logo/页眉页脚条区域（排除全屏背景底板）。"""
+    if sp_tree is None:
+        return []
+    p_ns = NS["p"]
+    regions: List[Dict[str, Any]] = []
+    for sp in sp_tree.findall(f"{{{p_ns}}}sp"):
+        meta = extract_placeholder_meta(sp)
+        if meta["is_ph"] or not meta["bbox"]:
+            continue
+        if _is_full_canvas_bg(meta["bbox"], cx, cy):
+            continue
+        regions.append(
+            {
+                "kind": f"{scope}_shape",
+                "name": meta["name"],
+                "bbox": meta["bbox"],
+                "text": meta["text"],
+            }
+        )
+    for pic in sp_tree.findall(f"{{{p_ns}}}pic"):
+        c_nv = pic.find(f"./{{{p_ns}}}nvPicPr/{{{p_ns}}}cNvPr")
+        bb = get_xfrm_bbox(pic)
+        if not bb or _is_full_canvas_bg(bb, cx, cy):
+            continue
+        regions.append(
+            {
+                "kind": f"{scope}_image_logo",
+                "name": c_nv.attrib.get("name", "") if c_nv is not None else "logo",
+                "bbox": bb,
+            }
+        )
+    return regions
 
 
 def _classify_layout_role(name: str, ltype: str, phs: List[Dict[str, Any]]) -> str:
@@ -157,14 +201,13 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
 
             # 提取母版占位符与非占位符固定保留区（Logo/横条/页脚背景）
             m_phs: List[Dict[str, Any]] = []
-            reserved_regions: List[Dict[str, Any]] = []
             sp_tree = m_root.find(f".//{{{p_ns}}}cSld/{{{p_ns}}}spTree") if m_root is not None else None
+            reserved_regions = _extract_reserved_regions(sp_tree, cx, cy, "master")
             if sp_tree is not None:
                 for sp in sp_tree.findall(f"{{{p_ns}}}sp"):
                     meta = extract_placeholder_meta(sp)
                     style = extract_shape_def_style(sp, t_colors, clr_map)
                     if meta["is_ph"]:
-                        # 用 txStyles 补齐默认字号/颜色
                         st_key = "title" if meta["ph_type"] in ("ctrTitle", "title") else ("body" if meta["ph_type"] in ("body", "obj", "subTitle") else "other")
                         base_st = tx_styles.get(st_key, {})
                         m_phs.append(
@@ -175,27 +218,6 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
                                 "bbox": meta["bbox"],
                                 "font_pt": style["font_pt"] or base_st.get("font_pt"),
                                 "color": style["color"] or base_st.get("color"),
-                            }
-                        )
-                    elif meta["bbox"]:
-                        reserved_regions.append(
-                            {
-                                "kind": "master_shape",
-                                "name": meta["name"],
-                                "bbox": meta["bbox"],
-                                "text": meta["text"],
-                            }
-                        )
-                for pic in sp_tree.findall(f"{{{p_ns}}}pic"):
-                    c_nv = pic.find(f"./{{{p_ns}}}nvPicPr/{{{p_ns}}}cNvPr")
-                    from template_common import get_xfrm_bbox
-                    bb = get_xfrm_bbox(pic)
-                    if bb:
-                        reserved_regions.append(
-                            {
-                                "kind": "master_image_logo",
-                                "name": c_nv.attrib.get("name", "") if c_nv is not None else "logo",
-                                "bbox": bb,
                             }
                         )
 
@@ -224,15 +246,17 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
                 c_sld = l_root.find(f"{{{p_ns}}}cSld")
                 l_name = c_sld.attrib.get("name", Path(l_part).stem) if c_sld is not None else Path(l_part).stem
                 l_type = l_root.attrib.get("type", "")
-                l_bg = extract_bg_hex(l_root, t_colors, clr_map) or m_bg
+                l_clr_map = apply_clr_map_override(l_root, clr_map)
+                l_bg = extract_bg_hex(l_root, t_colors, l_clr_map) or m_bg
                 l_sp_tree = l_root.find(f".//{{{p_ns}}}cSld/{{{p_ns}}}spTree")
+                l_reserved = _extract_reserved_regions(l_sp_tree, cx, cy, "layout")
                 l_phs: List[Dict[str, Any]] = []
                 if l_sp_tree is not None:
                     for sp in l_sp_tree.findall(f"{{{p_ns}}}sp"):
                         meta = extract_placeholder_meta(sp)
                         if not meta["is_ph"]:
                             continue
-                        style = extract_shape_def_style(sp, t_colors, clr_map)
+                        style = extract_shape_def_style(sp, t_colors, l_clr_map)
                         inherited = _match_master_ph(m_phs, meta["ph_type"], meta["ph_idx"])
                         bbox = meta["bbox"] or (inherited.get("bbox") if inherited else None)
                         st_key = "title" if meta["ph_type"] in ("ctrTitle", "title") else ("body" if meta["ph_type"] in ("body", "obj", "subTitle") else "other")
@@ -265,8 +289,10 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
                         "type": l_type,
                         "role": _classify_layout_role(l_name, l_type, l_phs),
                         "bg_hex": l_bg,
+                        "clr_map": l_clr_map,
                         "placeholders": l_phs,
                         "inherited_footer_slots": inherited_footer_slots,
+                        "reserved_regions": l_reserved,
                     }
                 )
 
@@ -284,6 +310,12 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
 
     primary_theme = next(iter(themes.values()), {"name": "", "colors": {}, "fonts": {"major": {}, "minor": {}}})
     high_risk_fonts = [fa["family"] for fa in font_audit if fa.get("fallback_risk") == "high"]
+    recommended_fonts = select_font_pair(
+        primary_theme.get("fonts", {"major": {}, "minor": {}}),
+        method=font_method,
+        installed_tokens=installed_tokens,
+        substitute_missing=True,
+    )
 
     profile: Dict[str, Any] = {
         "template_file": template_path.name,
@@ -304,6 +336,7 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
         "part_hashes": part_hashes,
         "font_audit": font_audit,
         "high_risk_missing_fonts": high_risk_fonts,
+        "recommended_fonts": recommended_fonts,
         "environment": env,
     }
     return profile

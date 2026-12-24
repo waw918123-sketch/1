@@ -18,11 +18,11 @@ from series_common import (  # noqa: E402
     VECTOR_EXTENSIONS,
     compute_input_manifest,
     detect_renderers,
+    discover_input_layout,
     infer_orientation,
     init_result_contract,
     inspect_png_header,
     parse_svg_metrics,
-    read_json,
     read_text_safe,
     utc_now_iso,
     write_json,
@@ -179,40 +179,47 @@ def _detect_style_diffs(existing_visuals: list[dict[str, Any]]) -> dict[str, Any
 
 def inspect_input(input_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     manifest = compute_input_manifest(input_dir)
+    layout = discover_input_layout(input_dir, manifest)
     uncertainty: list[str] = []
     if manifest["symlinks"]:
         uncertainty.append(f"输入目录包含符号链接（未跟随读取）: {manifest['symlinks']}")
 
-    case_path = input_dir / "case.json"
-    case_data: dict[str, Any] = {}
-    if case_path.is_file():
-        case_data = read_json(case_path)
-    else:
-        uncertainty.append("未找到 /input/case.json，仅基于目录文件列表生成探查报告。")
+    case_rel = layout["case_rel"]
+    case_data: dict[str, Any] = layout["case_data"] or {}
+    if not case_rel:
+        uncertainty.append("未找到 case.json（或等效案例 JSON），仅基于目录文件自动探查。")
 
     task_md_text = ""
-    task_md_path = input_dir / "task.md"
-    if task_md_path.is_file():
-        task_md_text, task_meta = read_text_safe(task_md_path)
+    task_rel = layout["task_rel"]
+    if task_rel:
+        task_md_text, task_meta = read_text_safe(input_dir / task_rel)
         if task_meta["had_replacement"]:
-            uncertainty.append("task.md 含无法解码字符，已使用替换字符读取。")
+            uncertainty.append(f"{task_rel} 含无法解码字符，已使用替换字符读取。")
     else:
-        uncertainty.append("未找到 task.md。")
+        uncertainty.append("未找到 task.md 或说明文档。")
 
     existing_visuals: list[dict[str, Any]] = []
-    discovered_assets: list[str] = []
-    style_docs: list[str] = []
+    svg_metrics_by_rel: dict[str, dict[str, Any]] = {}
+    asset_svg_colors: set[str] = set()
+    ref_set = set(layout["reference_images"])
+    asset_set = set(layout["asset_files"])
+    discovered_assets: list[str] = list(layout["asset_files"])
+    style_docs: list[str] = list(layout["style_docs"])
 
     for rel in sorted(manifest["files"].keys()):
         p = input_dir / rel
         ext = p.suffix.lower()
-        if rel in ("case.json", "task.md"):
+        if rel in (case_rel, task_rel):
             continue
         if ext in VECTOR_EXTENSIONS:
             try:
                 metrics = parse_svg_metrics(p)
                 metrics["relpath"] = rel
-                existing_visuals.append(metrics)
+                svg_metrics_by_rel[rel] = metrics
+                if rel in asset_set:
+                    asset_svg_colors.update(metrics.get("colors", []))
+                else:
+                    existing_visuals.append(metrics)
             except Exception as exc:  # noqa: BLE001
                 uncertainty.append(f"解析 SVG 失败 ({rel}): {exc}")
         elif ext in IMAGE_EXTENSIONS:
@@ -220,16 +227,70 @@ def inspect_input(input_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
                 try:
                     info = inspect_png_header(p)
                     info["relpath"] = rel
-                    existing_visuals.append(info)
+                    info["role"] = "reference" if rel in ref_set else ("asset" if rel in asset_set else "figure")
+                    if rel not in asset_set and rel not in ref_set:
+                        existing_visuals.append(info)
                 except Exception as exc:  # noqa: BLE001
                     uncertainty.append(f"解析 PNG 元数据失败 ({rel}): {exc}")
-            else:
-                discovered_assets.append(rel)
-        elif ext in STYLE_DOC_EXTENSIONS:
-            style_docs.append(rel)
+            elif rel not in ref_set and rel not in asset_set:
+                existing_visuals.append({"format": ext.lstrip("."), "relpath": rel, "role": "figure"})
 
     raw_figures = case_data.get("figures") or case_data.get("series") or case_data.get("panels") or []
     figures = [_normalize_figure(f, i) for i, f in enumerate(raw_figures) if isinstance(f, dict)]
+
+    # 若 case.json 声明了 figures，但未显式写 source_file，尝试按 stem 匹配已有 SVG
+    existing_svg_rels = list(layout["existing_svgs"])
+    svg_by_stem: dict[str, list[str]] = {}
+    for srel in existing_svg_rels:
+        svg_by_stem.setdefault(Path(srel).stem.lower(), []).append(srel)
+    for fig in figures:
+        sf = fig.get("source_file")
+        if sf:
+            norm_sf = Path(str(sf).replace("\\", "/")).as_posix().lstrip("./")
+            fig["source_file"] = norm_sf
+            if not (input_dir / norm_sf).is_file():
+                uncertainty.append(f"图稿 {fig['figure_id']} 指定的 source_file 不存在: {norm_sf}")
+        else:
+            candidates = svg_by_stem.get(fig["figure_id"].lower(), [])
+            if len(candidates) == 1:
+                fig["source_file"] = candidates[0]
+
+    # 若 case.json 未列出 figures，但检测到已有 SVG，则自动构造规范化任务条目（保留全部原文本）
+    if not figures and existing_svg_rels:
+        used_ids: set[str] = set()
+        for idx, srel in enumerate(existing_svg_rels, start=1):
+            m = svg_metrics_by_rel.get(srel, {})
+            base_id = str(m.get("data_figure_id") or Path(srel).stem or f"fig_{idx:02d}")
+            fid = base_id if base_id not in used_ids else f"{base_id}_{idx:02d}"
+            used_ids.add(fid)
+            orient = str(m.get("orientation") or "landscape")
+            if orient == "unknown":
+                orient = "landscape"
+            figures.append(
+                {
+                    "figure_id": fid,
+                    "title": fid,
+                    "subtitle": "",
+                    "action": "normalize_existing_svg",
+                    "orientation": orient,
+                    "flow_direction": "TB" if orient == "portrait" else "LR",
+                    "width": int(round(m.get("width") or (760 if orient == "portrait" else 1200))),
+                    "height": int(round(m.get("height") or (1040 if orient == "portrait" else 680))),
+                    "expected_node_count": m.get("node_count") if m.get("node_count") else None,
+                    "expected_edge_count": m.get("edge_count") if m.get("edge_count") else None,
+                    "nodes": [],
+                    "edges": [],
+                    "required_assets": [],
+                    "required_labels": list(m.get("texts", [])),
+                    "preserve_items": [],
+                    "source_file": srel,
+                    "output_filename": f"{fid}.svg",
+                    "notes": "从输入目录已有 SVG 自动识别，执行归一化重写并保留全部原始 <text> 标签。",
+                }
+            )
+        uncertainty.append("case.json 未显式提供 figures，已按输入目录已有 SVG 自动构建归一化清单；如原图缺少 data-node-id，节点语义请结合 task.md 核实。")
+    elif not figures and existing_visuals:
+        uncertainty.append("case.json 未提供结构化 figures 列表，仅探测到已有位图文件；节点与连线数量需结合 task.md 或生图工具视觉核实。")
 
     raw_assets = case_data.get("assets") or case_data.get("materials") or case_data.get("objects") or []
     assets: list[dict[str, Any]] = []
@@ -238,9 +299,25 @@ def inspect_input(input_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         assets.append(norm_a)
         uncertainty.extend(warns)
 
-    # 若 case.json 中未显式列出 figures，但存在 SVG/PNG 文件，则提示需人工补充图稿结构
-    if not figures and existing_visuals:
-        uncertainty.append("case.json 未提供结构化 figures 列表，仅探测到已有图稿文件；节点与连线数量需结合 task.md 人工核实。")
+    # 若 case.json 未声明 assets，自动登记目录中发现的素材文件
+    if not assets and layout["asset_files"]:
+        color_roles = ("primary", "secondary", "accent", "highlight", "alert", "neutral")
+        for i, arel in enumerate(layout["asset_files"]):
+            aid = f"asset_{Path(arel).stem}".replace("-", "_").replace(" ", "_")
+            assets.append(
+                {
+                    "asset_id": aid,
+                    "name": Path(arel).stem,
+                    "semantic_label": Path(arel).stem,
+                    "path": arel,
+                    "icon_shape": "rounded_rect",
+                    "color_role": color_roles[i % len(color_roles)],
+                    "required_count": None,
+                    "forbidden_substitutions": [],
+                    "description": "自动从输入目录发现的素材文件。",
+                    "exists": (input_dir / arel).is_file(),
+                }
+            )
 
     # 检查节点引用的 asset_id 是否都在 assets 中声明
     known_asset_ids = {a["asset_id"] for a in assets}
@@ -257,23 +334,33 @@ def inspect_input(input_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(reference_style, dict):
         reference_style = {"raw_note": str(reference_style)}
 
+    style_diffs = _detect_style_diffs(existing_visuals)
+    if asset_svg_colors:
+        style_diffs["all_svg_colors"] = sorted(set(style_diffs.get("all_svg_colors", [])) | asset_svg_colors)
+
     inventory: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "generated_at": utc_now_iso(),
         "case_id": case_data.get("case_id") or case_data.get("id") or "unknown-case",
+        "case_rel": case_rel,
+        "task_rel": task_rel,
         "operation_mode": str(case_data.get("operation_mode") or case_data.get("mode") or "init"),
         "title": str(case_data.get("title") or ""),
-        "task_md_present": task_md_path.is_file(),
+        "task_md_present": bool(task_rel),
         "task_md_chars": len(task_md_text),
         "input_manifest": manifest,
         "output_contract": case_data.get("output_contract") or {},
         "reference_style": reference_style,
+        "reference_images": list(layout["reference_images"]),
+        "existing_svgs": existing_svg_rels,
+        "existing_rasters": list(layout["existing_rasters"]),
+        "asset_files": list(layout["asset_files"]),
         "figures": figures,
         "assets": assets,
         "discovered_image_assets": discovered_assets,
         "style_docs": style_docs,
         "existing_visuals": existing_visuals,
-        "style_diffs": _detect_style_diffs(existing_visuals),
+        "style_diffs": style_diffs,
         "available_renderers": detect_renderers(),
         "uncertainty": uncertainty,
     }

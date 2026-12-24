@@ -1,4 +1,4 @@
-# 学术 PPT 生成与编辑（`academic-ppt-generation-editing`）
+# 学术 PPT 生成与编辑（`academic-ppt-generation-editing` · v2）
 
 ## 好任务
 
@@ -7,43 +7,45 @@
 1. **误伤全局**：改一页时顺手重存整个 `.pptx`，改坏母版、主题配色、字体、页脚和未编辑页；
 2. **证据漂移**：压缩要点时把 `87.3%` 按印象改成 `87%`，或丢失 `Fig. 3` / `Table 1` 引用编号；
 3. **臆造图表**：面对无原始数据表的位图原图，擅自绘制占位曲线或编造数据点；
-4. **版式失真**：替换不同长宽比图片时直接拉伸或裁切，导出渲染缺失时仍谎报完成；
+4. **版式与字体失真**：替换不同比例图片时拉伸裁切、Linux 容器缺失中文字体 `a:ea` 导致中文变方块，或导出渲染缺失时仍谎报完成；
 5. **不可追溯、不可回退**：多轮迭代后说不清哪一版是交付版，也无法无损回退到上一版本。
 
-本 Skill 将上述真实痛点收敛为**可复核、可阻断、可回退**的工程护栏：让 Agent 在受限预算内对既有 `.pptx` 做外科手术式局部编辑，并以独立核验脚本确认结果。
+本 Skill 将上述真实痛点收敛为**可复核、可阻断、可回退**的一站式工程护栏。
 
-## 好作品
+## 好作品（v2 重构亮点）
 
-- **定位与双通道架构**：采用 `python-pptx` 优先 + **Python 3 纯标准库 OpenXML**（`zipfile` + `xml.etree.ElementTree`）保底的双通道设计；在无第三方库的本地环境中即可零依赖完成 `.pptx` 解析、生成、局部编辑、版本快照、逐页 diff 与独立核验，在评测容器配备 `python-pptx` / `libreoffice` / `pdftoppm` / `PIL` 时自动启用增强通道。
-- **核心流程与脚本（`scripts/`）**：
-  1. `deck_io.py`：探测可用工具、只读扫描 `/input` 计算 SHA-256 指纹、完整解析 `.pptx`（母版/版式/主题/形状文本/图片像素与比例/图表序列/演讲备注）与部件级规范化/原始哈希，尽早落盘保留原始 `case_id` 和全部 `output_contract` 键的诚实 `partial` `result.json` 骨架。
-  2. `deck_generate.py`：按提纲与真实数据表生成可编辑 16:9 `.pptx`，强制二分 `chart_policy`——`redraw_from_data` 必须绑定真实 CSV/JSON 数据，`cite_original_only` 严禁无源臆造曲线。
-  3. `deck_edit.py`：执行声明式 `edit_ops.json`（覆盖 `replace_text`、`compress_bullets`、`update_notes`、`expand_notes`、`retarget_audience`、`reorder_slides`、`add_slide`、`delete_slide`、`update_chart_caption`、`swap_image_keep_aspect` 十类操作）。**编辑前自动备份 `versions/vNNN/` 快照**，写回 ZIP 时仅改写触及部件，对其余页面与 `slideMasters/`/`slideLayouts/`/`theme/`/`notesMasters/` 原始字节原样拷贝；支持 `--rollback <version_id>` 一键按 SHA-256 精确还原历史版本；直接拒绝对 `cite_original_only` 图表执行无源重绘。
-  4. `deck_diff.py`：按稳定 `slide_id`（`p:sldId/@id`）对齐前后版本（兼容重排/增删），输出 `slide_diff.{json,md}` 与 `change_log.{json,md}`，显式报告 `untouched_verified`、`master_theme_untouched`、数字疑似取整告警与引用编号漂移。
-  5. `deck_render.py`：有 `libreoffice`/`soffice` + `pdftoppm` 时导出真实 PDF 与逐页 PNG（含字体可用性与空白页检测）；缺失工具时诚实标记 `unavailable_fallback_svg` 并导出纯标准库 SVG 线框预览与越界/溢出/纵横比告警。
-  6. `verify_edits.py`：独立核验输入 SHA-256 不可变性、ZIP/XML/`.rels`/`[Content_Types].xml` 完整性、母版与非目标页哈希零变更、源数值锚点一致性与疑似取整拦截、引用编号完整性、`chart_policy` 合规性、版本快照与 diff 一致性以及 `result.json` 契约完整性；任一项失败返回非 0 退出码。
-  7. `self_test.py`：在系统临时目录中运行离线全链路回归与负向篡改拦截测试。
-- **配套资源**：`references/`（编辑操作规范、受众与压缩规则、版本与图表策略、输出契约清单）、`templates/`（编辑指令与提纲模板）、`examples/`（合成最小示例，非正式测试案例）。
-- **输入输出与适用边界**：接收任务说明、输入科研材料/数据表及可选起始 `.pptx`，输出可编辑 `.pptx`、`chart_manifest.json`、`versions/`、`slide_diff.{json,md}`、`change_log.{json,md}`、`render_report.json`（PDF/PNG 或 SVG 线框）、`verification_report.json` 与诚实 `result.json`。不负责论文精读综述、科研绘图算法设计、纯语言润色或替代 Office 软件开发。
+- **定位与双通道架构**：`python-pptx` 优先（支持模板 `.pptx` 母版继承、原生工作簿图表、表格、KPI 卡片与原图等比嵌入）+ **Python 3 纯标准库 OpenXML** 零依赖保底。
+- **核心脚本（`scripts/`）**：
+  1. `run_case.py`（**v2 新增一站式入口**）：支持 `--auto` / `--ops` / `--rollback`。自动递归扫描乱序/多层 `--input-dir`（识别 `case.json`、`task.md`、起始/模板 `.pptx`、提纲 JSON、论文 PDF/MD/TXT、CSV/TSV/JSON 数据表、位图与 `source_anchors.json`），记录基线输入 SHA-256，立刻落盘诚实 `partial` `result.json` 骨架；有起始稿时备份 `v000` 并导出 `deck_inventory.{json,md}`（逐页 `slide_id`/标题/要点/图表/备注/字节哈希）；无起始稿时依据真实材料/CSV 自动生成学术级初始 `.pptx`；传 `--ops` 时一条命令串联 `deck_edit → deck_diff → deck_render → result.json 更新 → verify_edits`。
+  2. `deck_io.py`：新增 `detect_cjk_and_latin_fonts()`（全量探测系统字体与 `:lang=zh` CJK 字体，告别截断漏检）、`ensure_run_fonts()`（强制 `a:solidFill` 严格先于 `a:latin`/`a:ea` 的 OOXML Schema 顺序）与 `export_deck_inventory()`；提供部件级原始/规范化哈希与完整性校验。
+  3. `deck_generate.py`：双通道统一学术排版（顶部强调条、章节标签、可选 KPI 卡片、左文右图双栏、原生表格、统一页脚页码与 `>=11pt` 自适应防溢出）；修复 v1 `<a:pPr spcAft>` 非法属性、`python-pptx` 漏写 `chart_part` 与忽略 `cite_original_only` 原图 `image_path` 等缺陷；严格执行 `chart_policy` 二分护栏。
+  4. `deck_edit.py`：支持 10 类声明式局部编辑（含 `replace_text` 同步覆盖表格单元格、`compress_bullets` 规范化匹配空格单位防重复回补、`update_chart_caption`、`swap_image_keep_aspect` 等），修复 `.rels`/`[Content_Types].xml` 全局命名空间污染，所有新增/改写 Run 同步绑定 `a:latin`+`a:ea`；母版/版式/主题/备注母版与非目标页**字节级零变更**，自动维护 `versions/vNNN/` 与 SHA-256 一键回退。
+  5. `deck_diff.py`：按稳定 `slide_id` 对齐前后版本，输出 `slide_diff.{json,md}` 与 `change_log.{json,md}`，告警疑似数字取整与引用编号漂移。
+  6. `deck_render.py`：`LibreOffice`（隔离 `UserInstallation`）+ `pdftoppm` 真实导出 PDF/PNG 后，用 `PIL` 检测空白/低信息异常页，并合成 **`slides_overview.png`**（全册缩略总览图）与 **`before_after_diff.png`**（编辑前后修改页并排对比图）；缺失渲染工具时诚实报 `unavailable_fallback_svg` 并导出 SVG 线框预览；修复字体缺失比对仅看前 40 个字体导致的误报。
+  7. `verify_edits.py`：独立核验输入不可变、ZIP/XML/`.rels` 完整性、母版与非目标页零变更、数字零取整、引用完整性、`chart_policy` 合规、快照/diff 一致与契约完整；任一项失败返回非 `0`。
+  8. `self_test.py`：临时目录全链路回归、OOXML Schema/双字体校验、`run_case.py --auto` 乱序扫描、视觉合成与 8 类负向篡改拦截测试。
+- **配套资源**：精简版 `SKILL.md`（3 步闭环）、`references/`、`templates/`、`examples/`（合成最小示例，非正式测试案例）。
+- **适用边界**：覆盖学术汇报/组会/答辩/评审 PPT 骨架生成、局部安全编辑、迭代 diff/回退与导出核查；不负责论文综述、绘图算法设计、纯语言润色或替代 Office 软件开发。
 
 ## 好效果
 
-> **诚实声明**：本提交不包含平台正式测试案例答案，也不报告或虚构任何平台评测得分与基础 Agent/Skill Agent 正式对照分。正式三案例对照增益由组织方平台运行产生。
+> **诚实声明**：本提交不包含平台正式测试案例答案，也不虚构 v2 平台评测得分。线上历史版本记录：**v1（Attempt `#180271`）得分 `69.67`**；v2 尚未提交平台评测，以下仅报告本机真实离线回归实测结果。
 
-以下为本机（Python 3.12 标准库 + `PIL`，无 `python-pptx` / `libreoffice` / `pdftoppm`）实际执行的 `python -B scripts/self_test.py` 离线合成回归与负向拦截结果（全部 15/15 项通过）：
+### 双环境实测（`scripts/self_test.py`）
 
-- **正向全链路（6 项通过）**：
-  - `generate_initial_deck`：纯标准库生成含母版、主题、页脚、1 个 `redraw_from_data` 柱图与 1 个 `cite_original_only` 原图位图的 5 页 16:9 `.pptx`（通过 ZIP/XML/`.rels`/`[Content_Types].xml` 校验）；
-  - `round1_compress_retarget_reorder`：第 2 页要点由 5 条压缩为 4 条并完整保留全部精确数字与引用、第 3 页备注切换为“评审专家”、第 4/5 页互换顺序，同时第 1 页与重排页 XML 原始字节 100% 未变；
-  - `round2_caption_swap_aspect_add`：更新图注、将位图替换为 `800x200`（比例 `4.0`）并确认图片框比例保持 `4.0` 无拉伸、新增临时附录页；
-  - `round3_delete_expand_replace_update_notes`：覆盖 `delete_slide`、`expand_notes`、`replace_text`、`update_notes`；
-  - `positive_full_pipeline_verify`：`verify_edits.py` 11/11 项核验全部通过，`render_report.json` 诚实记录 `unavailable_fallback_svg`；
-  - `rollback_to_v000_exact_sha256`：一键回退 `v000` 后 `.pptx` SHA-256 与初始基准完全一致，并通过核验。
-- **负向篡改拦截（8 项通过）**：准确拦截越权修改非目标页、破坏母版/主题 XML、悄悄取整科学数字（`87.3%`→`87%`）、丢失图表引用（`Fig. 3`）、将 `cite_original_only` 改为无源臆造重绘、破坏 `.rels` 断链、`result.json` 缺契约键及输入文件篡改、`deck_edit.py` 直接拒绝位图无源重绘。
-- **命令行端到端（1 项通过）**：`python -B scripts/verify_edits.py` 子进程实跑返回退出码 `0`。
+1. **系统 Python 3.12（无 `python-pptx`，纯标准库 OpenXML + `Pillow`）**：**`20/20` 全部通过**（退出码 `0`）。
+2. **隔离 `.venv-ppt`（`python-pptx 1.0.2` + `Pillow 13.0.0` + `lxml 6.2.1` + `pypdf 7.4.2`）**：**`22/22` 全部通过**（退出码 `0`）。
+
+关键验证项：
+- **双字体与 OOXML Schema**：`font_detection_cjk_latin` 与 `ooxml_dual_font_and_schema_order_v0` 均通过（所有含中文 Run 同时含 `a:latin` + `a:ea`，`a:solidFill` 严格先于字体元素，无 `a:pPr/@spcAft`，无 `ns0:` 前缀污染）。
+- **真 `python-pptx` 通道与反向打开验证**：`generate_initial_deck`（`chart_part=ppt/charts/chart1.xml`、`img_embedded=True`）、`python_pptx_template_and_native_chart_e2e`（`backend=python-pptx+template`、`chart_part=ppt/charts/chart2.xml`、`font_issues=0`、局部编辑保持母版与未编辑页零变更）以及 `python_pptx_reopen_edited_and_stdlib_decks`（`python-pptx 1.0.2` 成功重读多轮编辑后的 `.pptx` 并读回真实图表序列 `(81.2, 87.3)`，且能反向打开 `stdlib-openxml` 生成稿）全部通过。
+- **一站式 `run_case.py --auto`**：乱序深层目录自动识别 + 早落盘 `partial` `result.json` + `v000` + `deck_inventory.{json,md}` + `--ops` 闭环（`9/9` 核验通过），以及无起始 `.pptx` 仅从 CSV + MD + PNG 自动生成诚实初始稿均通过。
+- **局部编辑与回退**：`compress_bullets` 含空格单位（`12.5 ms` / `19.4 ms`）无重复回补、表格内 `replace_text`、等比换图（`4.0`）、增删页、受众备注改写与 `--rollback v000` 字节级 SHA-256 还原全部通过。
+- **PIL 视觉合成与异常检测**：`compose_overview_grid`（`slides_overview.png`）、`compose_before_after_diff`（`before_after_diff.png`）与纯白空白页检测均实测通过。
+- **8 类负向篡改拦截**：非目标页篡改、母版/主题篡改、数字取整（`87.3%`→`87%`）、引用丢失（`Fig. 3`）、`cite_original_only` 臆造重绘、`.rels` 断链、`result.json` 缺契约键与输入篡改、`deck_edit.py` 拒绝位图无源重绘全部准确拦截。
 
 ### 已知局限
 
-- 本机缺少 `python-pptx` 与 `libreoffice`/`pdftoppm`，因此原生工作簿图表分支（`_generate_python_pptx`）与真实 PDF/PNG 渲染分支（`_render_via_libreoffice`）尚未在本机实测，仅完成语法解析与离线降级通道验证；在评测容器安装对应依赖后可自动切换启用。
-- `reorder_slides` 为严守非目标页字节级零变更，默认不自动重写既有静态页码文本框；纯标准库 SVG 线框的文本溢出检测为启发式估算，不能替代真实渲染目视检查。
-- 疑似数字取整启发式主要覆盖小数位缩短的近似值替换（如 `87.3%`→`87%`），其余精确统计量（如 `p < 0.01`）需结合 `source_anchors.json` 必需锚点列表共同核查。
+- 本机未安装 `libreoffice`/`soffice` 与 `pdftoppm`，因此 `_render_via_libreoffice` 真实 PDF/PNG 导出分支尚未在本机实测（仅验证了 `PIL` 合成函数、空白页检测与诚实 `unavailable_fallback_svg` 降级路径），需在具备 LibreOffice 的评测容器内完成端到端真实渲染。
+- `reorder_slides` 为严守非目标页字节级零变更，默认不自动重写其他页的静态页码文本框（新生成稿页码格式为 `i / N`）；SVG 线框的溢出检测仅为启发式估算，不能替代真实渲染目视检查。
+- 本机为 Windows 环境，`fc-list` 分支在 Linux 评测容器中生效（已实现多别名逗号拆解与 `:lang=zh` 优先探测，待容器实际运行确认）。

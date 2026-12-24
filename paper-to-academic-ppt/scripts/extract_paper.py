@@ -36,7 +36,9 @@ from ppt_common import (
     get_image_size,
     init_result_json,
     normalize_number_token,
+    normalize_pdf_text,
     normalize_ref_id,
+    parse_markdown_tables,
     read_json_safe,
     read_text_safe,
     snapshot_input_hashes,
@@ -235,7 +237,7 @@ def extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[dict[
                 warnings.append(f"ENCRYPTED_PDF: {pdf_path.name} 受密码保护，pdftotext 无法解密读取。")
                 return [], "encrypted", warnings
             if proc.returncode == 0:
-                raw_txt = proc.stdout.decode("utf-8", errors="replace")
+                raw_txt = normalize_pdf_text(proc.stdout.decode("utf-8", errors="replace"))
                 chunks = raw_txt.split("\f")
                 # 丢弃末尾因换页产生的空串
                 while chunks and not chunks[-1].strip():
@@ -256,7 +258,11 @@ def extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[dict[
                 warnings.append(f"ENCRYPTED_PDF: {pdf_path.name} 受密码保护，PyMuPDF 无法空密码解密。")
                 return [], "encrypted", warnings
             for idx in range(len(doc)):
-                txt = doc[idx].get_text("text") or ""
+                try:
+                    txt = normalize_pdf_text(doc[idx].get_text("text") or "")
+                except Exception as pexc:
+                    txt = ""
+                    warnings.append(f"fitz 第 {idx + 1} 页读取失败: {pexc}")
                 pages.append({"page": idx + 1, "text": txt.strip(), "source_mode": "fitz"})
             doc.close()
             mode = "fitz"
@@ -277,12 +283,22 @@ def extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[dict[
                     if not dec:
                         warnings.append(f"ENCRYPTED_PDF: {pdf_path.name} 受密码保护，{mod_name} 无法解密。")
                         return [], "encrypted", warnings
-                for idx, p in enumerate(reader.pages, 1):
-                    txt = p.extract_text() or ""
+                # 逐页容错提取（避免单个损坏页拖垮整篇 PDF）
+                page_list = list(reader.pages)
+                for idx, p in enumerate(page_list, 1):
+                    try:
+                        txt = normalize_pdf_text(p.extract_text() or "")
+                    except Exception as pexc:
+                        txt = ""
+                        warnings.append(f"{mod_name} 第 {idx} 页提取异常: {pexc}")
                     pages.append({"page": idx, "text": txt.strip(), "source_mode": mod_name})
                 mode = mod_name
                 break
             except Exception as exc:
+                low_exc = str(exc).lower()
+                if "decrypt" in low_exc or "password" in low_exc or "encrypt" in low_exc:
+                    warnings.append(f"ENCRYPTED_PDF: {pdf_path.name} 受密码保护，{mod_name} 无法解密: {exc}")
+                    return [], "encrypted", warnings
                 warnings.append(f"{mod_name} 提取失败: {exc}")
 
     # 4) pdfplumber
@@ -291,10 +307,18 @@ def extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[dict[
             import pdfplumber  # type: ignore
             with pdfplumber.open(str(pdf_path)) as pdf:
                 for idx, p in enumerate(pdf.pages, 1):
-                    txt = p.extract_text() or ""
+                    try:
+                        txt = normalize_pdf_text(p.extract_text() or "")
+                    except Exception as pexc:
+                        txt = ""
+                        warnings.append(f"pdfplumber 第 {idx} 页提取异常: {pexc}")
                     pages.append({"page": idx, "text": txt.strip(), "source_mode": "pdfplumber"})
             mode = "pdfplumber"
         except Exception as exc:
+            low_exc = str(exc).lower()
+            if "password" in low_exc or "encrypt" in low_exc:
+                warnings.append(f"ENCRYPTED_PDF: {pdf_path.name} 受密码保护，pdfplumber 无法解密。")
+                return [], "encrypted", warnings
             warnings.append(f"pdfplumber 提取失败: {exc}")
 
     if not pages:
@@ -306,11 +330,14 @@ def extract_pdf_pages(pdf_path: Path, tools: dict[str, Any]) -> tuple[list[dict[
             warnings.append(f"PDF_EMPTY: 未从 {pdf_path.name} 提取到有效页面。")
         return [], "unavailable", warnings
 
-    # 检测扫描版 / 低文本页，必要时尝试 OCR
+    # 检测空文本页与扫描版/低文本页，必要时尝试 OCR
+    empty_pages = [p["page"] for p in pages if not re.sub(r"\s+", "", p["text"])]
     sparse_pages = [
         p["page"] for p in pages
         if len(re.sub(r"\s+", "", p["text"])) < 40
     ]
+    if empty_pages:
+        warnings.append(f"EMPTY_PDF_PAGES: 第 {empty_pages} 页未提取到任何文本字符。")
     if sparse_pages:
         if tools["has_ocr_tool"] and tools["has_pdf_render_tool"]:
             ocr_map = _ocr_pdf_pages(pdf_path, sparse_pages[:12], tools)
@@ -456,6 +483,8 @@ def parse_paper_structure(
                             heading_text = f"{num_m.group(1)} {cand}"
                     elif (
                         len(ln) <= 45
+                        and not ln.startswith(("|", "-", "*", "•", ">", "`"))
+                        and ln.count("|") < 2
                         and classify_section_role(ln) != "other"
                         and not re.search(r"\d+%|\.\d", ln)
                         and not ln.endswith((".", "。", ",", "，", ";", "；"))
@@ -542,9 +571,18 @@ def parse_paper_structure(
         if ym:
             year = ym.group(1)
 
-    # 汇总定量数值锚点表与局限句子
+    # 汇总定量数值锚点表、Markdown 结构化表格与局限句子
     seen_anchor_keys: set[tuple[str, str]] = set()
+    extracted_tables: list[dict[str, Any]] = []
     for sec in sections:
+        extracted_tables.extend(
+            parse_markdown_tables(
+                sec["text"],
+                source_file=sec["source_file"],
+                page=sec["start_page"],
+                section=sec["title"],
+            )
+        )
         for pno, ln in sec["page_map"]:
             if ln.startswith("|") and re.match(r"^[|\s:\-]+$", ln):
                 continue
@@ -637,6 +675,7 @@ def parse_paper_structure(
             for s in sections
         ],
         "figures_tables": list(figures_tables.values()),
+        "tables": extracted_tables[:10],
         "known_ref_ids": sorted(figures_tables.keys()),
         "number_anchors": number_anchors,
         "limitations": uniq_lims[:20],
@@ -753,6 +792,11 @@ def extract_all(
             "page_count": 1,
             "pages": [{"page": 1, "text": task_md, "source_mode": "task_md"}],
         })
+
+    # 若 case.json 指定 template_hint，优先将该模板排在第一位
+    if constraints.get("template_hint") and len(templates) > 1:
+        hint = Path(constraints["template_hint"]).name.lower()
+        templates.sort(key=lambda t: (0 if hint in t.get("name", "").lower() or hint in t.get("rel_path", "").lower() else 1))
 
     paper = parse_paper_structure(doc_records)
     if constraints["language"] in ("zh", "en"):

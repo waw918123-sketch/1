@@ -15,7 +15,8 @@
 - `chart_manifest.json`：每个图表的 `chart_policy`、真实 `source_data` 或原图引用原因。
 - `versions/manifest.json` 及 `versions/vNNN/deck.pptx`：基准与各轮快照。
 - `slide_diff.{json,md}` 与 `change_log.{json,md}`：逐页结构化差异与审计日志。
-- `render_report.json` + PDF/PNG（`rendered_pdf_png`）或 SVG 线框（`unavailable_fallback_svg`）。
+- `deck_inventory.{json,md}`：逐页 `slide_id`/标题/要点/图表/表格/备注/字节哈希清单（位于 `work/` 与最终 `output/`）。
+- `render_report.json` + PDF/PNG、`slides_overview.png`、`before_after_diff.png`（`rendered_pdf_png`）或 SVG 线框（`unavailable_fallback_svg`）。
 - `verification_report.json`：`verify_edits.py` 独立核验报告（退出码 `0`）。
 
 ## 3. 交付前 6 项自检

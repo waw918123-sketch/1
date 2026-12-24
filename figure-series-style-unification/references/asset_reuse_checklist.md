@@ -9,8 +9,9 @@
 ## 2. 数量与标签精确核对
 
 - 每张图稿在 `figure_mappings[fid]` 中记录 `expected_node_count`、`expected_edge_count`、`asset_counts` 与 `node_bindings`。
-- 核验阶段必须同时对照原始输入（`case.json` 与 `series_inventory.json`）及实际图稿，确保：
-  - 无漏画指定节点或素材；
+- `render_series_svg.py` 与 `series_forge.py --auto` **默认开启真实素材内联/嵌入**：SVG 素材清洗重着色后内联为 `<g data-asset-embedded="svg">`，PNG/JPG/WebP 素材等比 `data URI` 内联为 `<image data-asset-embedded="raster_data_uri">`，严禁退化为空占位框；本地素材缺失时诚实标记 `fallback_missing` 并记入 `uncertainty`/`degradations`。
+- 核验阶段必须同时对照原始输入（`case.json`、`series_inventory.json` 与归一化源 SVG）及实际图稿，确保：
+  - 无漏画指定节点或素材，且本地存在素材已真实嵌入；
   - 无多造未指定素材；
   - 中文标签、英文缩写、数值与物理单位（如 `μM`、`kDa`、`mL/min`、`°C`、`n = 12`）零篡改。
 
@@ -18,4 +19,4 @@
 
 1. **新增图稿（`--extend`）**：传入 `--base-style` 与 `--base-mapping`，仅登记新增的 `figure_id`；`rules_sha256` 及既有图稿 `entry_sha256` 必须保持不变；新增素材只能追加，不得改动既有素材定义。
 2. **替换图稿（`--replace --target <fig_id>`）**：仅允许更新目标 `<fig_id>` 的映射与图稿；非目标图稿映射哈希与全局 `rules_sha256` 必须 100% 锁定。
-3. **验证命令**：完成后务必向 `verify_series.py` 传入 `--base-style` 与 `--base-mapping`，否则无法触发非目标映射锁定审计。
+3. **验证命令**：推荐使用 `series_forge.py --extend/--replace` 自动锁死规则与非目标 SVG；若分步执行，务必向 `verify_series.py` 传入 `--base-style` 与 `--base-mapping`（可配合 `--input-dir /input --out-dir /app/output` 自动发现）以触发非目标映射锁定审计。

@@ -1,0 +1,78 @@
+{
+  "_notice": "合成最小示例，非正式测试案例",
+  "case_id": "example-minimal-series",
+  "title": "合成最小示例：双图流程视觉统一",
+  "operation_mode": "init",
+  "output_contract": {
+    "required_fields": [
+      "case_id",
+      "status",
+      "summary",
+      "figures",
+      "style_config",
+      "asset_mapping",
+      "prompts_pack",
+      "verification_report",
+      "uncertainty"
+    ],
+    "required_files": [
+      "style_config.json",
+      "asset_mapping.json",
+      "prompts_pack.json",
+      "prompts_pack.md",
+      "verification_report.json",
+      "figures/fig_01.svg",
+      "figures/fig_02.svg"
+    ]
+  },
+  "assets": [
+    {
+      "asset_id": "asset_sample",
+      "name": "样品管",
+      "icon_shape": "flask",
+      "color_role": "secondary",
+      "path": "",
+      "forbidden_substitutions": ["unrelated_icon"]
+    },
+    {
+      "asset_id": "asset_detector",
+      "name": "检测模块",
+      "icon_shape": "chart",
+      "color_role": "primary",
+      "path": "",
+      "forbidden_substitutions": ["microscope"]
+    }
+  ],
+  "figures": [
+    {
+      "figure_id": "fig_01",
+      "title": "图1 合成示例 A（横向）",
+      "orientation": "landscape",
+      "flow_direction": "LR",
+      "width": 1000,
+      "height": 540,
+      "nodes": [
+        {"id": "n1", "label": "样品制备", "unit": "μM", "asset_id": "asset_sample"},
+        {"id": "n2", "label": "信号采集", "unit": "nm", "asset_id": "asset_detector"}
+      ],
+      "edges": [
+        {"id": "e1", "from": "n1", "to": "n2", "label": "进样"}
+      ]
+    },
+    {
+      "figure_id": "fig_02",
+      "title": "图2 合成示例 B（纵向）",
+      "orientation": "portrait",
+      "flow_direction": "TB",
+      "width": 680,
+      "height": 840,
+      "nodes": [
+        {"id": "n1", "label": "复溶样品", "unit": "mg/mL", "asset_id": "asset_sample"},
+        {"id": "n2", "label": "质控输出", "unit": "RSD%", "asset_id": "asset_detector"}
+      ],
+      "edges": [
+        {"id": "e1", "from": "n1", "to": "n2", "label": "判定"}
+      ]
+    }
+  ]
+}

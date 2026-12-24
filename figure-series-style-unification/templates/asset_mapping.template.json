@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "case_id": "replace-with-case-id",
+  "operation_mode": "init",
+  "rules_sha256": "computed-by-style_registry.py",
+  "target_figures": [],
+  "assets": {
+    "asset_example_id": {
+      "asset_id": "asset_example_id",
+      "name": "示例实验装置",
+      "semantic_label": "示例实验装置",
+      "path": "assets/example_icon.svg",
+      "exists": true,
+      "icon_shape": "hexagon",
+      "color_role": "primary",
+      "bound_color": "#0072b2",
+      "required_count": null,
+      "forbidden_substitutions": ["unrelated_object"],
+      "description": "跨图固定使用的核心对象素材"
+    }
+  },
+  "figure_mappings": {
+    "fig_01": {
+      "figure_id": "fig_01",
+      "orientation": "landscape",
+      "expected_node_count": 2,
+      "expected_edge_count": 1,
+      "required_assets": ["asset_example_id"],
+      "asset_counts": {
+        "asset_example_id": 1
+      },
+      "node_bindings": [
+        {
+          "node_id": "n1",
+          "label": "输入节点",
+          "unit": "μM",
+          "asset_id": "asset_example_id",
+          "color_role": "primary",
+          "bound_color": "#0072b2"
+        },
+        {
+          "node_id": "n2",
+          "label": "输出节点",
+          "unit": "%",
+          "asset_id": "",
+          "color_role": "secondary",
+          "bound_color": "#009e73"
+        }
+      ],
+      "entry_sha256": "computed-by-style_registry.py"
+    }
+  },
+  "cross_figure_reuse": {
+    "asset_example_id": ["fig_01"]
+  },
+  "non_target_figures_locked": []
+}

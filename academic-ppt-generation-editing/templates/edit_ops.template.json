@@ -1,0 +1,33 @@
+{
+  "reason": "请在此填写本轮局部编辑的学术理由",
+  "operations": [
+    {
+      "op": "compress_bullets",
+      "slide_index": 2,
+      "max_bullets": 4,
+      "max_chars_per_bullet": 48
+    },
+    {
+      "op": "retarget_audience",
+      "slide_index": 3,
+      "audience": "reviewer",
+      "custom_framing": "补充对照条件与统计口径说明"
+    },
+    {
+      "op": "replace_text",
+      "slide_index": 3,
+      "find": "待替换原文",
+      "replace": "精确替换文本（保持数值与引用不变）"
+    },
+    {
+      "op": "update_chart_caption",
+      "slide_index": 2,
+      "chart_id": "chart_2",
+      "caption": "Fig. 2：图注与数据表单位/样本量一致"
+    },
+    {
+      "op": "reorder_slides",
+      "order": [1, 2, 3, 5, 4]
+    }
+  ]
+}

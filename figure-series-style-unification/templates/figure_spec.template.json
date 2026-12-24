@@ -1,0 +1,61 @@
+{
+  "figure_id": "fig_01",
+  "title": "图1 流程标题",
+  "subtitle": "可选副标题",
+  "action": "unify",
+  "orientation": "landscape",
+  "flow_direction": "LR",
+  "width": 1200,
+  "height": 640,
+  "expected_node_count": 3,
+  "expected_edge_count": 2,
+  "nodes": [
+    {
+      "id": "n1",
+      "label": "步骤 A",
+      "sublabel": "补充说明",
+      "unit": "μM",
+      "asset_id": "asset_sample",
+      "role": "secondary",
+      "layer": 0
+    },
+    {
+      "id": "n2",
+      "label": "步骤 B",
+      "sublabel": "核心单元",
+      "unit": "°C",
+      "asset_id": "asset_reactor",
+      "role": "primary",
+      "layer": 1
+    },
+    {
+      "id": "n3",
+      "label": "步骤 C",
+      "sublabel": "输出指标",
+      "unit": "%",
+      "asset_id": "asset_sensor",
+      "role": "accent",
+      "layer": 2
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "from": "n1",
+      "to": "n2",
+      "label": "流转 1",
+      "style": "solid",
+      "role": "edge"
+    },
+    {
+      "id": "e2",
+      "from": "n2",
+      "to": "n3",
+      "label": "流转 2",
+      "style": "solid",
+      "role": "accent"
+    }
+  ],
+  "required_labels": ["步骤 A", "步骤 B", "步骤 C"],
+  "output_filename": "fig_01.svg"
+}

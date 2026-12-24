@@ -1,0 +1,22 @@
+{
+  "_notice": "合成最小示例（非正式测试案例，仅演示 edit_ops.json 接口格式）",
+  "reason": "合成最小示例：压缩结果页要点并保护精确数值、将方法页备注改为面向评审专家、互换第 4/5 页顺序",
+  "operations": [
+    {
+      "op": "compress_bullets",
+      "slide_index": 2,
+      "max_bullets": 4,
+      "max_chars_per_bullet": 42
+    },
+    {
+      "op": "retarget_audience",
+      "slide_index": 3,
+      "audience": "评审专家",
+      "custom_framing": "重点回应公平对照基线与显存限制。"
+    },
+    {
+      "op": "reorder_slides",
+      "order": [1, 2, 3, 5, 4]
+    }
+  ]
+}

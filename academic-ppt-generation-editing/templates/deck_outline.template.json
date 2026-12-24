@@ -1,0 +1,57 @@
+{
+  "deck_title": "论文或汇报标题",
+  "footer": "Lab / Conference / Date",
+  "theme": {
+    "primary_color": "1B365D",
+    "accent_color": "0072B2",
+    "accent2_color": "D55E00",
+    "title_font": "Calibri",
+    "body_font": "Calibri"
+  },
+  "slides": [
+    {
+      "role": "cover",
+      "layout": "title",
+      "title": "主标题",
+      "subtitle": "副标题 / 作者 / 汇报场合",
+      "notes": "开场 30 秒交代研究问题与主线。"
+    },
+    {
+      "role": "results",
+      "title": "页级主张标题（一句可读结论）",
+      "bullets": [
+        "要点 1：保留精确数值与单位（如 87.3%, p < 0.01）。",
+        "要点 2：注明对照基线与图表编号（如 Fig. 2, Table 1）。"
+      ],
+      "source_ref": "Section 4.1, Table 1, Fig. 2",
+      "chart": {
+        "chart_id": "fig2_example",
+        "chart_policy": "redraw_from_data",
+        "kind": "bar",
+        "title": "Metric Comparison",
+        "source_data": "relative/path/to/data.csv",
+        "category_col": "Method",
+        "value_cols": ["Score"],
+        "source_ref": "Fig. 2",
+        "caption": "Fig. 2：由真实 CSV 数据表绑定生成。"
+      },
+      "notes": "演讲备注与来源核对提示。"
+    },
+    {
+      "role": "evidence_bitmap",
+      "title": "原图引用页（位图无原始数据表）",
+      "bullets": [
+        "说明该图仅引用原图，不臆造曲线。"
+      ],
+      "source_ref": "Fig. 3",
+      "chart": {
+        "chart_id": "fig3_bitmap",
+        "chart_policy": "cite_original_only",
+        "source_ref": "Fig. 3",
+        "reason": "位图无法无损取数，禁止臆造重绘",
+        "caption": "Fig. 3：原始实验成像引用。"
+      },
+      "notes": "如评审询问细节，指引查阅原论文 Fig. 3。"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "_note": "合成最小示例，非正式测试案例（Synthetic minimal example only, NOT an official test case）",
+  "case_id": "SYNTHETIC-DEMO-001",
+  "target_language": "bilingual",
+  "primary_language": "zh",
+  "canvas": {
+    "width": 640,
+    "height": 360,
+    "unit": "px"
+  },
+  "font_requirements": {
+    "base_font_size": 14,
+    "min_font_size": 9
+  },
+  "glossary": {
+    "CO₂ emission rate": "二氧化碳排放速率",
+    "Control": "对照组"
+  },
+  "labels": [
+    {
+      "id": "L01",
+      "location": "图题（合成示例）",
+      "source_text": "CO2 emission rate (uM)",
+      "zh": "体外约 CO₂ 排放速率（10 µM，3.2 kg·m⁻³）",
+      "en": "CO₂ emission rate (approximate, in vitro, mean ± SD, n = 5, p < 0.05)",
+      "bbox": [60, 24, 520, 96],
+      "font_size": 14,
+      "intended_correction": true
+    },
+    {
+      "id": "L02",
+      "location": "图例项（合成示例）",
+      "source_text": "Control",
+      "zh": "对照组",
+      "en": "Control",
+      "bbox": [460, 140, 140, 48],
+      "font_size": 12
+    }
+  ]
+}

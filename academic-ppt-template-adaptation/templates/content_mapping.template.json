@@ -1,0 +1,64 @@
+{
+  "metadata": {
+    "title": "<汇报总标题>",
+    "subtitle": "<副标题或汇报场次>",
+    "authors": "<作者 / 团队>",
+    "venue": "<期刊 / 会议 / 组会>",
+    "footer_text": "<全册统一页脚文本，如 Lab Seminar · 2026>"
+  },
+  "slides": [
+    {
+      "role": "cover",
+      "title": "<封面主标题>",
+      "subtitle": "<作者、单位、日期与来源论文编号>",
+      "notes": "<封面开场讲稿>",
+      "evidence_ids": ["E1"]
+    },
+    {
+      "role": "content",
+      "title": "<研究问题与动机>",
+      "bullets": [
+        "<核心科学问题（对应论文 Section 1）>",
+        "<现有方法的具体瓶颈或未解问题>"
+      ],
+      "notes": "<讲解要点与过渡语>",
+      "source_ref": "Section 1, Introduction",
+      "evidence_ids": ["E1"]
+    },
+    {
+      "role": "two_content",
+      "title": "<核心结果与图表展示（Fig. 1）>",
+      "bullets": [
+        "<关键定量发现（严禁改写源论文数值与单位）>",
+        "<与基线的对照说明，引自 Fig. 1>"
+      ],
+      "figures": [
+        {
+          "id": "Fig. 1",
+          "path": "relative/path/to/fig1.png",
+          "caption": "<简明图注，包含指标与单位>"
+        }
+      ],
+      "notes": "<引导听众阅读坐标轴、图例与误差棒>",
+      "source_ref": "Section 3.1 & Fig. 1",
+      "evidence_ids": ["F1"]
+    },
+    {
+      "role": "conclusion",
+      "title": "<结论、局限与不确定性>",
+      "bullets": [
+        "<经证据支撑的核心结论>",
+        "<研究局限、假设边界与待验证事项>"
+      ],
+      "tables": [
+        {
+          "headers": ["指标", "数值", "来源"],
+          "rows": [["<指标名>", "<原论文数值>", "Table 1"]]
+        }
+      ],
+      "notes": "<收尾总结与预期提问回应>",
+      "source_ref": "Section 4, Discussion & Limitations",
+      "evidence_ids": ["E2"]
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0",
+  "case_id": "<ORIGINAL_CASE_ID>",
+  "paper_title": "<PAPER_TITLE>",
+  "language": "zh",
+  "audience": "<TARGET_AUDIENCE>",
+  "duration_min": 10,
+  "max_slides": 8,
+  "planned_slide_count": 2,
+  "template_path": "",
+  "narrative_arc": ["cover", "result"],
+  "schematic_misuse_slides": [],
+  "slides": [
+    {
+      "slide_number": 1,
+      "role": "cover",
+      "role_label": "学术汇报",
+      "title": "<PAPER_TITLE>",
+      "subtitle": "<AUTHORS_AND_AFFILIATION>",
+      "meta_line": "<YEAR>  |  受众: <TARGET_AUDIENCE>  |  10 min",
+      "bullets": [],
+      "visual": null,
+      "evidence_refs": [
+        {
+          "source_file": "paper.pdf",
+          "page": 1,
+          "section": "Title / Cover",
+          "fig_or_table_id": "",
+          "fig_display": "",
+          "visual_type": "metadata",
+          "quote_anchor": "<PAPER_TITLE>",
+          "numbers": []
+        }
+      ],
+      "speaker_notes": "[过渡] 开场点明核心问题脉络、时长及每页证据溯源方式。\n[讲解重点] 一句话交代研究范围，提示后续页脚均有原文页码与章节定位。\n[预判 Q&A] 若开场追问边界条件，引导听众关注实验设置与局限页。"
+    },
+    {
+      "slide_number": 2,
+      "role": "result",
+      "role_label": "关键结果",
+      "title": "<ACTION_TITLE_WITH_CLAIM>",
+      "bullets": [
+        "<CONCISE_CLAIM_1_WITH_EXACT_SOURCE_NUMBER>",
+        "<CONCISE_CLAIM_2_WITH_COMPARISON_CONDITION>"
+      ],
+      "visual": {
+        "ref_id": "fig:2",
+        "display_label": "Fig. 2",
+        "visual_type": "experimental",
+        "visual_role": "experimental_evidence",
+        "caption": "<VERBATIM_OR_FAITHFUL_CAPTION>",
+        "page": 4,
+        "section": "4. Results",
+        "image_path": "",
+        "warning": ""
+      },
+      "evidence_refs": [
+        {
+          "source_file": "paper.pdf",
+          "page": 4,
+          "section": "4. Results",
+          "fig_or_table_id": "fig:2",
+          "fig_display": "Fig. 2",
+          "visual_type": "experimental",
+          "quote_anchor": "<SOURCE_SENTENCE_ANCHOR>",
+          "numbers": ["<EXACT_NUMBER_WITH_UNIT>"]
+        }
+      ],
+      "speaker_notes": "[过渡] 承接前页实验设置，本页解释核心证据。\n[讲解重点] 引导听众先看横纵轴与基线对照，再解释背后机理，避免复读屏幕条目。\n[预判 Q&A] 若追问统计显著性或样本量，回到原文对应页核对报告条件。"
+    }
+  ]
+}

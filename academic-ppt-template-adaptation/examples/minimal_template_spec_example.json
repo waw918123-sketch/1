@@ -1,0 +1,47 @@
+{
+  "_notice": "合成最小示例，非正式测试案例，不含任何平台评测答案或真实论文数据。",
+  "case_id": "EXAMPLE-SYNTHETIC-000",
+  "metadata": {
+    "title": "Synthetic Template Adaptation Demo",
+    "footer_text": "Synthetic Demo · 2026"
+  },
+  "slides": [
+    {
+      "role": "cover",
+      "title": "基于母版继承的学术汇报模板适配（合成示例）",
+      "subtitle": "Minimal Interface Example · Not a Formal Evaluation Case",
+      "notes": "示例封面备注。",
+      "evidence_ids": ["SYN-E1"]
+    },
+    {
+      "role": "content",
+      "title": "核心方法概览",
+      "bullets": [
+        "解析目标模板的 slideMaster、slideLayout、theme1.xml 与占位符继承链路。",
+        "保留母版与主题原字节 SHA-256，全册统一页脚、页码与标题位置基准。",
+        "正文低于 11pt 拒绝继续压缩，避免通过缩小字号掩盖溢出。"
+      ],
+      "notes": "示例方法页备注。",
+      "source_ref": "Synthetic Section 2",
+      "evidence_ids": ["SYN-E2"]
+    },
+    {
+      "role": "two_content",
+      "title": "等比图表适配示意（Fig. 1）",
+      "bullets": [
+        "图件按 contain 模式缩放并居中嵌入，畸变率目标 < 1%。",
+        "正文与图注统一引用 Fig. 1，由审计脚本校验无悬空引用。"
+      ],
+      "figures": [
+        {
+          "id": "Fig. 1",
+          "path": "path/to/synthetic_fig1.png",
+          "caption": "合成示例图注（运行前请替换为真实图表路径）"
+        }
+      ],
+      "notes": "示例结果页备注。",
+      "source_ref": "Synthetic Fig. 1",
+      "evidence_ids": ["SYN-F1"]
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "case_id": "REPLACE_WITH_CASE_ID",
+  "target_language": "bilingual",
+  "primary_language": "zh",
+  "source_image": "figure.svg",
+  "font_requirements": {
+    "latin_font": "Arial",
+    "cjk_font": "Noto Sans CJK SC",
+    "base_font_size": 14,
+    "min_font_size": 9
+  },
+  "protected_regions": [
+    {
+      "name": "main_plot_area",
+      "bbox": [80, 120, 480, 200]
+    }
+  ],
+  "glossary": {
+    "CO₂ flux": "二氧化碳通量",
+    "Control": "对照组"
+  },
+  "labels": [
+    {
+      "id": "L01",
+      "svg_id": "title_node",
+      "location": "顶部主标题",
+      "source_text": "CO2 flux (approx.)",
+      "zh": "二氧化碳通量（体外，约）",
+      "en": "CO₂ flux (approximate, in vitro)",
+      "bbox": [60, 20, 520, 72],
+      "erase_bbox": [58, 18, 524, 76],
+      "anchor": [320, 56],
+      "font_size": 14,
+      "align": "center",
+      "intended_correction": true
+    }
+  ],
+  "output_contract": {
+    "required_fields": [
+      "edited_figure",
+      "label_audit",
+      "generated_languages"
+    ]
+  }
+}

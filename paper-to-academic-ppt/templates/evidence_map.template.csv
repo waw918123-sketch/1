@@ -1,0 +1,3 @@
+slide_number,role,action_title,source_file,page,section,fig_or_table_id,fig_display,visual_type,quote_anchor,numbers,notes_overlap_jaccard,notes_overlap_containment
+1,cover,<PAPER_TITLE>,paper.pdf,1,Title / Cover,,,metadata,<TITLE_ANCHOR>,,0.0000,0.0000
+2,result,<ACTION_TITLE_WITH_CLAIM>,paper.pdf,4,4. Results,fig:2,Fig. 2,experimental,<SOURCE_QUOTE_ANCHOR>,<EXACT_NUMBER_WITH_UNIT>,0.0000,0.0000

@@ -1,15 +1,17 @@
-"""阶段 6：独立对账核验脚本 v2（纯 Python 3 标准库）。
+"""阶段 6：独立对账核验脚本 v3（纯 Python 3 标准库）。
 
-从原始输入文件/SQLite 只读重算关键指标，反向校验：
+硬核对 ZNN 84 分级证据闭环：
 1. 输入文件未被篡改（SHA256 与 run_manifest.json 一致）
 2. 所有声明的输出产物真实存在且 SHA256 一致
 3. 行守恒（输入行数 == 清洗输出行数，零静默丢行）
 4. 核心统计量独立复算（n / mean / median / sd）与 stats_summary.json 对账一致
-5. analysis_report.md 中关键指标与结构化 JSON（report_claims_index.json）一致
-6. 无 NaN / Infinity 脏值泄漏（含 multi_table_summary.json / sql_audit.json 若存在）
-7. 所有图表文件（SVG / PNG / PDF）真实存在、非空且魔数有效
-8. step_ledger.jsonl 合法且记录完整
-9. 若提供 case.json 与 result.json，核验原始 case_id 与全部 output_contract 键齐全
+5. 头条数字硬对账：主结论中的 p、p_bh、R²、BP 异方差 p、残差正态性 p、配对 p、卡方/Fisher p
+   必须真实出现在 analysis_report.md 中且与 stats_summary.json / report_claims_index.json 一致
+6. ols_residuals.csv 行数与 OLS n 对齐且无 NaN/Inf
+7. 无 NaN / Infinity 脏值泄漏（含 multi_table_summary.json / sql_audit.json）
+8. 所有图表文件（SVG / PNG / PDF，含 ols_diagnostics）真实存在、非空且魔数有效
+9. step_ledger.jsonl 合法且记录完整
+10. 若提供 case.json 与 result.json，核验原始 case_id 与全部 output_contract 键齐全
 """
 from __future__ import annotations
 
@@ -58,12 +60,10 @@ def _validate_chart_file(path: Path, fmt: str) -> str | None:
         if "<svg" not in txt or "</svg>" not in txt or "nan" in txt.lower():
             return f"invalid_svg:{path.name}"
     elif fmt == "png":
-        head = path.read_bytes()[:8]
-        if head != b"\x89PNG\r\n\x1a\n":
+        if path.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
             return f"invalid_png_magic:{path.name}"
     elif fmt == "pdf":
-        head = path.read_bytes()[:5]
-        if head != b"%PDF-":
+        if path.read_bytes()[:5] != b"%PDF-":
             return f"invalid_pdf_magic:{path.name}"
     return None
 
@@ -90,9 +90,7 @@ def verify_output(
     inp_path = Path(inp["path"]) if inp.get("path") else None
     if inp_path and inp_path.exists():
         actual_sha = step_ingest.sha256_file(inp_path)
-        record("input_immutability_sha256", actual_sha == inp.get("sha256"), {
-            "expected": inp.get("sha256"), "actual": actual_sha,
-        })
+        record("input_immutability_sha256", actual_sha == inp.get("sha256"), {"expected": inp.get("sha256"), "actual": actual_sha})
     else:
         record("input_immutability_sha256", False, f"input_missing:{inp_path}")
 
@@ -105,9 +103,7 @@ def verify_output(
             missing_files.append(rel)
         elif step_ingest.sha256_file(fp) != exp_sha:
             mismatches.append(rel)
-    record("output_hashes_match", not missing_files and not mismatches, {
-        "missing": missing_files, "mismatched": mismatches,
-    })
+    record("output_hashes_match", not missing_files and not mismatches, {"missing": missing_files, "mismatched": mismatches})
 
     # 3. 必需 JSON 加载与行守恒
     cleaning = json.loads((out_dir / "cleaning_report.json").read_text(encoding="utf-8"))
@@ -163,15 +159,57 @@ def verify_output(
             recompute_diffs.append({"error": f"{type(exc).__name__}:{exc}"})
     record("independent_stats_recomputation", not recompute_diffs, {"diffs": recompute_diffs})
 
-    # 5. report_claims_index 与 analysis_report.md 一致性校验
+    # 5. report_claims_index 与头条统计量硬对账（p / p_bh / R² / BP p / 配对 p / 卡方 p）
     missing_claims: list[dict[str, Any]] = []
     for cl in claims_idx.get("claims", []):
         val_txt = step_pipeline._fmt(cl.get("value"))
         if val_txt not in report_md:
             missing_claims.append({"claim_id": cl.get("claim_id"), "expected_text": val_txt})
-    record("report_claims_present_in_markdown", not missing_claims, {"missing_claims": missing_claims[:10]})
+    headline_missing: list[dict[str, Any]] = []
+    if stats.get("group_comparisons"):
+        g0 = stats["group_comparisons"][0]
+        for label, v in (("primary_group_p", g0.get("recommended_p_value")), ("primary_group_p_bh", g0.get("recommended_p_adjusted"))):
+            if v is not None and step_pipeline._fmt(v) not in report_md:
+                headline_missing.append({"headline": label, "expected": step_pipeline._fmt(v)})
+    ols = stats.get("ols_regression") or {}
+    if ols and not ols.get("error"):
+        for label, v in (
+            ("ols_r2", ols.get("r_squared")),
+            ("ols_bp_p", (ols.get("breusch_pagan") or {}).get("p_value")),
+            ("ols_resid_norm_p", (ols.get("residual_normality") or {}).get("p_value")),
+        ):
+            if v is not None and step_pipeline._fmt(v) not in report_md:
+                headline_missing.append({"headline": label, "expected": step_pipeline._fmt(v)})
+    for idx_p, pt in enumerate(stats.get("paired_tests") or []):
+        if not pt.get("error"):
+            for label, v in ((f"paired_t_p_{idx_p}", pt["paired_t"]["p_value"]), (f"wilcoxon_p_{idx_p}", pt["wilcoxon_signed_rank"]["p_value"])):
+                if v is not None and step_pipeline._fmt(v) not in report_md:
+                    headline_missing.append({"headline": label, "expected": step_pipeline._fmt(v)})
+    for idx_c, ct in enumerate(stats.get("contingency_tests") or []):
+        if not ct.get("error") and ct.get("p_value") is not None:
+            if step_pipeline._fmt(ct["p_value"]) not in report_md:
+                headline_missing.append({"headline": f"chi2_p_{idx_c}", "expected": step_pipeline._fmt(ct["p_value"])})
+    record("report_claims_and_headlines_match", not missing_claims and not headline_missing, {
+        "missing_claims": missing_claims[:10], "headline_missing": headline_missing,
+    })
 
-    # 6. 无 NaN / Infinity
+    # 6. OLS 残差 CSV 一致性
+    resid_ok = True
+    resid_detail: Any = "no_ols"
+    if ols and not ols.get("error") and ols.get("residuals_csv_path"):
+        rp = Path(ols["residuals_csv_path"])
+        if not rp.exists():
+            resid_ok, resid_detail = False, f"missing:{rp.name}"
+        else:
+            with rp.open("r", encoding="utf-8", newline="") as f:
+                rrows = list(csv.reader(f))
+            n_r = max(0, len(rrows) - 1)
+            has_bad = any("nan" in c.lower() or "inf" in c.lower() for r in rrows[1:] for c in r)
+            resid_ok = (n_r == ols.get("n")) and not has_bad
+            resid_detail = {"expected_n": ols.get("n"), "actual_rows": n_r, "has_nan_inf": has_bad}
+    record("ols_residuals_csv_valid", resid_ok, resid_detail)
+
+    # 7. 无 NaN / Infinity
     bad_json = []
     json_targets: list[tuple[str, Any]] = [("cleaning", cleaning), ("stats", stats), ("charts", charts)]
     for opt_name in ("sql_audit.json", "multi_table_summary.json"):
@@ -183,7 +221,7 @@ def verify_output(
             bad_json.append(name)
     record("no_nan_or_inf", not bad_json, {"files_with_non_finite": bad_json})
 
-    # 7. 图表有效性（SVG / PNG / PDF 全格式魔数校验）
+    # 8. 图表有效性（SVG / PNG / PDF 全格式魔数校验）
     bad_charts: list[str] = []
     for ch in charts.get("charts", []):
         if ch.get("skipped"):
@@ -195,7 +233,7 @@ def verify_output(
                 bad_charts.append(err)
     record("charts_valid_all_formats", not bad_charts, {"bad_charts": bad_charts, "formats_exported": charts.get("formats_exported")})
 
-    # 8. step_ledger.jsonl 完整性
+    # 9. step_ledger.jsonl 完整性
     ledger_path = out_dir / "step_ledger.jsonl"
     ledger_entries = []
     ledger_ok = False
@@ -209,16 +247,14 @@ def verify_output(
             ledger_ok = False
     record("step_ledger_valid", ledger_ok, {"entry_count": len(ledger_entries)})
 
-    # 9. 可选：case.json 与 result.json 契约校验
+    # 10. 可选：case.json 与 result.json 契约校验
     if case_json and result_json:
         case_data = json.loads(case_json.read_text(encoding="utf-8"))
         res_data = json.loads(result_json.read_text(encoding="utf-8"))
         req_keys = step_ingest.extract_contract_keys(case_data.get("output_contract"))
         miss_keys = [k for k in req_keys if k not in res_data]
         cid_ok = res_data.get("case_id") == case_data.get("case_id")
-        record("result_case_id_match", cid_ok, {
-            "expected": case_data.get("case_id"), "actual": res_data.get("case_id"),
-        })
+        record("result_case_id_match", cid_ok, {"expected": case_data.get("case_id"), "actual": res_data.get("case_id")})
         record("result_output_contract_keys", not miss_keys, {"missing_keys": miss_keys, "required_count": len(req_keys)})
 
     passed_cnt = sum(1 for c in checks if c["passed"])
@@ -231,7 +267,7 @@ def verify_output(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="科研多步骤数据分析独立核验脚本 v2")
+    parser = argparse.ArgumentParser(description="科研多步骤数据分析独立核验脚本 v3")
     parser.add_argument("--out-dir", required=True, help="输出目录（如 /app/output）")
     parser.add_argument("--case-json", default=None, help="可选：/input/case.json 路径")
     parser.add_argument("--result-json", default=None, help="可选：/app/output/result.json 路径")

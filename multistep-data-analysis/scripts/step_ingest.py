@@ -268,14 +268,9 @@ def infer_column_roles(headers: list[str], rows: list[list[str]], sentinel_set: 
     group_candidates.sort(key=lambda x: (-x[0], x[2], x[1]))
     group_col = group_candidates[0][1] if group_candidates else None
 
-    # 选回归目标列：优先命名匹配，否则仅在没有明显分类任务或连续列>=3时选最后一个连续数值列
-    target_col = None
+    # 选回归目标列：v3 严禁盲目猜测最后一个连续列；仅在语义明确命中时标为候选
     target_named = [c for c in numeric_cols if TARGET_NAME_RE.search(c)]
-    if target_named:
-        target_col = target_named[-1]
-    elif numeric_cols and (group_col is None or len(numeric_cols) >= 3):
-        target_col = numeric_cols[-1]
-
+    target_col = target_named[-1] if target_named else None
     feature_cols = [c for c in numeric_cols if c != target_col]
 
     # 列联表候选（最多取 2 对低基数类别列）
@@ -291,11 +286,102 @@ def infer_column_roles(headers: list[str], rows: list[list[str]], sentinel_set: 
         "categorical_columns": categorical_cols,
         "numeric_columns": numeric_cols,
         "target_column": target_col,
+        "target_source": "column_name_hint" if target_col else "unspecified",
         "feature_columns": feature_cols,
         "categorical_pairs": cat_pairs,
         "other_columns": date_or_text,
         "role_reasons": col_reasons,
     }
+
+
+def _match_header_after_phrase(text: str, phrase_pattern: str, headers: list[str]) -> str | None:
+    """仅匹配紧跟在特定语义短语之后的真实列名（严禁靠裸词泛匹配误触发）。"""
+    if not text or not headers:
+        return None
+    norm_headers = sorted(headers, key=len, reverse=True)
+    header_lookup = {h.lower(): h for h in norm_headers}
+    header_lookup_us = {h.lower().replace("_", " "): h for h in norm_headers}
+    for m in re.finditer(phrase_pattern, text, flags=re.IGNORECASE):
+        tail = m.group(1).strip(" `\"'‘’“”(),.;:：，。；")
+        tl = tail.lower()
+        # 优先精确匹配开头
+        for cand_l, orig in header_lookup.items():
+            if tl == cand_l or tl.startswith(cand_l + " ") or tl.startswith(cand_l + ",") or tl.startswith(cand_l + ";"):
+                return orig
+        for cand_sp, orig in header_lookup_us.items():
+            if tl == cand_sp or tl.startswith(cand_sp + " ") or tl.startswith(cand_sp + ","):
+                return orig
+        # 其次在紧邻的 48 字符窗口内找最近完整单词匹配的列名
+        best_pos = 10**9
+        best_h = None
+        window = tail[:48].lower()
+        for cand_l, orig in header_lookup.items():
+            pat = r"(?<![A-Za-z0-9_])" + re.escape(cand_l) + r"(?![A-Za-z0-9_])"
+            hit = re.search(pat, window)
+            if hit and hit.start() < best_pos:
+                best_pos = hit.start()
+                best_h = orig
+        if best_h is not None:
+            return best_h
+    return None
+
+
+def parse_task_constraints(task_text: str, headers: list[str]) -> dict[str, Any]:
+    """从 task.md 严谨提取显式分析约束（严禁裸词 'group'/'categorical' 误触发或猜测目标列）。"""
+    out: dict[str, Any] = {
+        "target_column": None,
+        "group_column": None,
+        "paired_columns": [],
+        "explicit_sql_queries": [],
+        "evidence": {},
+    }
+    if not task_text or not headers:
+        return out
+
+    # 1. 目标列：关键词后最近列名
+    target_phrases = (
+        r"(?:predict(?:ing)?|regress(?:ing)?|model(?:ing)?)\s+(?:the\s+)?([^\n.。;；]{1,60})",
+        r"(?:target|outcome|response|dependent)\s+(?:column|variable)?\s*(?:is|[:=])\s*([^\n.。;；]{1,60})",
+        r"(?:预测|回归目标|因变量|目标列)\s*(?:为|是|[:：=])?\s*([^\n.。;；]{1,60})",
+    )
+    for pat in target_phrases:
+        h = _match_header_after_phrase(task_text, pat, headers)
+        if h:
+            out["target_column"] = h
+            out["evidence"]["target_column"] = f"matched_phrase:{pat[:28]}"
+            break
+
+    # 2. 分组列：必须是 explicit grouping 表达（禁止裸词 "group" / "categorical" 触发）
+    group_phrases = (
+        r"(?:group(?:ed)?\s+by|stratified\s+by|across\s+(?:different\s+)?)\s*([^\n.。;；]{1,60})",
+        r"(?:compare\s+[^\n.。;；]{1,40}?\s+(?:between|across|by))\s+([^\n.。;；]{1,50})",
+        r"(?:按|依据|根据)\s*([^\n.。;；]{1,30})\s*(?:分组|分类比较|组间比较)",
+        r"(?:分组列|组别列)\s*(?:为|是|[:：=])?\s*([^\n.。;；]{1,50})",
+    )
+    for pat in group_phrases:
+        h = _match_header_after_phrase(task_text, pat, headers)
+        if h:
+            out["group_column"] = h
+            out["evidence"]["group_column"] = f"matched_phrase:{pat[:28]}"
+            break
+
+    # 3. 配对检验：explicit paired <A> and/vs/with <B>
+    pair_pat = r"(?:paired(?:\s+t[\-\s]?test|\s+comparison|\s+wilcoxon)?|配对(?:检验|样本)?)\s*(?:of|between|[:：])?\s*([A-Za-z0-9_\u4e00-\u9fff`\"']+)\s*(?:and|vs\.?|with|和|与)\s*([A-Za-z0-9_\u4e00-\u9fff`\"']+)"
+    hl = {h.lower(): h for h in headers}
+    m_pair = re.search(pair_pat, task_text, flags=re.IGNORECASE)
+    if m_pair:
+        a = m_pair.group(1).strip(" `\"'").lower()
+        b = m_pair.group(2).strip(" `\"'").lower()
+        if a in hl and b in hl and hl[a] != hl[b]:
+            out["paired_columns"] = [[hl[a], hl[b]]]
+            out["evidence"]["paired_columns"] = f"matched:{hl[a]},{hl[b]}"
+
+    # 4. 提取代码块中的显式只读 SQL 语句
+    for idx, m_sql in enumerate(re.finditer(r"```sql\s*(.*?)```", task_text, flags=re.IGNORECASE | re.DOTALL), start=1):
+        stmt = m_sql.group(1).strip()
+        if stmt:
+            out["explicit_sql_queries"].append({"name": f"task_sql_{idx}", "sql": stmt})
+    return out
 
 
 def profile_columns(headers: list[str], rows: list[list[str]]) -> list[dict[str, Any]]:
@@ -491,13 +577,22 @@ def inspect_directory(input_dir: Path) -> dict[str, Any]:
     if not input_dir.exists():
         return {"error": f"input_dir_not_found:{input_dir}", "files": [], "warnings": ["missing_input_dir"]}
 
+    task_md_info: dict[str, Any] = {}
     for p in sorted(input_dir.rglob("*")):
         if not p.is_file():
             continue
         rel = p.relative_to(input_dir).as_posix()
         ext = p.suffix.lower()
         try:
-            if p.name == "case.json" and ext == ".json":
+            if p.name.lower() == "task.md":
+                task_md_info = {
+                    "path": str(p),
+                    "rel_path": rel,
+                    "sha256": sha256_file(p),
+                    "size_bytes": p.stat().st_size,
+                }
+                files_info.append({"kind": "task_md", "rel_path": rel, "path": str(p), "sha256": task_md_info["sha256"], "size_bytes": p.stat().st_size})
+            elif p.name == "case.json" and ext == ".json":
                 data = json.loads(p.read_text(encoding="utf-8"))
                 case_meta = {
                     "case_json_path": str(p),
@@ -533,10 +628,11 @@ def inspect_directory(input_dir: Path) -> dict[str, Any]:
 
     available_libs = {lib: (importlib.util.find_spec(lib) is not None) for lib in OPTIONAL_LIBS}
     return {
-        "schema_version": "multistep-data-analysis/inspection/v2",
+        "schema_version": "multistep-data-analysis/inspection/v3",
         "input_dir": str(input_dir),
         "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
         "case": case_meta,
+        "task_md": task_md_info,
         "available_optional_libs": available_libs,
         "file_count": len(files_info),
         "files": files_info,

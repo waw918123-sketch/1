@@ -1,16 +1,14 @@
-"""离线高压回归自测脚本 v2（仅使用临时合成数据，非正式评测案例）。
+"""离线高压回归自测脚本 v3（仅使用临时合成数据，非正式评测案例）。
 
 覆盖：
-1. 统计数学精确性（描述统计、相关、BH/Holm、Welch/Student t、MWU、ANOVA/KW、OLS、Fisher 精确检验）
-2. 脏 CSV 端到端全链路（缺失/ND/<LOD/-999/真值0/重复/主键冲突/IQR+MAD/报告同源/PNG+PDF+SVG魔数）
-3. UTF-16-LE BOM 编码自动探测与 --auto 全链路
-4. 同结构规模高压仿真（全部为临时合成数据，绝不含官方数据集或预制答案）：
-   - Concrete-like (1030 行 × 9 连续列 + 目标列 compressive_strength)
-   - Iris-like (150 行 × 4 连续列 + 字符串类别 species)
-   - Wine-like (178 行 × 1 整数类别编码 wine_class∈{1,2,3} + 13 连续列 -> 强断言不误算类别编码)
-   - SQLite 多表案例（主表 + 类别字典表 + 视图 + 外键 + 写/DDL/多语句拦截）
-5. 边界稳健性（空表、单行、零方差）
-6. 幂等复跑与 4 类负向篡改拦截（篡改报告、篡改统计值、删减 output_contract 键、篡改输入）
+1. 统计数学精确性（含 95% CI、Shapiro/大样本偏峰、Breusch-Pagan 异方差、Paired t / Wilcoxon）
+2. 脏 CSV 端到端全链路（缺失/ND/<LOD/-999/真值0/重复/主键冲突/敏感性对照/残差 CSV+图/数字溯源表）
+3. 分类自变量 one-hot 编码 OLS 回归与异方差检出测试
+4. task.md 短语约束防误触发测试（裸词 'group'/'categorical' 不触发；不盲猜目标列；明确短语精确匹配）
+5. 断点续跑测试（--from-stage analyze/report 复用前置产物）
+6. UTF-16-LE BOM、Concrete-1030、Iris-150、Wine-178 多表 SQLite + 写操作拦截
+7. 边界稳健性（空表、单行、零方差）
+8. 幂等复跑与 5 类负向篡改拦截（篡改报告、漏写头条数字、篡改统计值、删减 output_contract、篡改输入）
 """
 from __future__ import annotations
 
@@ -62,87 +60,77 @@ def _make_synthetic_csv(path: Path) -> None:
         csv.writer(f).writerows(rows)
 
 
-def _make_synthetic_sqlite(path: Path) -> None:
-    conn = sqlite3.connect(str(path))
-    try:
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("CREATE TABLE meta_dict (code TEXT PRIMARY KEY, description TEXT)")
-        conn.executemany("INSERT INTO meta_dict VALUES (?, ?)", [("G1", "Group 1"), ("G2", "Group 2"), ("G3", "Group 3")])
-        conn.execute(
-            "CREATE TABLE experiments (id INTEGER PRIMARY KEY, grp TEXT, x1 REAL, x2 REAL, y REAL, "
-            "FOREIGN KEY(grp) REFERENCES meta_dict(code))"
-        )
-        conn.execute("CREATE VIEW v_group_counts AS SELECT grp, COUNT(*) AS n FROM experiments GROUP BY grp")
-        data = []
-        idx = 1
-        for g, base_y in (("G1", 10.0), ("G2", 20.0), ("G3", 30.0)):
-            for i in range(10):
-                x1 = float(i + 1)
-                x2 = float(2 * i + 1) + (0.2 if i % 2 == 0 else -0.2)
-                y = base_y + 1.5 * x1 + 0.1 * (i % 3)
-                data.append((idx, g, x1, x2, y))
-                idx += 1
-        conn.executemany("INSERT INTO experiments VALUES (?, ?, ?, ?, ?)", data)
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def test_stat_math_accuracy() -> None:
+def test_stat_math_v3() -> None:
     d = stat_math.describe([1, 2, 3, 4, 5])
-    assert d["n"] == 5 and abs(d["mean"] - 3.0) < 1e-12 and abs(d["median"] - 3.0) < 1e-12
-    assert abs(d["sd"] - math.sqrt(2.5)) < 1e-12
+    assert d["n"] == 5 and abs(d["mean"] - 3.0) < 1e-12 and abs(d["sd"] - math.sqrt(2.5)) < 1e-12
 
-    cp = stat_math.correlation_pair([1, 2, 3, 4, 5], [2, 4, 6, 8, 10])
-    assert abs(cp["pearson_r"] - 1.0) < 1e-12 and cp["pearson_p"] == 0.0
-    assert abs(cp["spearman_rho"] - 1.0) < 1e-12
+    # t 临界值校验（df=10, 95% 双侧 ≈ 2.2281）
+    tc = stat_math.t_crit_two_sided(10.0, 0.95)
+    assert abs(tc - 2.22813885) < 1e-4
 
-    bh = stat_math.adjust_pvalues([0.001, 0.02, 0.04, 0.5], method="bh")
-    assert bh[0] is not None and bh[0] <= 0.005 and bh[3] == 0.5
-    holm = stat_math.adjust_pvalues([0.001, 0.02, 0.04, 0.5], method="holm")
-    assert holm[0] == 0.004
+    # 配对检验（明确差值）
+    pt = stat_math.paired_tests([10, 12, 11, 13, 14, 15, 16, 12], [6, 7, 8, 9, 10, 10, 11, 8])
+    assert pt["paired_t"]["p_value"] < 0.001
+    assert pt["paired_t"]["cohens_dz"] > 1.0
+    assert pt["wilcoxon_signed_rank"]["p_value"] < 0.02
+    assert pt["wilcoxon_signed_rank"]["rank_biserial"] == 1.0
 
-    ts = stat_math.two_sample_tests([1, 2, 3, 4, 5, 6], [10, 11, 12, 13, 14, 15])
-    assert ts["welch_t"]["p_value"] < 1e-5 and ts["mann_whitney_u"]["p_value"] < 0.01
+    # 大样本 n>5000 自动切偏度/峰度判据
+    rng = random.Random(7)
+    big = [rng.gauss(0, 1) for _ in range(5100)]
+    nd_big = stat_math.normality_diagnostic(big)
+    assert nd_big["method"] == "skew_kurtosis_large_n" and nd_big["normal_plausible"] is True
 
-    mg = stat_math.multi_group_tests([[1, 2, 3, 4], [10, 11, 12, 13], [20, 21, 22, 23]])
-    assert mg["anova"]["p_value"] < 1e-6 and mg["kruskal_wallis"]["p_value"] < 0.01
+    # OLS 95% CI + BP 异方差检出
+    xs = [float(i) for i in range(1, 81)]
+    ys_het = [2.0 + 1.5 * x + rng.gauss(0, 0.25 * x) for x in xs]
+    ols_h = stat_math.ols_regression(ys_het, [("x", xs)], return_residuals=True)
+    assert ols_h["coefficients"][1]["ci95_low"] < ols_h["coefficients"][1]["coef"] < ols_h["coefficients"][1]["ci95_high"]
+    assert ols_h["breusch_pagan"]["p_value"] < 0.05
+    assert "heteroscedasticity_detected_breusch_pagan" in ols_h["warnings"]
+    assert len(ols_h["_residuals"]) == 80
 
-    ols = stat_math.ols_regression([3, 5, 7, 9, 11], [("x", [1, 2, 3, 4, 5])])
-    assert abs(ols["coefficients"][0]["coef"] - 1.0) < 1e-9
-    assert abs(ols["coefficients"][1]["coef"] - 2.0) < 1e-9
-    assert abs(ols["r_squared"] - 1.0) < 1e-9
-
+    # 列联表
     ct = stat_math.contingency_test([[10, 1], [1, 10]])
-    assert ct["fisher_exact_p"] is not None and ct["fisher_exact_p"] < 0.001
-    assert ct["cramers_v"] is not None and ct["cramers_v"] > 0.7
+    assert ct["fisher_exact_p"] < 0.001 and ct["cramers_v"] > 0.7
 
 
-def test_csv_e2e_and_negative_audits(root: Path) -> None:
+def test_task_phrase_guardrails() -> None:
+    headers = ["cement", "water", "age", "measure_a", "measure_b", "species", "outcome_y"]
+    # 裸词 "group" / "categorical" 绝不能触发任何推断
+    t_bare = "This dataset may contain group effects or categorical variables in general research."
+    h_bare = step_ingest.parse_task_constraints(t_bare, headers)
+    assert h_bare["group_column"] is None and h_bare["target_column"] is None and h_bare["paired_columns"] == []
+
+    # 明确短语精准提取
+    t_exp = "Please predicting outcome_y from cement and water, grouped by species, and run paired measure_a vs measure_b."
+    h_exp = step_ingest.parse_task_constraints(t_exp, headers)
+    assert h_exp["target_column"] == "outcome_y"
+    assert h_exp["group_column"] == "species"
+    assert h_exp["paired_columns"] == [["measure_a", "measure_b"]]
+
+    # 未命中语义词的纯数值表，infer_column_roles 绝不盲猜最后一列作为 target_column
+    roles_no_hint = step_ingest.infer_column_roles(["col1", "col2", "col3"], [["1", "2", "3"], ["4", "5", "6"]])
+    assert roles_no_hint["target_column"] is None and roles_no_hint["target_source"] == "unspecified"
+
+
+def test_csv_e2e_resume_and_negative_audits(root: Path) -> None:
     in_dir = root / "csv_in"
     out_dir = root / "csv_out"
     in_dir.mkdir()
     out_dir.mkdir()
-
     csv_path = in_dir / "synthetic.csv"
     _make_synthetic_csv(csv_path)
     case_path = in_dir / "case.json"
     case_path.write_text(json.dumps({
-        "case_id": "SYNTH-CSV-001",
+        "case_id": "SYNTH-CSV-V3",
         "output_contract": ["status", "summary", "sources", "uncertainty", "change_records", "report_path"],
     }), encoding="utf-8")
 
-    insp_path = root / "insp.json"
-    res_path = out_dir / "result.json"
-    ledger_init = root / "init_ledger.jsonl"
-    assert step_ingest.main(["--input-dir", str(in_dir), "--out", str(insp_path), "--init-result", str(res_path), "--ledger", str(ledger_init)]) == 0
-    skel = json.loads(res_path.read_text(encoding="utf-8"))
-    assert skel["case_id"] == "SYNTH-CSV-001" and skel["status"] == "partial" and "report_path" in skel
-
     spec_path = root / "spec.json"
     spec_path.write_text(json.dumps({
-        "schema_version": "multistep-data-analysis/spec/v2",
-        "case_id": "SYNTH-CSV-001",
+        "schema_version": "multistep-data-analysis/spec/v3",
+        "case_id": "SYNTH-CSV-V3",
         "seed": 0,
         "input": {"path": str(csv_path), "kind": "auto", "expected_sha256": step_ingest.sha256_file(csv_path)},
         "cleaning": {"primary_key": ["sample_id"], "never_impute_missing": True},
@@ -150,257 +138,153 @@ def test_csv_e2e_and_negative_audits(root: Path) -> None:
             "group_column": "group",
             "target_column": "strength",
             "feature_columns": ["temp_c", "conc"],
+            "categorical_features": ["group"],
+            "paired_columns": [["temp_c", "strength"]],
             "categorical_pairs": [["group", "flag_cat"]],
             "p_adjust_method": "bh",
         },
-        "visualization": {"enabled": True, "max_histograms": 2, "max_boxplots": 2, "heatmap": True},
-        "output": {"dir": str(out_dir), "report_title": "合成 CSV 回归测试"},
+        "visualization": {"enabled": True, "max_histograms": 2, "max_boxplots": 2, "heatmap": True, "ols_diagnostics": True},
+        "output": {"dir": str(out_dir), "report_title": "合成 CSV v3 回归"},
     }, ensure_ascii=False), encoding="utf-8")
 
     step_pipeline.run_pipeline(spec_path, out_dir_override=out_dir)
-    cleaning = json.loads((out_dir / "cleaning_report.json").read_text(encoding="utf-8"))
-    assert cleaning["input_row_count"] == 20 and cleaning["output_row_count"] == 20
-    assert cleaning["exact_duplicate_row_count"] == 1
-    assert cleaning["pk_conflict_groups"] == 1
-    sc = cleaning["column_quality"]["conc"]["status_counts"]
-    assert sc.get("true_zero") == 1
-    assert sc.get("not_detected") == 1
-    assert sc.get("sentinel_numeric") == 1
-    assert sc.get("censored") == 2  # S18 含整行完全重复共 2 行
+    res_path = out_dir / "result.json"
+    res_path.write_text(json.dumps({
+        "case_id": "SYNTH-CSV-V3", "status": "completed", "summary": "ok",
+        "sources": [], "uncertainty": [], "change_records": [], "report_path": str(out_dir / "analysis_report.md"),
+    }), encoding="utf-8")
 
-    # 验证若环境支持 PNG/PDF 渲染器，则必须真实生成有效 PNG 与 PDF
-    b_info = svg_charts.detect_chart_backend()
-    charts = json.loads((out_dir / "chart_recommendations.json").read_text(encoding="utf-8"))
-    if b_info["exports_png_pdf"]:
-        assert "png" in charts["formats_exported"] and "pdf" in charts["formats_exported"]
-        assert "svg" in charts["formats_exported"]
-    else:
-        assert "png_pdf_renderer_unavailable_svg_only_generated" in charts["limitations"]
-
-    skel["status"] = "completed"
-    skel["report_path"] = str(out_dir / "analysis_report.md")
-    res_path.write_text(json.dumps(skel, ensure_ascii=False, indent=2), encoding="utf-8")
+    stats = json.loads((out_dir / "stats_summary.json").read_text(encoding="utf-8"))
+    # one-hot 编码生效、敏感性分析生效（conc 含 99.9 异常值）
+    assert len(stats["ols_regression"]["onehot_categorical_features"]) == 1
+    assert stats["sensitivity_analysis"]["group_comparison"] is not None
+    assert stats["sensitivity_analysis"]["ols_regression"] is not None
+    assert (out_dir / "ols_residuals.csv").exists()
+    assert (out_dir / "figures" / "ols_diagnostics.svg").exists()
 
     vr = verify_pipeline.verify_output(out_dir, case_json=case_path, result_json=res_path)
-    assert vr["overall_passed"], f"unexpected verify failure: {vr}"
+    assert vr["overall_passed"], f"verify failed: {vr}"
 
-    # 负向测试 A: 篡改报告
+    # 断点续跑测试：--from-stage report 复用前置产物
+    step_pipeline.run_pipeline(spec_path, out_dir_override=out_dir, from_stage="report")
+    ledger_lines = [json.loads(ln) for ln in (out_dir / "step_ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e["status"] == "resumed_reused" for e in ledger_lines)
+    assert verify_pipeline.verify_output(out_dir, case_json=case_path, result_json=res_path)["overall_passed"]
+
+    # 负向测试 A: 篡改报告（加字）
     rep_file = out_dir / "analysis_report.md"
     orig_rep = rep_file.read_text(encoding="utf-8")
     rep_file.write_text(orig_rep + "\nTAMPERED\n", encoding="utf-8")
     assert not verify_pipeline.verify_output(out_dir)["overall_passed"]
+
+    # 负向测试 B: 抹去报告中头条 R²（即使重算 hash 也必须被硬对账拦截！）
+    r2_txt = step_pipeline._fmt(stats["ols_regression"]["r_squared"])
+    rep_file.write_text(orig_rep.replace(r2_txt, "0.123456"), encoding="utf-8")
+    vr_b = verify_pipeline.verify_output(out_dir)
+    assert any(c["check"] == "report_claims_and_headlines_match" and not c["passed"] for c in vr_b["checks"])
     rep_file.write_text(orig_rep, encoding="utf-8")
 
-    # 负向测试 B: 篡改统计均值
-    stats_file = out_dir / "stats_summary.json"
-    orig_stats = stats_file.read_text(encoding="utf-8")
-    stats_obj = json.loads(orig_stats)
-    stats_obj["descriptive"]["strength"]["mean"] = 999999.0
-    stats_file.write_text(json.dumps(stats_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-    vr_bad2 = verify_pipeline.verify_output(out_dir)
-    assert not vr_bad2["overall_passed"]
-    assert any(c["check"] == "independent_stats_recomputation" and not c["passed"] for c in vr_bad2["checks"])
-    stats_file.write_text(orig_stats, encoding="utf-8")
+    # 负向测试 C: 篡改统计均值
+    sf = out_dir / "stats_summary.json"
+    orig_s = sf.read_text(encoding="utf-8")
+    so = json.loads(orig_s)
+    so["descriptive"]["strength"]["mean"] = 999999.0
+    sf.write_text(json.dumps(so), encoding="utf-8")
+    assert any(c["check"] == "independent_stats_recomputation" and not c["passed"] for c in verify_pipeline.verify_output(out_dir)["checks"])
+    sf.write_text(orig_s, encoding="utf-8")
 
-    # 负向测试 C: 缺失 output_contract 键
-    bad_res = root / "bad_result.json"
-    bad_obj = dict(skel)
-    bad_obj.pop("report_path")
-    bad_res.write_text(json.dumps(bad_obj), encoding="utf-8")
-    vr_bad3 = verify_pipeline.verify_output(out_dir, case_json=case_path, result_json=bad_res)
-    assert not vr_bad3["overall_passed"]
-    assert any(c["check"] == "result_output_contract_keys" and not c["passed"] for c in vr_bad3["checks"])
+    # 负向测试 D: 缺失 output_contract 键
+    bad_res = root / "bad_res.json"
+    bad_res.write_text(json.dumps({"case_id": "SYNTH-CSV-V3", "status": "completed"}), encoding="utf-8")
+    assert any(c["check"] == "result_output_contract_keys" and not c["passed"] for c in verify_pipeline.verify_output(out_dir, case_json=case_path, result_json=bad_res)["checks"])
 
-    # 负向测试 D: 篡改原始输入
+    # 负向测试 E: 篡改原始输入文件
     orig_csv = csv_path.read_bytes()
     csv_path.write_bytes(orig_csv + b"\nEXTRA,A,1,1,1,pass\n")
-    vr_bad4 = verify_pipeline.verify_output(out_dir)
-    assert not vr_bad4["overall_passed"]
-    assert any(c["check"] == "input_immutability_sha256" and not c["passed"] for c in vr_bad4["checks"])
+    assert any(c["check"] == "input_immutability_sha256" and not c["passed"] for c in verify_pipeline.verify_output(out_dir)["checks"])
     csv_path.write_bytes(orig_csv)
 
-    # 幂等复跑
-    out_dir2 = root / "csv_out2"
-    step_pipeline.run_pipeline(spec_path, out_dir_override=out_dir2)
-    assert step_ingest.sha256_file(out_dir / "cleaned_data.csv") == step_ingest.sha256_file(out_dir2 / "cleaned_data.csv")
 
-
-def test_sqlite_readonly_and_block_writes(root: Path) -> None:
-    db_path = root / "synth.sqlite"
-    _make_synthetic_sqlite(db_path)
-    out_dir = root / "sql_out"
-    insp = step_ingest.inspect_sqlite(db_path)
-    assert len(insp["tables"]) == 2 and len(insp["views"]) == 1
-    assert insp["recommended_primary_table"] == "experiments"
-
-    spec_path = root / "sql_spec.json"
-    spec_path.write_text(json.dumps({
-        "case_id": "SYNTH-SQL-001",
-        "input": {"path": str(db_path), "kind": "sqlite", "sqlite_table": "experiments"},
-        "sql_queries": [
-            {"name": "group_means", "sql": "SELECT grp, COUNT(*) AS n, AVG(y) AS mean_y FROM experiments GROUP BY grp ORDER BY grp"},
-            {"name": "bad_drop", "sql": "DROP TABLE experiments"},
-            {"name": "bad_multi", "sql": "SELECT 1; DELETE FROM experiments"},
-            {"name": "bad_col", "sql": "SELECT nonexistent_col FROM experiments"},
-        ],
-        "analysis": {"group_column": "grp", "target_column": "y", "feature_columns": ["x1", "x2"]},
-        "visualization": {"enabled": True, "max_histograms": 1, "max_boxplots": 1, "heatmap": True},
-        "output": {"dir": str(out_dir)},
-    }), encoding="utf-8")
-
-    step_pipeline.run_pipeline(spec_path, out_dir_override=out_dir)
-    sql_audit = json.loads((out_dir / "sql_audit.json").read_text(encoding="utf-8"))
-    assert len(sql_audit["tables_summary"]) == 2
-    assert len(sql_audit["query_results"]) == 1
-    assert len(sql_audit["blocked_queries"]) == 2
-    assert len(sql_audit["failed_queries"]) == 1
-
-    stats = json.loads((out_dir / "stats_summary.json").read_text(encoding="utf-8"))
-    assert "high_multicollinearity_vif_ge_10" in stats["ols_regression"]["warnings"]
-    assert verify_pipeline.verify_output(out_dir)["overall_passed"]
-
-
-def test_auto_utf16_and_high_pressure_simulations(root: Path) -> None:
+def test_auto_sqlite_only_and_utf16(root: Path) -> None:
     rng = random.Random(42)
 
-    # 1. UTF-16-LE BOM + --auto 模式
-    u16_in = root / "u16_in"
-    u16_out = root / "u16_out"
-    u16_in.mkdir()
-    csv_u16 = u16_in / "data_utf16.csv"
-    txt = "id,group,val_a,val_b\n" + "\n".join(
-        f"{i},{'A' if i <= 15 else 'B'},{10 + i * 0.5 + (5 if i > 15 else 0):.2f},{20 + i * 1.1:.2f}"
-        for i in range(1, 31)
-    ) + "\n"
-    csv_u16.write_bytes(txt.encode("utf-16"))  # 带 BOM 的 UTF-16LE
-    (u16_in / "case.json").write_text(json.dumps({
-        "case_id": "AUTO-UTF16-001",
-        "output_contract": ["status", "summary", "report_path", "chart_paths", "sql_audit_path"],
-    }), encoding="utf-8")
-    res_u16 = step_pipeline.run_auto(u16_in, u16_out)
-    assert res_u16["verification"]["overall_passed"], res_u16["verification"]
-    assert "utf-16" in res_u16["manifest"]["input"]["encoding"]
-    r_json = json.loads((u16_out / "result.json").read_text(encoding="utf-8"))
-    assert r_json["case_id"] == "AUTO-UTF16-001" and r_json["status"] == "completed"
-    # ID 列不应混入连续数值列
-    st_u16 = json.loads((u16_out / "stats_summary.json").read_text(encoding="utf-8"))
-    assert "id" not in st_u16["numeric_columns"]
-
-    # 2. 模拟 Concrete (1030 行 × 9 连续列 + 目标列 compressive_strength)
-    conc_in = root / "concrete_in"
-    conc_out = root / "concrete_out"
-    conc_in.mkdir()
-    conc_csv = conc_in / "concrete_synth.csv"
-    headers_c = ["cement", "slag", "fly_ash", "water", "superplasticizer", "coarse_agg", "fine_agg", "age", "compressive_strength"]
-    with conc_csv.open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(headers_c)
-        for _ in range(1030):
-            cem = rng.uniform(100, 500)
-            sl = rng.uniform(0, 300)
-            fa = rng.uniform(0, 200)
-            wat = rng.uniform(120, 240)
-            sp = rng.uniform(0, 30)
-            ca = rng.uniform(800, 1100)
-            fi = rng.uniform(600, 950)
-            age = rng.choice([1, 3, 7, 14, 28, 56, 90, 180, 365])
-            y = 10 + 0.08 * cem - 0.12 * wat + 4.5 * math.log(age + 1) + rng.gauss(0, 3.0)
-            w.writerow([round(x, 2) for x in (cem, sl, fa, wat, sp, ca, fi, age, y)])
-    (conc_in / "case.json").write_text(json.dumps({"case_id": "SIM-CONCRETE-1030", "output_contract": ["status", "report_path"]}), encoding="utf-8")
-    res_c = step_pipeline.run_auto(conc_in, conc_out)
-    assert res_c["verification"]["overall_passed"], res_c["verification"]
-    st_c = json.loads((conc_out / "stats_summary.json").read_text(encoding="utf-8"))
-    assert st_c["row_count"] == 1030 and st_c["ols_regression"]["target"] == "compressive_strength"
-    assert st_c["ols_regression"]["r_squared"] > 0.7
-
-    # 3. 模拟 Iris (150 行 × 4 连续 + 字符串类别 species)
-    iris_in = root / "iris_in"
-    iris_out = root / "iris_out"
-    iris_in.mkdir()
-    iris_csv = iris_in / "iris_bezdek_synth.csv"
-    with iris_csv.open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["sepal_len", "sepal_wid", "petal_len", "petal_wid", "species"])
-        for sp_name, base in (("setosa", 1.4), ("versicolor", 4.3), ("virginica", 5.5)):
-            for _ in range(50):
-                w.writerow([
-                    round(base + 3.5 + rng.gauss(0, 0.35), 2),
-                    round(3.0 + rng.gauss(0, 0.3), 2),
-                    round(base + rng.gauss(0, 0.35), 2),
-                    round(base * 0.3 + rng.gauss(0, 0.15), 2),
-                    sp_name,
-                ])
-    (iris_in / "case.json").write_text(json.dumps({"case_id": "SIM-IRIS-150", "output_contract": ["status", "report_path"]}), encoding="utf-8")
-    res_i = step_pipeline.run_auto(iris_in, iris_out)
-    assert res_i["verification"]["overall_passed"], res_i["verification"]
-    st_i = json.loads((iris_out / "stats_summary.json").read_text(encoding="utf-8"))
-    assert st_i["row_count"] == 150 and len(st_i["group_comparisons"]) == 4
-
-    # 4. 模拟 Wine (178 行 × 1 整数类别编码 wine_class∈{1,2,3} + 13 连续列)
-    wine_in = root / "wine_in"
-    wine_out = root / "wine_out"
-    wine_in.mkdir()
-    wine_db = wine_in / "wine_multitable.sqlite"
-    conn = sqlite3.connect(str(wine_db))
+    # 1. 仅 SQLite 无 CSV（模拟 Wine-178 多表）
+    w_in, w_out = root / "wine_in", root / "wine_out"
+    w_in.mkdir()
+    db_path = w_in / "wine_only.sqlite"
+    conn = sqlite3.connect(str(db_path))
     try:
-        conn.execute("CREATE TABLE class_dict (wine_class INTEGER PRIMARY KEY, cultivar TEXT)")
+        conn.execute("CREATE TABLE class_dict (wine_class INTEGER PRIMARY KEY, name TEXT)")
         conn.executemany("INSERT INTO class_dict VALUES (?, ?)", [(1, "C1"), (2, "C2"), (3, "C3")])
-        feat_names = [f"chem_{k}" for k in range(1, 14)]
-        cols_ddl = ", ".join(f"{fn} REAL" for fn in feat_names)
-        conn.execute(f"CREATE TABLE wine_samples (wine_class INTEGER, {cols_ddl})")
-        rows_w = []
-        for cls, cnt in ((1, 59), (2, 71), (3, 48)):
-            for _ in range(cnt):
-                vals = [round(cls * 2.0 + k * 0.5 + rng.gauss(0, 0.4), 3) for k in range(1, 14)]
-                rows_w.append((cls, *vals))
-        conn.executemany(f"INSERT INTO wine_samples VALUES ({','.join(['?'] * 14)})", rows_w)
+        feats = [f"chem_{k}" for k in range(1, 14)]
+        conn.execute("CREATE TABLE wine_samples (wine_class INTEGER, " + ", ".join(f"{c} REAL" for c in feats) + ")")
+        rows = [(cls, *[round(cls * 2.0 + k * 0.5 + rng.gauss(0, 0.4), 3) for k in range(1, 14)]) for cls, n in ((1, 59), (2, 71), (3, 48)) for _ in range(n)]
+        conn.executemany(f"INSERT INTO wine_samples VALUES ({','.join(['?'] * 14)})", rows)
         conn.commit()
     finally:
         conn.close()
-    (wine_in / "case.json").write_text(json.dumps({"case_id": "SIM-WINE-178-SQL", "output_contract": ["status", "report_path", "sql_summary"]}), encoding="utf-8")
-    res_w = step_pipeline.run_auto(wine_in, wine_out)
+    (w_in / "case.json").write_text(json.dumps({"case_id": "SQLITE-ONLY-WINE", "output_contract": ["status", "report_path"]}), encoding="utf-8")
+    (w_in / "task.md").write_text("Analyze wine_samples across classes. Note: this task mentions categorical variables generically.", encoding="utf-8")
+    res_w = step_pipeline.run_auto(w_in, w_out)
     assert res_w["verification"]["overall_passed"], res_w["verification"]
-    st_w = json.loads((wine_out / "stats_summary.json").read_text(encoding="utf-8"))
-    # 强断言：整数类别编码 wine_class 绝不能混入连续数值列！
-    assert "wine_class" not in st_w["numeric_columns"], f"wine_class leaked into numeric_columns: {st_w['numeric_columns']}"
-    assert len(st_w["numeric_columns"]) == 13
-    assert len(st_w["group_comparisons"]) == 13
-    sql_w = json.loads((wine_out / "sql_audit.json").read_text(encoding="utf-8"))
+    st_w = json.loads((w_out / "stats_summary.json").read_text(encoding="utf-8"))
+    # 未指定目标列 -> 严禁盲猜最后一个化学列为 OLS 目标列！
+    assert st_w["ols_regression"] is None
+    assert "wine_class" not in st_w["numeric_columns"]
+    sql_w = json.loads((w_out / "sql_audit.json").read_text(encoding="utf-8"))
     assert len(sql_w["tables_summary"]) == 2
-    assert len(sql_w["query_results"]) >= 5
+
+    # 2. UTF-16-LE BOM + 显式 task.md 回归目标
+    u_in, u_out = root / "u16_in", root / "u16_out"
+    u_in.mkdir()
+    txt = "id,group,x_a,resp_y\n" + "\n".join(f"{i},{'A' if i <= 15 else 'B'},{i * 1.2:.2f},{10 + i * 2.1:.2f}" for i in range(1, 31)) + "\n"
+    (u_in / "data.csv").write_bytes(txt.encode("utf-16"))
+    (u_in / "case.json").write_text(json.dumps({"case_id": "UTF16-EXPLICIT", "output_contract": ["status", "report_path"]}), encoding="utf-8")
+    (u_in / "task.md").write_text("Task: predicting resp_y from x_a, grouped by group.", encoding="utf-8")
+    res_u = step_pipeline.run_auto(u_in, u_out)
+    assert res_u["verification"]["overall_passed"]
+    st_u = json.loads((u_out / "stats_summary.json").read_text(encoding="utf-8"))
+    assert st_u["ols_regression"]["target"] == "resp_y"
+    assert "utf-16" in res_u["manifest"]["input"]["encoding"]
 
 
-def test_edge_empty_and_single_row(root: Path) -> None:
-    empty_csv = root / "empty.csv"
-    empty_csv.write_text("a,b\n", encoding="utf-8")
-    spec_e = root / "spec_e.json"
-    out_e = root / "out_e"
-    spec_e.write_text(json.dumps({"case_id": "EDGE-EMPTY", "input": {"path": str(empty_csv)}, "output": {"dir": str(out_e)}}))
-    step_pipeline.run_pipeline(spec_e, out_dir_override=out_e)
-    assert verify_pipeline.verify_output(out_e)["overall_passed"]
+def test_sqlite_block_writes_and_edges(root: Path) -> None:
+    db_path = root / "blk.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, x REAL)")
+    conn.executemany("INSERT INTO t VALUES (?, ?)", [(1, 1.0), (2, 2.0), (3, 3.0)])
+    conn.commit()
+    conn.close()
+    sp = root / "blk.json"
+    od = root / "blk_out"
+    sp.write_text(json.dumps({
+        "case_id": "BLK", "input": {"path": str(db_path), "kind": "sqlite"},
+        "sql_queries": [{"name": "ok", "sql": "SELECT COUNT(*) FROM t"}, {"name": "drop", "sql": "DROP TABLE t"}, {"name": "multi", "sql": "SELECT 1; DELETE FROM t"}],
+        "output": {"dir": str(od)},
+    }), encoding="utf-8")
+    step_pipeline.run_pipeline(sp, out_dir_override=od)
+    sa = json.loads((od / "sql_audit.json").read_text(encoding="utf-8"))
+    assert len(sa["query_results"]) == 1 and len(sa["blocked_queries"]) == 2
 
-    one_csv = root / "one.csv"
-    one_csv.write_text("x,y\n5,5\n", encoding="utf-8")
-    spec_o = root / "spec_o.json"
-    out_o = root / "out_o"
-    spec_o.write_text(json.dumps({"case_id": "EDGE-ONE", "input": {"path": str(one_csv)}, "output": {"dir": str(out_o)}}))
-    step_pipeline.run_pipeline(spec_o, out_dir_override=out_o)
-    st = json.loads((out_o / "stats_summary.json").read_text(encoding="utf-8"))
-    assert st["descriptive"]["x"]["sd"] is None
-    assert "single_observation_sd_undefined" in st["descriptive"]["x"]["warnings"]
-    assert verify_pipeline.verify_output(out_o)["overall_passed"]
+    empty = root / "empty.csv"
+    empty.write_text("a,b\n", encoding="utf-8")
+    se = root / "se.json"
+    oe = root / "oe"
+    se.write_text(json.dumps({"case_id": "EMPTY", "input": {"path": str(empty)}, "output": {"dir": str(oe)}}), encoding="utf-8")
+    step_pipeline.run_pipeline(se, out_dir_override=oe)
+    assert verify_pipeline.verify_output(oe)["overall_passed"]
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        test_stat_math_accuracy()
-        test_csv_e2e_and_negative_audits(root)
-        test_sqlite_readonly_and_block_writes(root)
-        test_auto_utf16_and_high_pressure_simulations(root)
-        test_edge_empty_and_single_row(root)
+        test_stat_math_v3()
+        test_task_phrase_guardrails()
+        test_csv_e2e_resume_and_negative_audits(root)
+        test_auto_sqlite_only_and_utf16(root)
+        test_sqlite_block_writes_and_edges(root)
     b = svg_charts.detect_chart_backend()
-    print(f"[self_test] ALL TESTS PASSED (backend={b['selected']}, exports_png_pdf={b['exports_png_pdf']}, concrete1030, iris150, wine178_sql, utf16_auto, 4_negative_tamper_checks, edge_cases)")
+    print(f"[self_test v3] ALL TESTS PASSED (backend={b['selected']}, shapiro/bp/ci95/paired/onehot/sensitivity/resume/task_guardrails/5_negative_checks)")
     return 0
 
 

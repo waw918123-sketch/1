@@ -648,3 +648,124 @@ def render_corr_heatmap(
         return {"skipped": False, "path": str(out_path), "files": files, "backend": "pillow", "chart_type": "correlation_heatmap", "k": k}
 
     return {"skipped": False, "path": str(out_path), "files": files, "backend": "svg_only", "chart_type": "correlation_heatmap", "k": k}
+
+
+def render_ols_diagnostics(
+    fitted: Sequence[float],
+    residuals: Sequence[float],
+    target_name: str,
+    out_path: Path,
+    backend: str = "auto",
+) -> dict[str, Any]:
+    """OLS 残差诊断双子图：左 Residuals vs Fitted，右 Normal Q-Q（标准化残差）。"""
+    pairs = [(float(f), float(r)) for f, r in zip(fitted, residuals) if stat_math.is_finite_number(f) and stat_math.is_finite_number(r)]
+    if len(pairs) < 5:
+        return {"skipped": True, "reason": "fewer_than_5_residuals"}
+    n = len(pairs)
+    fvals = [p[0] for p in pairs]
+    rvals = [p[1] for p in pairs]
+    mean_r = sum(rvals) / n
+    sd_r = math.sqrt(max(1e-18, sum((x - mean_r) ** 2 for x in rvals) / max(1, n - 1)))
+    std_r_sorted = sorted((x - mean_r) / sd_r for x in rvals)
+    theo_q = [stat_math.norm_ppf((i + 0.5) / n) for i in range(n)]
+    title = f"OLS Diagnostics: {target_name}"
+    subtitle = f"n={n} | Left: Residuals vs Fitted (homoscedasticity check) | Right: Normal Q-Q"
+    chosen = _resolve_backend(backend)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    files: dict[str, str] = {}
+
+    if chosen == "matplotlib":
+        plt = _configure_matplotlib()
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.6, 4.4), dpi=150)
+        ax1.scatter(fvals, rvals, s=14, color=PALETTE[0], alpha=0.58, edgecolors="none")
+        ax1.axhline(0.0, color=PALETTE[1], linestyle="--", linewidth=1.4)
+        ax1.set_title("Residuals vs Fitted", fontsize=10.5)
+        ax1.set_xlabel("Fitted value")
+        ax1.set_ylabel("Residual")
+        ax1.grid(color="#e5e7eb", linewidth=0.8)
+        ax2.scatter(theo_q, std_r_sorted, s=14, color=PALETTE[2], alpha=0.65, edgecolors="none")
+        qlo, qhi = min(theo_q[0], std_r_sorted[0]), max(theo_q[-1], std_r_sorted[-1])
+        ax2.plot([qlo, qhi], [qlo, qhi], color=PALETTE[1], linestyle="--", linewidth=1.4)
+        ax2.set_title("Normal Q-Q (std residuals)", fontsize=10.5)
+        ax2.set_xlabel("Theoretical quantile")
+        ax2.set_ylabel("Sample quantile")
+        ax2.grid(color="#e5e7eb", linewidth=0.8)
+        fig.suptitle(f"{title}\n{subtitle}", fontsize=10.5)
+        fig.tight_layout()
+        for ext, dpi in (("svg", None), ("png", 300), ("pdf", None)):
+            fp = out_path.with_suffix(f".{ext}")
+            fig.savefig(str(fp), dpi=dpi) if dpi else fig.savefig(str(fp))
+            files[ext] = str(fp)
+        plt.close(fig)
+        return {"skipped": False, "path": str(out_path), "files": files, "backend": "matplotlib", "chart_type": "ols_diagnostics", "n": n}
+
+    w, h = 920, 440
+    # 左面板 & 右面板几何范围
+    p1l, p1t, p1w, p1h = 68, 72, 360, 296
+    p2l, p2t, p2w, p2h = 516, 72, 360, 296
+    flo, fhi = min(fvals), max(fvals)
+    rlo, rhi = min(min(rvals), -1e-6), max(max(rvals), 1e-6)
+    fpad = (fhi - flo) * 0.06 if fhi > flo else 1.0
+    rpad = (rhi - rlo) * 0.08 if rhi > rlo else 1.0
+    flo, fhi, rlo, rhi = flo - fpad, fhi + fpad, rlo - rpad, rhi + rpad
+    qlo = min(theo_q[0], std_r_sorted[0])
+    qhi = max(theo_q[-1], std_r_sorted[-1])
+    qpad = (qhi - qlo) * 0.08 if qhi > qlo else 1.0
+    qlo, qhi = qlo - qpad, qhi + qpad
+
+    def x1(v: float) -> float: return p1l + ((v - flo) / (fhi - flo)) * p1w
+    def y1(v: float) -> float: return p1t + p1h - ((v - rlo) / (rhi - rlo)) * p1h
+    def x2(v: float) -> float: return p2l + ((v - qlo) / (qhi - qlo)) * p2w
+    def y2(v: float) -> float: return p2t + p2h - ((v - qlo) / (qhi - qlo)) * p2h
+
+    step = max(1, n // 800)
+    lines = _svg_header(w, h, title, subtitle)
+    for pl_, pt_, pw_, ph_, sub_t, xl, yl in (
+        (p1l, p1t, p1w, p1h, "Residuals vs Fitted", "Fitted", "Residual"),
+        (p2l, p2t, p2w, p2h, "Normal Q-Q", "Theoretical Q", "Std Residual Q"),
+    ):
+        lines.append(f'<rect x="{pl_}" y="{pt_}" width="{pw_}" height="{ph_}" fill="#fafafa" stroke="#374151" stroke-width="1"/>')
+        lines.append(f'<text x="{pl_ + pw_ / 2:.1f}" y="{pt_ - 8}" text-anchor="middle" font-size="11" font-weight="bold" fill="#111827">{sub_t}</text>')
+        lines.append(f'<text x="{pl_ + pw_ / 2:.1f}" y="{pt_ + ph_ + 36}" text-anchor="middle" font-size="11" fill="#111827">{xl}</text>')
+        lines.append(f'<text x="{pl_ - 42}" y="{pt_ + ph_ / 2:.1f}" text-anchor="middle" font-size="11" fill="#111827" transform="rotate(-90 {pl_ - 42} {pt_ + ph_ / 2:.1f})">{yl}</text>')
+    lines.append(f'<line x1="{p1l}" y1="{y1(0.0):.1f}" x2="{p1l + p1w}" y2="{y1(0.0):.1f}" stroke="{PALETTE[1]}" stroke-width="1.5" stroke-dasharray="5,3"/>')
+    for f, r in pairs[::step]:
+        lines.append(f'<circle cx="{x1(f):.1f}" cy="{y1(r):.1f}" r="2.2" fill="{PALETTE[0]}" fill-opacity="0.58"/>')
+    lines.append(f'<line x1="{x2(qlo):.1f}" y1="{y2(qlo):.1f}" x2="{x2(qhi):.1f}" y2="{y2(qhi):.1f}" stroke="{PALETTE[1]}" stroke-width="1.5" stroke-dasharray="5,3"/>')
+    for tq, sq in zip(theo_q[::step], std_r_sorted[::step]):
+        lines.append(f'<circle cx="{x2(tq):.1f}" cy="{y2(sq):.1f}" r="2.2" fill="{PALETTE[2]}" fill-opacity="0.62"/>')
+    lines.append("</svg>")
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    files["svg"] = str(out_path)
+
+    if chosen in ("cairosvg", "rsvg-convert"):
+        try:
+            files.update(_convert_svg_external(out_path, chosen))
+            return {"skipped": False, "path": str(out_path), "files": files, "backend": chosen, "chart_type": "ols_diagnostics", "n": n}
+        except Exception:
+            chosen = "pillow" if detect_chart_backend()["available"]["pillow"] else "svg_only"
+
+    if chosen == "pillow":
+        from PIL import Image, ImageDraw
+        s = 2
+        img = Image.new("RGB", (w * s, h * s), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        ft, fs, fl = _load_pil_font(16 * s), _load_pil_font(11 * s), _load_pil_font(10 * s)
+        draw.text((w * s // 2, 24 * s), title, fill=(17, 24, 39), font=ft, anchor="mm")
+        draw.text((w * s // 2, 46 * s), subtitle, fill=(75, 85, 99), font=fs, anchor="mm")
+        draw.rectangle([p1l * s, p1t * s, (p1l + p1w) * s, (p1t + p1h) * s], fill=(250, 250, 250), outline=(55, 65, 81), width=2)
+        draw.rectangle([p2l * s, p2t * s, (p2l + p2w) * s, (p2t + p2h) * s], fill=(250, 250, 250), outline=(55, 65, 81), width=2)
+        draw.text(((p1l + p1w // 2) * s, (p1t - 12) * s), "Residuals vs Fitted", fill=(17, 24, 39), font=fl, anchor="mm")
+        draw.text(((p2l + p2w // 2) * s, (p2t - 12) * s), "Normal Q-Q", fill=(17, 24, 39), font=fl, anchor="mm")
+        draw.line([(p1l * s, y1(0.0) * s), ((p1l + p1w) * s, y1(0.0) * s)], fill=(220, 38, 38), width=3)
+        for f, r in pairs[::step]:
+            px, py = x1(f) * s, y1(r) * s
+            draw.ellipse([px - 4, py - 4, px + 4, py + 4], fill=(37, 99, 235))
+        draw.line([(x2(qlo) * s, y2(qlo) * s), (x2(qhi) * s, y2(qhi) * s)], fill=(220, 38, 38), width=3)
+        for tq, sq in zip(theo_q[::step], std_r_sorted[::step]):
+            px, py = x2(tq) * s, y2(sq) * s
+            draw.ellipse([px - 4, py - 4, px + 4, py + 4], fill=(5, 150, 105))
+        files.update(_save_pil_png_pdf(img, out_path))
+        return {"skipped": False, "path": str(out_path), "files": files, "backend": "pillow", "chart_type": "ols_diagnostics", "n": n}
+
+    return {"skipped": False, "path": str(out_path), "files": files, "backend": "svg_only", "chart_type": "ols_diagnostics", "n": n}

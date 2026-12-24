@@ -169,9 +169,10 @@ def main() -> int:
         vc.save_json(conc_in / "case.json", {"case_id": "sim-concrete-v3", "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"}})
         r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto", "--input-dir", str(conc_in), "--work-dir", str(conc_work), "--out-dir", str(conc_out), "--force-stdlib"])
         assert r.returncode == 0 and vc.load_json(conc_out / "verification_report.json")["overall_passed"], r.stdout + r.stderr
-        # 验证散点默认 regression_mode == 'none'（不擅自画拟合线）
+        # 验证散点默认 regression_mode == 'pooled'（恢复 v2 高分默认 OLS 拟合线+95%CI）
         conc_trace = vc.load_json(conc_out / "plot_data_trace.json")
-        assert conc_trace["panels"][0]["regression_mode"] == "none"
+        assert conc_trace["panels"][0]["regression_mode"] == "pooled"
+        assert conc_trace["panels"][0]["regression"].get("valid") is True
 
         iris_in, iris_work, iris_out = root / "i_in", root / "i_work", root / "i_out"
         iris_in.mkdir()
@@ -179,7 +180,7 @@ def main() -> int:
         vc.save_json(iris_in / "case.json", {"case_id": "sim-iris-v3", "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"}})
         r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto", "--input-dir", str(iris_in), "--work-dir", str(iris_work), "--out-dir", str(iris_out), "--force-stdlib"])
         assert r.returncode == 0 and vc.load_json(iris_out / "verification_report.json")["overall_passed"], r.stdout + r.stderr
-        print("[PASS] 5. Concrete(1030) 与 Iris(150 UTF-16) --auto 闭环通过（默认散点无强行拟合线）")
+        print("[PASS] 5. Concrete(1030) 与 Iris(150 UTF-16) --auto 闭环通过（默认 pooled OLS + 95%CI）")
 
         # 6. 负向篡改拦截（篡改 true_zero_count、篡改统计量、篡改报告、jet、截断柱）
         t_fp = bvz_out / "plot_data_trace.json"

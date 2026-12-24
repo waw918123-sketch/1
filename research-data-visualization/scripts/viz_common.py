@@ -1300,7 +1300,7 @@ def pairwise_welch_fdr(group_values: Dict[str, List[float]], max_groups: int = 6
 def probe_fonts() -> Dict[str, Any]:
     """探测系统与 matplotlib 可用的中文字体和西文字体，避免中文方块乱码。"""
     import importlib.util
-    cjk_hints = ["noto sans cjk", "source han", "microsoft yahei", "msyh", "simhei", "simsun", "pingfang", "wenquanyi", "wqy", "droid sans fallback", "heiti", "kaiti"]
+    cjk_hints = ["noto sans cjk", "source han sans", "microsoft yahei", "wenquanyi", "wqy", "pingfang", "simhei", "heiti", "droid sans fallback", "msyh", "simsun"]
     latin_hints = ["dejavu sans", "arial", "helvetica", "liberation sans", "times new roman", "calibri"]
     detected_cjk: List[str] = []
     detected_latin: List[str] = []
@@ -1310,12 +1310,14 @@ def probe_fonts() -> Dict[str, Any]:
         try:
             from matplotlib import font_manager
             mpl_fonts = sorted({f.name for f in font_manager.fontManager.ttflist})
-            for fn in mpl_fonts:
-                low = fn.lower()
-                if any(h in low for h in cjk_hints) and fn not in detected_cjk:
-                    detected_cjk.append(fn)
-                if any(h in low for h in latin_hints) and fn not in detected_latin:
-                    detected_latin.append(fn)
+            for hint in cjk_hints:
+                for fn in mpl_fonts:
+                    if hint in fn.lower() and fn not in detected_cjk:
+                        detected_cjk.append(fn)
+            for hint in latin_hints:
+                for fn in mpl_fonts:
+                    if hint in fn.lower() and fn not in detected_latin:
+                        detected_latin.append(fn)
         except Exception:
             pass
 
@@ -1353,7 +1355,12 @@ def audit_svg_font_sizes(svg_text: str, width_mm: float, min_font_pt: float) -> 
     if vb_w <= 0 or width_mm <= 0:
         return {"status": "warn", "reason": "viewBox 或 width_mm 非正数。"}
     pt_per_unit = (width_mm * 72.0 / 25.4) / vb_w
+    # 兼容 XML font-size="7.5" 与 matplotlib CSS style="font-size: 7.5px; ..." / font: ... 7.5px ...
     sizes = [float(x) for x in re.findall(r'font-size="([\d.]+)"', svg_text)]
+    if not sizes:
+        sizes = [float(x) for x in re.findall(r'font-size:\s*([\d.]+)(?:px|pt)?', svg_text)]
+    if not sizes:
+        sizes = [float(x) for x in re.findall(r'font:\s*(?:\d+\s+){0,2}([\d.]+)(?:px|pt)\b', svg_text)]
     if not sizes:
         return {"status": "warn", "reason": "未检测到 font-size 属性。"}
     pts = [s * pt_per_unit for s in sizes]

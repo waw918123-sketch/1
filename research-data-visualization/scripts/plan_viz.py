@@ -86,7 +86,7 @@ def build_spec_from_inspection(
             panel["x_scale"] = "linear"
             panel["y_scale"] = "linear"
             if ct in ("scatter", "scatter_regression"):
-                panel["regression_mode"] = "none"
+                panel["regression_mode"] = "pooled"
             if ct == "summary_bar":
                 panel["y_baseline"] = 0
                 panel["error_bar"] = error_bar
@@ -249,7 +249,7 @@ def audit_spec(spec: Dict[str, Any], skill_dir: Optional[Path] = None) -> Dict[s
             errors.append(f"面板 {pid}: 不支持的 chart_type='{ct}'。")
             continue
         if ct in ("scatter", "scatter_regression"):
-            rmode = str(p.get("regression_mode", "none")).lower()
+            rmode = str(p.get("regression_mode", "pooled")).lower()
             if rmode not in VALID_REG_MODES:
                 errors.append(f"面板 {pid}: 不支持的 regression_mode='{rmode}'，可选：{sorted(VALID_REG_MODES)}。")
         if ct == "summary_bar":

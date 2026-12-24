@@ -71,7 +71,7 @@ def _compute_panel_data(
 
     if ct in ("scatter", "scatter_regression"):
         xc, yc, hc = panel["x"], panel["y"], panel.get("hue")
-        reg_mode = str(panel.get("regression_mode", "none")).lower()
+        reg_mode = str(panel.get("regression_mode", "pooled")).lower()
         points = []
         xs, ys = [], []
         groups: Dict[str, List[Tuple[float, float]]] = {}
@@ -553,8 +553,8 @@ def render_svg_figure(
                     for t in x_ticks:
                         svg.append(f'<line x1="{sx(t):.1f}" y1="{py0:.1f}" x2="{sx(t):.1f}" y2="{py0+ph:.1f}" stroke="#E5E7EB" stroke-width="0.8"/>')
 
-                # 仅在显式指定 regression_mode 时叠加 OLS 拟合线（默认 none 仅画原始点，避免误导性 pooled 回归）
-                reg_mode = pd.get("regression_mode", "none")
+                # 散点回归模式：默认 pooled 叠加 OLS 拟合线与 95% 置信带，支持显式设 none/per_group/both
+                reg_mode = pd.get("regression_mode", "pooled")
                 reg = pd["regression"]
                 if reg_mode in ("pooled", "both") and reg.get("valid"):
                     if reg.get("ci_band_status") == "ok":
@@ -901,9 +901,16 @@ def render_matplotlib_outputs(
     plt.rcParams["svg.fonttype"] = "none"
     plt.rcParams["axes.unicode_minus"] = False
     fprobe = vc.probe_fonts()
-    pref_fonts = list(fprobe.get("detected_cjk_fonts", [])) + [
+    # 排除缺乏粗体或常规 ASCII/上标字形的衬线/楷体/Light 变体，优先无衬线现代 CJK 字体，并追加 DejaVu Sans 兜底数学符号
+    cjk_pref = [
+        f for f in fprobe.get("detected_cjk_fonts", [])
+        if not any(bad in f.lower() for bad in ("kaiti", "light", "serif", "fangsong"))
+    ]
+    pref_fonts = cjk_pref + [
         "Noto Sans CJK SC", "Microsoft YaHei", "SimHei", "WenQuanYi Zen Hei", "DejaVu Sans", "Arial"
     ]
+    if "DejaVu Sans" not in pref_fonts:
+        pref_fonts.append("DejaVu Sans")
     plt.rcParams["font.sans-serif"] = list(dict.fromkeys(pref_fonts))
     plt.rcParams["axes.spines.top"] = False
     plt.rcParams["axes.spines.right"] = False
@@ -913,7 +920,7 @@ def render_matplotlib_outputs(
     nrows = int(math.ceil(n_panels / ncols))
     width_mm = jspec.get("widths_mm", {}).get(spec.get("column_layout", "double"), 183)
     width_in = width_mm / 25.4
-    height_in = min(jspec.get("max_height_mm", 240) / 25.4, width_in * (0.62 if nrows == 1 else 0.78))
+    height_in = min(jspec.get("max_height_mm", 240) / 25.4, width_in * (0.64 if nrows == 1 else 0.86))
     dpi = int(spec.get("dpi", 300))
 
     fig, axes = plt.subplots(nrows, ncols, figsize=(width_in, height_in), squeeze=False)
@@ -924,7 +931,7 @@ def render_matplotlib_outputs(
         ax = flat_axes[idx]
         ct = pd["chart_type"]
         pid = pd["panel_id"]
-        ax.set_title(f"{pid}. {pd['title']}", fontsize=8.5, fontweight="bold", loc="left")
+        ax.set_title(f"{pid}. {pd['title']}", fontsize=7.8, fontweight="bold", loc="left", pad=6)
 
         if ct == "scatter_regression":
             pts = pd["points"]
@@ -936,14 +943,21 @@ def render_matplotlib_outputs(
                            alpha=min(float(spec.get("alpha", 0.78)), 0.55) if len(pts) > 500 else float(spec.get("alpha", 0.78)),
                            color=cat_colors[gi % len(cat_colors)], marker=markers[gi % len(markers)],
                            label=g if len(glist) > 1 else None, edgecolors="white", linewidths=0.3)
-            reg_mode = pd.get("regression_mode", "none")
+            reg_mode = pd.get("regression_mode", "pooled")
             reg = pd["regression"]
             if reg_mode in ("pooled", "both") and reg.get("valid") and pts:
                 xs = [p["x"] for p in pts]
                 xlo, xhi = min(xs), max(xs)
                 grid_x = [xlo + (xhi - xlo) * i / 40 for i in range(41)]
                 grid_y = [reg["intercept"] + reg["slope"] * xv for xv in grid_x]
-                ax.plot(grid_x, grid_y, color="#111827", linestyle="--", linewidth=1.1, label=f"Pooled OLS (R²={reg['r2']:.2f})")
+                if reg.get("ci_band_status") == "ok" and reg.get("sxx", 0) > 0:
+                    bands = [
+                        reg["t_crit_95"] * reg["s_err"] * math.sqrt(1.0 / reg["n"] + ((xv - reg["x_mean"]) ** 2) / reg["sxx"])
+                        for xv in grid_x
+                    ]
+                    ax.fill_between(grid_x, [y - b for y, b in zip(grid_y, bands)], [y + b for y, b in zip(grid_y, bands)],
+                                    color="#6B7280", alpha=0.18, linewidth=0, label="95% CI")
+                ax.plot(grid_x, grid_y, color="#111827", linestyle="--", linewidth=1.1, label=f"OLS (R²={reg['r2']:.2f})")
             if reg_mode in ("per_group", "both"):
                 for gi, g in enumerate(glist):
                     gr = pd.get("regression_by_group", {}).get(g, {})
@@ -952,11 +966,22 @@ def render_matplotlib_outputs(
                         continue
                     gx0, gx1 = min(gxs), max(gxs)
                     ax.plot([gx0, gx1], [gr["intercept"] + gr["slope"] * gx0, gr["intercept"] + gr["slope"] * gx1],
-                            color=cat_colors[gi % len(cat_colors)], linestyle=":", linewidth=1.1)
+                            color=cat_colors[gi % len(cat_colors)], linestyle=":", linewidth=1.1,
+                            label=f"{g} OLS (n={gr['n']}, R²={gr['r2']:.2f})")
             ax.set_xlabel(pd["x_label"], fontsize=7.5)
             ax.set_ylabel(pd["y_label"], fontsize=7.5)
+            pear = pd["pearson"]
+            badge = f"n={pd['n_valid']}"
+            if pear.get("r") is not None:
+                badge += f", r={pear['r']:.3f}, {vc.format_p_value(pear['p'])}"
+            if reg.get("valid"):
+                badge += f", R²={reg['r2']:.3f}"
+            ax.text(0.03, 0.96, badge, transform=ax.transAxes, va="top", ha="left", fontsize=5.8,
+                    bbox={"boxstyle": "round,pad=0.22", "facecolor": "white", "alpha": 0.82, "edgecolor": "#D1D5DB", "linewidth": 0.5})
             if len(glist) > 1 and len(glist) <= 8:
-                ax.legend(fontsize=6.5, frameon=False)
+                ax.legend(fontsize=6.0, frameon=True, framealpha=0.82, edgecolor="#E5E7EB", loc="lower right")
+            elif reg_mode in ("pooled", "both") and reg.get("valid"):
+                ax.legend(fontsize=6.0, frameon=False, loc="lower right")
             ax.grid(True, linestyle=":", linewidth=0.5, alpha=0.6)
 
         elif ct in ("box_jitter", "summary_bar"):
@@ -972,17 +997,19 @@ def render_matplotlib_outputs(
                     errs.append(st["sd"] if eb == "sd" else (st["se"] if eb == "se" else (st["ci95_half"] if eb == "ci95" else 0.0)))
                 ax.bar(x_pos, means, yerr=errs if eb != "none" else None, capsize=3,
                        color=[cat_colors[i % len(cat_colors)] for i in range(len(gnames))], edgecolor="#1F2937", linewidth=0.6)
-                ax.set_ylim(bottom=min(0.0, min(means) - 0.1 * abs(min(means))))
+                if means:
+                    ax.set_ylim(bottom=min(0.0, min(means) - 0.1 * abs(min(means))))
             else:
-                bp = ax.boxplot(vals_list, positions=x_pos, widths=0.5, patch_artist=True, showfliers=False)
-                for i, patch in enumerate(bp["boxes"]):
-                    patch.set_facecolor(cat_colors[i % len(cat_colors)])
-                    patch.set_alpha(0.35)
-                rng = random.Random(42)
-                for i, vals in enumerate(vals_list):
-                    samp = vals if len(vals) <= 120 else rng.sample(vals, 120)
-                    ax.scatter([i + (rng.random() - 0.5) * 0.25 for _ in samp], samp, s=8, alpha=0.65,
-                               color=cat_colors[i % len(cat_colors)], edgecolors="none")
+                if vals_list:
+                    bp = ax.boxplot(vals_list, positions=x_pos, widths=0.5, patch_artist=True, showfliers=False)
+                    for i, patch in enumerate(bp["boxes"]):
+                        patch.set_facecolor(cat_colors[i % len(cat_colors)])
+                        patch.set_alpha(0.35)
+                    rng = random.Random(42)
+                    for i, vals in enumerate(vals_list):
+                        samp = vals if len(vals) <= 120 else rng.sample(vals, 120)
+                        ax.scatter([i + (rng.random() - 0.5) * 0.25 for _ in samp], samp, s=8, alpha=0.65,
+                                   color=cat_colors[i % len(cat_colors)], edgecolors="none")
             ax.set_xticks(x_pos)
             ax.set_xticklabels([f"{g}\n(n={pd['group_stats'][g]['n']})" for g in gnames], fontsize=6.5)
             ax.set_ylabel(pd["y_label"], fontsize=7.5)
@@ -994,10 +1021,17 @@ def render_matplotlib_outputs(
                 ax.bar([b["x0"] for b in bins], [b["count"] for b in bins],
                        width=[b["x1"] - b["x0"] for b in bins], align="edge",
                        color=cat_colors[0], alpha=0.72, edgecolor="white", linewidth=0.5)
+                kde_pts = pd.get("kde_curve") or []
+                if kde_pts:
+                    ax_kde = ax.twinx()
+                    ax_kde.plot([p[0] for p in kde_pts], [p[1] for p in kde_pts], color="#111827", linewidth=1.0, alpha=0.85)
+                    ax_kde.set_yticks([])
+                    ax_kde.spines["top"].set_visible(False)
+                    ax_kde.spines["right"].set_visible(False)
                 st = pd["stats"]
                 ax.axvline(st["mean"], color="#D55E00", linestyle="--", linewidth=1.0, label=f"Mean={st['mean']:.2f}")
                 ax.axvline(st["median"], color="#009E73", linestyle="-", linewidth=1.0, label=f"Median={st['median']:.2f}")
-                ax.legend(fontsize=6.5, frameon=False)
+                ax.legend(fontsize=6.2, frameon=False)
             ax.set_xlabel(pd["x_label"], fontsize=7.5)
             ax.set_ylabel("Count", fontsize=7.5)
 
@@ -1018,16 +1052,20 @@ def render_matplotlib_outputs(
 
         elif ct == "corr_heatmap":
             cols = pd["columns"]
-            mat = [[(0.0 if v is None else v) for v in row] for row in pd["matrix_r"]]
-            im = ax.imshow(mat, vmin=-1.0, vmax=1.0, cmap=cmap_div)
+            # 缺失相关性使用 NaN 掩码着色，绝不误填为 0.0
+            mat = [[(float("nan") if v is None else float(v)) for v in row] for row in pd["matrix_r"]]
+            cmap_nan = cmap_div.copy()
+            cmap_nan.set_bad(color="#E5E7EB")
+            im = ax.imshow(mat, vmin=-1.0, vmax=1.0, cmap=cmap_nan)
             ax.set_xticks(range(len(cols)))
             ax.set_yticks(range(len(cols)))
             ax.set_xticklabels(cols, fontsize=6.0, rotation=35, ha="right")
             ax.set_yticklabels(cols, fontsize=6.0)
+            cell_fs = 5.0 if len(cols) >= 7 else 5.8
             for i in range(len(cols)):
                 for j in range(len(cols)):
                     rv = pd["matrix_r"][i][j]
-                    ax.text(j, i, "NA" if rv is None else f"{rv:.2f}", ha="center", va="center", fontsize=5.8,
+                    ax.text(j, i, "NA" if rv is None else f"{rv:.2f}", ha="center", va="center", fontsize=cell_fs,
                             color="white" if rv is not None and abs(rv) > 0.55 else "#111827")
             cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
             cbar.ax.tick_params(labelsize=6.0)
@@ -1062,11 +1100,9 @@ def build_captions(spec: Dict[str, Any], computed_panels: List[Dict[str, Any]], 
         if ct == "scatter_regression":
             r = pd["pearson"].get("r")
             p = pd["pearson"].get("p")
-            r = pd["pearson"].get("r")
-            p = pd["pearson"].get("p")
             r2 = pd["regression"].get("r2")
             r_str = f"r = {r:.3f}" if r is not None else "r = NA"
-            rmode = pd.get("regression_mode", "none")
+            rmode = pd.get("regression_mode", "pooled")
             fit_zh = f"（未叠加拟合线，regression_mode={rmode}）" if rmode == "none" else (f"及 OLS 拟合（R² = {r2:.3f}）" if r2 is not None else "（按分组拟合）")
             fit_en = f" (raw points only, regression_mode={rmode})" if rmode == "none" else (f" with OLS fit (R² = {r2:.3f})" if r2 is not None else " (per-group OLS)")
             if pd.get("regression_by_group"):

@@ -819,7 +819,175 @@ def run_all_tests() -> None:
         _assert_v2_neg("tamper_style_audit_count", _neg_style_audit_lie, "style_audit_consistency")
         _assert_v2_neg("tamper_result_png_count", _neg_render_status_lie, "result_contract_integrity")
 
-    print("\nALL SELF-TESTS PASSED (9 正向链路 + 14 负向篡改拦截).")
+        # 12. v3 算法定量消融 Benchmark + 自由外部 SVG 防误杀验证
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import series_common as sc_mod  # noqa: E402
+        import series_visuals as sv_mod  # noqa: E402
+        import render_series_svg as rs_mod  # noqa: E402
+
+        # (a) CIEDE2000 精度验证（Sharma 2005 标准测试对 #1: L*=50,a*=2.6772,b*=-79.7751 vs L*=50,a*=0,b*=-82.7485 -> 2.0425）
+        de_ref = sc_mod.delta_e_cie2000_lab((50.0, 2.6772, -79.7751), (50.0, 0.0, -82.7485))
+        assert abs(de_ref - 2.0425) < 1e-3, f"CIEDE2000 精度不达标: {de_ref}"
+
+        # (b) WCAG 二分亮度调整验证
+        low_fg = "#94a3b8"
+        fixed_fg = sc_mod.ensure_contrast_hex(low_fg, "#ffffff", 4.5)
+        assert sc_mod.contrast_ratio(fixed_fg, "#ffffff") >= 4.5, f"WCAG 调整失败: {fixed_fg}"
+
+        # (c) 消融 1：Oklab+CIEDE2000+Hungarian vs 简单 RGB 最近邻
+        pal = v2_style["palette"]
+        # 5 个含明暗层级且 RGB 易塌缩的杂色（两蓝偏青、两橙偏红、一紫红）
+        confusing_src = ["#0b5a8c", "#2a8bc2", "#d94f1c", "#f09018", "#b5408e"]
+        pool = [sc_mod.normalize_color(pal[r]) for r in ("primary", "secondary", "accent", "highlight", "alert") if pal.get(r)]
+        pool = list(dict.fromkeys(pool))
+
+        def _naive_rgb_dist(ha: str, hb: str) -> float:
+            ra, ga, ba = sc_mod.hex_to_rgb(ha)
+            rb, gb, bb = sc_mod.hex_to_rgb(hb)
+            return ((ra - rb) ** 2 + (ga - gb) ** 2 + (ba - bb) ** 2) ** 0.5
+
+        rgb_map = {s: min(pool, key=lambda p: _naive_rgb_dist(s, p)) for s in confusing_src}
+        ok_map = sc_mod.build_series_color_remap(confusing_src, pal)
+
+        def _order_inversions(mapping: dict[str, str]) -> int:
+            src_sorted = sorted(confusing_src, key=lambda h: sc_mod.hex_to_oklab(h)[0])
+            inv = 0
+            for i in range(len(src_sorted)):
+                for j in range(i + 1, len(src_sorted)):
+                    if sc_mod.hex_to_oklab(mapping[src_sorted[i]])[0] > sc_mod.hex_to_oklab(mapping[src_sorted[j]])[0] + 0.02:
+                        inv += 1
+            return inv
+
+        def _min_cvd_all(mapping: dict[str, str]) -> float:
+            vals = list(mapping.values())
+            if len(vals) < 2:
+                return 0.0
+            return min(sc_mod.cvd_min_delta_e(vals[i], vals[j]) for i in range(len(vals)) for j in range(i + 1, len(vals)))
+
+        rgb_uniq = len(set(rgb_map.values()))
+        ok_uniq = len(set(ok_map.values()))
+        rgb_inv = _order_inversions(rgb_map)
+        ok_inv = _order_inversions(ok_map)
+        rgb_cvd_all = _min_cvd_all(rgb_map)
+        ok_cvd_all = _min_cvd_all(ok_map)
+        assert ok_uniq >= rgb_uniq and ok_uniq == min(len(confusing_src), len(pool)), f"Hungarian 应防塌缩: ok={ok_uniq}, rgb={rgb_uniq}"
+        assert ok_inv <= rgb_inv, f"明暗反转不应劣于 RGB: ok={ok_inv}, rgb={rgb_inv}"
+        assert ok_cvd_all > rgb_cvd_all, f"全色对最小 CVD ΔE2000 应显著提升: ok={ok_cvd_all:.2f}, rgb={rgb_cvd_all:.2f}"
+        print(
+            f"  [ABLATION-1] ColorRemap (n={len(confusing_src)}): "
+            f"unique_roles RGB={rgb_uniq} -> Oklab+Hungarian={ok_uniq} | "
+            f"L_inversions RGB={rgb_inv} -> {ok_inv} | min_CVD_all_pairs RGB={rgb_cvd_all:.2f} -> {ok_cvd_all:.2f} | "
+            f"CIEDE2000_ref={de_ref:.4f} | WCAG={low_fg}->{fixed_fg}({sc_mod.contrast_ratio(fixed_fg, '#ffffff')}:1)"
+        )
+
+        # (d) 消融 2：AABB 碰撞避让（12 个故意重叠标签/节点）
+        dense_boxes = [
+            {"id": f"n{i}", "kind": "node", "x": 120.0 + (i % 3) * 140.0, "y": 160.0 + (i // 3) * 90.0, "w": 110.0, "h": 48.0, "fixed": True}
+            for i in range(6)
+        ] + [
+            {"id": f"lbl{i}", "kind": "edge_label", "x": 170.0 + (i % 3) * 35.0, "y": 175.0 + (i // 3) * 18.0, "w": 84.0, "h": 22.0, "fixed": False}
+            for i in range(6)
+        ]
+        ov_before = len(rs_mod.compute_aabb_overlaps(dense_boxes, padding=1.0))
+        resolved_boxes = rs_mod.resolve_aabb_collisions(dense_boxes, bounds=(24.0, 24.0, 960.0, 620.0), grid_unit=4.0, padding=4.0)
+        ov_after = len(rs_mod.compute_aabb_overlaps(resolved_boxes, padding=1.0))
+        assert ov_before > 0 and ov_after == 0, f"碰撞避让应清零: before={ov_before}, after={ov_after}"
+        for rb in resolved_boxes:
+            assert 24.0 <= rb["x"] and rb["x"] + rb["w"] <= 960.0 and 24.0 <= rb["y"] and rb["y"] + rb["h"] <= 620.0
+        print(f"  [ABLATION-2] AABB CollisionAvoidance (12 boxes): overlaps {ov_before} -> {ov_after} (bounds_ok=True)")
+
+        # (e) 消融 3：视觉面积归一化（等视觉重量缩放 vs 简单 fit-to-box）
+        aspect_assets = [(120.0, 12.0), (24.0, 24.0), (80.0, 40.0), (16.0, 64.0)]
+        box_sz = 30.0
+        naive_areas = [(w * min(box_sz / w, box_sz / h)) * (h * min(box_sz / w, box_sz / h)) for w, h in aspect_assets]
+        norm_areas = [
+            (rw * rh)
+            for w, h in aspect_assets
+            for _, rw, rh in [rs_mod.compute_visual_weight_scale(w, h, target_area=(box_sz * 0.72) ** 2, max_dim=box_sz * 1.15, fill_factor=0.72)]
+        ]
+        cv_naive = sc_mod.coeff_of_variation(naive_areas)
+        cv_norm = sc_mod.coeff_of_variation(norm_areas)
+        assert cv_norm < cv_naive * 0.85, f"视觉面积归一化应显著降低 CV: naive={cv_naive:.3f}, norm={cv_norm:.3f}"
+        print(f"  [ABLATION-3] VisualAreaNorm (4 aspect ratios): area_CV fit={cv_naive:.3f} -> norm={cv_norm:.3f} ({(1 - cv_norm / cv_naive) * 100:.1f}% drop)")
+
+        # (f) 消融 4：style_consistency_score 准确抓出注入色偏/字号漂移的离群图稿
+        base_fm = [
+            {
+                "figure_id": f"fig_ok_{i}",
+                "colors": [pal["primary"], pal["secondary"], pal["background"], pal["text_primary"]],
+                "color_distribution": {pal["primary"]: 0.45, pal["secondary"]: 0.25, pal["background"]: 0.20, pal["text_primary"]: 0.10},
+                "stroke_widths": [1.5, 1.6, 1.8],
+                "stroke_width_counts": {"1.5": 2, "1.6": 3, "1.8": 2},
+                "font_sizes": [10.0, 12.0, 20.0],
+                "font_size_values": [10.0, 12.0, 12.0, 20.0],
+                "whitespace_ratio": 0.62 + i * 0.01,
+                "embedded_asset_areas": [420.0, 430.0],
+            }
+            for i in range(3)
+        ]
+        clean_sc = sv_mod.compute_style_consistency_score(base_fm, v2_style)
+        outlier_fm = {
+            "figure_id": "fig_outlier",
+            "colors": ["#ff00aa", "#11ff33", pal["background"], pal["text_primary"]],
+            "color_distribution": {"#ff00aa": 0.55, "#11ff33": 0.25, pal["background"]: 0.15, pal["text_primary"]: 0.05},
+            "stroke_widths": [1.0, 4.5],
+            "stroke_width_counts": {"1": 1, "4.5": 6},
+            "font_sizes": [8.0, 32.0],
+            "font_size_values": [8.0, 32.0, 32.0],
+            "whitespace_ratio": 0.28,
+            "embedded_asset_areas": [140.0, 150.0],
+        }
+        dirty_sc = sv_mod.compute_style_consistency_score([*base_fm, outlier_fm], v2_style)
+        assert clean_sc["score"] > 90.0 and dirty_sc["score"] < clean_sc["score"] - 25.0
+        assert dirty_sc["outlier_diagnosis"]["outlier_figure"] == "fig_outlier"
+        print(
+            f"  [ABLATION-4] StyleConsistencyScore: clean={clean_sc['score']} vs dirty={dirty_sc['score']} "
+            f"-> outlier={dirty_sc['outlier_diagnosis']['outlier_figure']} dim={dirty_sc['outlier_diagnosis']['dominant_drift_dimension']}"
+        )
+
+        # (g) 防误杀测试：无 data-node-id / data-rules-sha256 的合法外部自由 SVG 不应被 verify_series 误杀
+        free_root = root / "free_svg_ok"
+        fi, fw, fo = free_root / "inp", free_root / "work", free_root / "out"
+        fi.mkdir(parents=True)
+        fw.mkdir(parents=True)
+        fo.mkdir(parents=True)
+        (fo / "figures").mkdir(parents=True)
+        free_case = {
+            "case_id": "free-svg-001",
+            "title": "外部自由 SVG 防误杀验证",
+            "output_contract": {"required_fields": ["case_id", "status"], "required_files": ["figures/f1.svg"]},
+            "figures": [
+                {
+                    "figure_id": "f1",
+                    "output_filename": "f1.svg",
+                    "orientation": "landscape",
+                    "nodes": [{"id": "n1", "label": "靶标蛋白", "unit": "μM"}],
+                    "edges": [{"id": "e1", "from": "n1", "to": "n1", "label": "结合"}],
+                }
+            ],
+        }
+        _write_json(fi / "case.json", free_case)
+        (fo / "figures" / "f1.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450">'
+            '<rect x="50" y="100" width="200" height="80" fill="#eef4ff" stroke="#0072b2" stroke-width="2"/>'
+            '<text x="150" y="145" text-anchor="middle" font-size="14">靶标蛋白 20 μM 结合</text></svg>\n',
+            encoding="utf-8",
+        )
+        _run_py("inspect_series.py", ["--input-dir", str(fi), "--out", str(fw / "series_inventory.json")])
+        _run_py("style_registry.py", ["--inventory", str(fw / "series_inventory.json"), "--out-style", str(fo / "style_config.json"), "--out-mapping", str(fo / "asset_mapping.json")])
+        _write_json(fo / "result.json", {"case_id": "free-svg-001", "status": "completed"})
+        _run_py("verify_series.py", ["--input-dir", str(fi), "--work-dir", str(fw), "--out-dir", str(fo)], expect_rc=0)
+        free_rep = _read_json(fo / "verification_report.json")
+        assert free_rep["overall_passed"] is True and any("needs_visual_check" in w for w in free_rep["warnings"])
+        # 同样的自由 SVG 若被篡改单位 μM -> mM，仍应准确拦截
+        (fo / "figures" / "f1.svg").write_text(
+            (fo / "figures" / "f1.svg").read_text(encoding="utf-8").replace("20 μM", "20 mM"),
+            encoding="utf-8",
+        )
+        _run_py("verify_series.py", ["--input-dir", str(fi), "--work-dir", str(fw), "--out-dir", str(fo)], expect_rc=1)
+        print("  [PASS] 10. 自由外部 SVG 防误杀（正常通过标 needs_visual_check，改单位仍精准拦截）")
+
+    print("\nALL SELF-TESTS PASSED (10 正向/防误杀 + 14 负向篡改拦截 + 4 定量算法消融 Benchmark).")
 
 
 if __name__ == "__main__":

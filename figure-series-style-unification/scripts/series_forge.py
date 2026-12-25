@@ -473,6 +473,8 @@ def run_forge(args: argparse.Namespace) -> int:
                 "verification_report": cpaths["verification_report"],
                 "rules_sha256": style_cfg["rules_sha256"],
                 "palette_source": style_cfg.get("palette_source"),
+                "style_consistency_score": style_audit.get("style_consistency_score"),
+                "outlier_diagnosis": style_audit.get("outlier_diagnosis"),
                 "render_status": style_audit["render_status"],
                 "degradations": degradations,
                 "generated_files": _dedupe_strs(gen_files),
@@ -509,10 +511,12 @@ def run_forge(args: argparse.Namespace) -> int:
         res["uncertainty"] = _dedupe_strs(list(res.get("uncertainty", [])) + [f"verify_series 未通过: {report['failed_checks']}"])
         write_json(result_path, res)
 
+    od = style_audit.get("outlier_diagnosis") or {}
     status_tag = "PASS" if report["overall_passed"] else "FAIL"
     print(
         f"[series_forge] {status_tag} mode={mode} figures={style_audit['figure_count']} "
-        f"png={style_audit['render_status']['png_count']} palette={style_cfg.get('palette_source')} "
+        f"png={style_audit['render_status']['png_count']} score={style_audit.get('style_consistency_score')} "
+        f"outlier={od.get('outlier_figure')} palette={style_cfg.get('palette_source')} "
         f"swatch={swatch_path is not None} contact_sheet={contact_path is not None} "
         f"failed={report['failed_checks']}"
     )

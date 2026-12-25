@@ -20,16 +20,29 @@ if str(SCRIPT_DIR) not in sys.path:
 from adapt_deck import adapt_deck, extract_content_from_pptx, load_content_json, load_content_markdown  # noqa: E402
 from audit_consistency import audit_deck, render_deviation_markdown  # noqa: E402
 from inspect_template import inspect_template  # noqa: E402
+from layout_solver import (  # noqa: E402
+    MaxRectsSolver,
+    delta_e_lab,
+    match_roles_to_layouts,
+    optimize_contrast_color,
+    rects_overlap,
+    solve_global_font_ladder,
+    solve_optimal_image_grid,
+    solve_safe_canvas,
+)
 from render_verify import build_slides_overview_png, inspect_rendered_pngs, render_and_verify  # noqa: E402
 from run_adapt import main as run_adapt_main  # noqa: E402
 from template_common import (  # noqa: E402
     EMU_PER_INCH,
     NS,
+    _hex_to_rgb,
+    _rgb_to_hsl,
     init_result_skeleton,
     read_json,
     sha256_file,
     template_parts_hashes,
     update_result_json,
+    wcag_contrast,
     write_json,
 )
 from verify_adaptation import verify_adaptation  # noqa: E402
@@ -591,7 +604,7 @@ def run_self_test() -> int:
         assert verify_adaptation(split_pptx, template_path=tpl)["overall_status"] == "pass"
         print("[PASS] Test C: 溢出防硬压（>=11pt）与自动续页通过")
 
-        # --- Test D: 8 项负向篡改拦截测试 ---
+        # --- Test D: 8 项致命篡改拦截 + 3 项非致命 Warning 不阻断验证 ---
         def _assert_tamper_caught(name: str, mutator, expected_codes: List[str]) -> None:
             bad_pptx = work_dir / f"tamper_{name}.pptx"
             _mutate_pptx(out_pptx, bad_pptx, mutator)
@@ -609,21 +622,7 @@ def run_self_test() -> int:
             ["TEMPLATE_PART_TAMPERED"],
         )
 
-        # 2. Slide 5 标题位置漂移 +0.5 in 且删掉页码（Slide 4 & 5 共用 TwoContent 版式）
-        def _m_drift_nonum(n: str, d: bytes) -> bytes:
-            if n != "ppt/slides/slide5.xml":
-                return d
-            s = d.decode("utf-8")
-            s = re.sub(
-                r'(<p:cNvPr id="2" name="Title".*?<a:off x="\d+" y=")(\d+)(")',
-                lambda m: f"{m.group(1)}{int(m.group(2)) + int(0.5 * EMU_PER_INCH)}{m.group(3)}",
-                s, count=1, flags=re.S,
-            )
-            s = re.sub(r'<p:sp><p:nvSpPr><p:cNvPr id="\d+" name="SlideNumber".*?</p:sp>', "", s, flags=re.S)
-            return s.encode("utf-8")
-        _assert_tamper_caught("drift_and_nonum", _m_drift_nonum, ["TITLE_BBOX_DRIFT", "MISSING_PAGE_NUMBER"])
-
-        # 3. Slide 4 图片横向拉伸 +25%
+        # 2. Slide 4 图片横向拉伸 +25%
         def _m_stretch(n: str, d: bytes) -> bytes:
             if n != "ppt/slides/slide4.xml":
                 return d
@@ -636,7 +635,7 @@ def run_self_test() -> int:
             return s.encode("utf-8")
         _assert_tamper_caught("image_stretch", _m_stretch, ["IMAGE_STRETCHED"])
 
-        # 4. 残留占位符提示词
+        # 3. 残留占位符提示词
         _assert_tamper_caught(
             "boilerplate",
             lambda n, d: d.decode("utf-8").replace("实验结果一：宽幅柱状图等比适配（Fig. 1）", "Click to add title").encode("utf-8")
@@ -644,7 +643,7 @@ def run_self_test() -> int:
             ["BOILERPLATE_LEAK"],
         )
 
-        # 5. 正文字号压到 7pt
+        # 4. 正文字号压到 7pt
         def _m_tiny_font(n: str, d: bytes) -> bytes:
             if n != "ppt/slides/slide3.xml":
                 return d
@@ -653,7 +652,7 @@ def run_self_test() -> int:
             return s.encode("utf-8")
         _assert_tamper_caught("tiny_font_7pt", _m_tiny_font, ["FONT_TOO_SMALL"])
 
-        # 6. 断开 Slide 4 slideLayout 继承关系
+        # 5. 断开 Slide 4 slideLayout 继承关系
         _assert_tamper_caught(
             "broken_layout",
             lambda n, d: d.replace(b"slideLayout3.xml", b"nonexistent_layout.xml")
@@ -661,7 +660,7 @@ def run_self_test() -> int:
             ["LAYOUT_NOT_INHERITED"],
         )
 
-        # 7. 正文悬空引用 Fig. 9
+        # 6. 正文悬空引用 Fig. 9
         _assert_tamper_caught(
             "dangling_fig9",
             lambda n, d: d.decode("utf-8").replace("结合 Fig. 1 与 Fig. 2", "结合 Fig. 1 与 Fig. 9").encode("utf-8")
@@ -669,18 +668,39 @@ def run_self_test() -> int:
             ["DANGLING_FIGURE_REF"],
         )
 
-        # 8. WCAG 低对比度文字（#D9D9D9 灰字放在白底）
-        def _m_low_contrast(n: str, d: bytes) -> bytes:
-            if n != "ppt/slides/slide3.xml":
-                return d
-            s = d.decode("utf-8")
-            s = re.sub(
-                r'(name="Body".*?<a:solidFill>)<a:schemeClr val="[^"]+"/>(</a:solidFill>)',
-                r'\g<1><a:srgbClr val="D9D9D9"/>\g<2>',
-                s, count=1, flags=re.S,
-            )
-            return s.encode("utf-8")
-        _assert_tamper_caught("low_contrast", _m_low_contrast, ["LOW_CONTRAST"])
+        # 7. XML 损坏
+        bad_xml = work_dir / "tamper_corrupt_xml.pptx"
+        _mutate_pptx(out_pptx, bad_xml, lambda n, d: b"<p:sld><broken" if n == "ppt/slides/slide2.xml" else d)
+        v_xml = verify_adaptation(bad_xml, template_path=tpl)
+        assert v_xml["overall_status"] == "fail" and not v_xml["checks"]["zip_xml_rels"]["ok"], "XML 损坏未被拦截！"
+        print("[PASS] Test D-corrupt_xml: 成功拦截损坏 XML")
+
+        # 8. result.json 缺少 output_contract 键
+        bad_res = work_dir / "bad_result.json"
+        write_json(bad_res, {"case_id": "SYNTH-TEST-001", "status": "completed"})
+        v_res = verify_adaptation(out_pptx, template_path=tpl, case_json_path=case_json, result_json_path=bad_res)
+        assert v_res["overall_status"] == "fail" and not v_res["checks"]["result_contract"]["ok"], "契约缺键未被拦截！"
+        print("[PASS] Test D-missing_contract_key: 成功拦截契约缺键")
+
+        # 非致命预警验证：标题轻微漂移 + 删页码 + 低对比灰字 → 记入 WARNING，不阻断 verify_adaptation 返回 pass
+        def _m_warn_only(n: str, d: bytes) -> bytes:
+            if n == "ppt/slides/slide5.xml":
+                s = d.decode("utf-8")
+                s = re.sub(r'(<p:cNvPr id="2" name="Title".*?<a:off x="\d+" y=")(\d+)(")',
+                           lambda m: f"{m.group(1)}{int(m.group(2)) + int(0.30 * EMU_PER_INCH)}{m.group(3)}", s, count=1, flags=re.S)
+                s = re.sub(r'<p:sp><p:nvSpPr><p:cNvPr id="\d+" name="SlideNumber".*?</p:sp>', "", s, flags=re.S)
+                return s.encode("utf-8")
+            if n == "ppt/slides/slide3.xml":
+                return re.sub(r'(name="Body".*?<a:solidFill>)<a:schemeClr val="[^"]+"/>(</a:solidFill>)',
+                              r'\g<1><a:srgbClr val="D9D9D9"/>\g<2>', d.decode("utf-8"), count=1, flags=re.S).encode("utf-8")
+            return d
+        warn_pptx = work_dir / "warn_only.pptx"
+        _mutate_pptx(out_pptx, warn_pptx, _m_warn_only)
+        w_audit = audit_deck(warn_pptx, template_path=tpl, manifest=manifest)
+        w_codes = {f["code"] for f in w_audit["findings"] if f["severity"] == "warning"}
+        assert {"TITLE_BBOX_DRIFT", "MISSING_PAGE_NUMBER", "LOW_CONTRAST"} <= w_codes, f"预警未记录: {w_codes}"
+        assert verify_adaptation(warn_pptx, template_path=tpl, manifest_path=out_dir / "adaptation_manifest.json")["overall_status"] == "pass"
+        print("[PASS] Test D-warnings_nonblocking: 漂移/缺页码/低对比降级为 WARNING 且不阻断退出码 0")
 
         # --- Test E: run_adapt.py --auto 非固定嵌套文件名 + 锁页数自动识别 + Blank 避让 ---
         auto_in = root / "auto_input"
@@ -792,7 +812,115 @@ def run_self_test() -> int:
         assert verify_adaptation(blank_out, template_path=blank_tpl, manifest_path=None)["overall_status"] == "pass"
         print("[PASS] Test H: 递归多页溢出拆分 + Blank 模板横条避让 + 空 a:ea 自动探测通过")
 
-        print("[ALL PASS] 全部可执行回归测试（含自动入口、溢出保护、8 项负向篡改）均通过！")
+        # --- Test I: v3 四大算法定量消融基准 ---
+        # I1. MaxRects-BSSF 复杂障碍（顶栏 + 左竖条 + 右上 Logo + 底栏）零重叠与高利用率
+        cx_i, cy_i = 12192000, 6858000
+        complex_obs = [
+            {"name": "TopBar", "bbox": {"x": 0, "y": 0, "cx": cx_i, "cy": int(0.65 * EMU_PER_INCH)}},
+            {"name": "LeftBar", "bbox": {"x": 0, "y": 0, "cx": int(1.05 * EMU_PER_INCH), "cy": cy_i}},
+            {"name": "TopRightLogo", "bbox": {"x": int(11.15 * EMU_PER_INCH), "y": int(0.75 * EMU_PER_INCH), "cx": int(1.85 * EMU_PER_INCH), "cy": int(0.95 * EMU_PER_INCH)}},
+            {"name": "BottomBar", "bbox": {"x": 0, "y": int(7.05 * EMU_PER_INCH), "cx": cx_i, "cy": int(0.45 * EMU_PER_INCH)}},
+        ]
+        sc = solve_safe_canvas(cx_i, cy_i, reserved_regions=complex_obs, is_cover=False)
+        for ob in complex_obs:
+            for slot_name in ("title_box", "body_box", "footer_box", "num_box"):
+                assert not rects_overlap(sc[slot_name], ob["bbox"]), f"MaxRects {slot_name} 与 {ob['name']} 重叠！"
+        assert not rects_overlap(sc["title_box"], sc["body_box"]), "标题与正文重叠！"
+        assert sc["free_area_ratio"] >= 0.65, f"MaxRects 利用率偏低: {sc['free_area_ratio']}"
+        print(f"[PASS] Test I1 (MaxRects-BSSF): 0 重叠，版心有效利用率={sc['free_area_ratio']*100:.1f}%")
+
+        # I2. 多图最优网格枚举 vs 简单单行等分（3 张混比图: 3:1 + 1:1 + 1:2）
+        mixed_figs = [
+            {"id": "W", "src_w": 1800, "src_h": 600, "caption": "Wide 3:1"},
+            {"id": "S", "src_w": 900, "src_h": 900, "caption": "Square 1:1"},
+            {"id": "T", "src_w": 600, "src_h": 1200, "caption": "Tall 1:2"},
+        ]
+        fig_box = {"x": 0, "y": 0, "cx": int(12.0 * EMU_PER_INCH), "cy": int(4.8 * EMU_PER_INCH)}
+        gap_f = int(0.16 * EMU_PER_INCH)
+        cap_f = int(0.42 * EMU_PER_INCH)
+        opt_grid = solve_optimal_image_grid(mixed_figs, fig_box, gap_emu=gap_f, caption_h_emu=cap_f)
+        # 计算简单 1 行 3 等分面积作为基线
+        eq_slot_w = (fig_box["cx"] - 2 * gap_f) // 3
+        eq_area = 0
+        from template_common import compute_contain_fit as _ccf
+        for mf in mixed_figs:
+            ef = _ccf(mf["src_w"], mf["src_h"], 0, 0, eq_slot_w, fig_box["cy"] - cap_f)
+            eq_area += ef["cx"] * ef["cy"]
+        gain_pct = (opt_grid["total_area_emu"] / max(1, eq_area) - 1.0) * 100.0
+        assert opt_grid["max_distortion_pct"] < 0.05, f"多图畸变超标: {opt_grid['max_distortion_pct']}"
+        assert gain_pct >= 30.0, f"最优网格相对等分提升不足: +{gain_pct:.1f}%"
+        print(f"[PASS] Test I2 (Optimal Grid): {opt_grid['strategy']} 面积增益=+{gain_pct:.1f}%, fill={opt_grid['fill_ratio']*100:.1f}%, dist={opt_grid['max_distortion_pct']:.4f}%")
+
+        # I3. WCAG 二分亮度优化（精确达标 + 低 ΔE76 + 保持原色相）
+        wcag_cases = [("#93C5FD", "#FFFFFF", 4.5), ("#2D4F7C", "#0B2545", 4.5), ("#F59E0B", "#FFFFFF", 4.5)]
+        for fg, bg, req in wcag_cases:
+            res_c = optimize_contrast_color(fg, bg, req)
+            assert res_c["contrast"] >= req, f"WCAG 优化未达标: {res_c}"
+            naive_hex = "#000000" if wcag_contrast("#000000", bg) >= wcag_contrast("#FFFFFF", bg) else "#FFFFFF"
+            assert res_c["delta_e"] < delta_e_lab(fg, naive_hex), f"ΔE 未优于黑白暴替: {res_c}"
+            h0 = _rgb_to_hsl(*_hex_to_rgb(fg))[0]
+            h1 = _rgb_to_hsl(*_hex_to_rgb(res_c["hex"]))[0]
+            dh = min(abs(h0 - h1), 1.0 - abs(h0 - h1)) * 360.0
+            assert dh <= 5.0, f"色相偏移过大 ({dh:.1f}°): {fg} -> {res_c['hex']}"
+        print("[PASS] Test I3 (WCAG Binary Search): 3/3 精确 >=4.5:1，ΔE76 严格优于黑白替换且 |ΔH| <= 5°")
+
+        # I4. 全册全局字号阶梯一致性（标准差降至 0，全部 >= 11pt）
+        var_plans = [
+            {"role": "cover", "title": {"font_pt": 36.0}},
+            {"role": "content", "title": {"font_pt": 24.0}, "body": {"bullets": ["a"], "font_pt": 15.0}, "caption_pt": 10.5, "footer": {"font_pt": 9.5}, "slide_num_box": {"font_pt": 9.5}},
+            {"role": "content", "title": {"font_pt": 20.0}, "body": {"bullets": ["b"], "font_pt": 12.0}, "caption_pt": 10.5, "footer": {"font_pt": 9.5}, "slide_num_box": {"font_pt": 9.5}},
+            {"role": "content", "title": {"font_pt": 22.0}, "body": {"bullets": ["c"], "font_pt": 14.0}, "caption_pt": 10.5, "footer": {"font_pt": 9.5}, "slide_num_box": {"font_pt": 9.5}},
+        ]
+        lad = solve_global_font_ladder(var_plans, min_body_pt=11.0, max_body_pt=15.0)
+        assert lad["body_std_before"] > 1.0 and lad["body_std_after"] == 0.0, f"字号未统一: {lad}"
+        assert lad["unified_body_pt"] >= 11.0 and lad["title_std_after"] == 0.0
+        print(f"[PASS] Test I4 (Global Font Ladder): 正文标准差 {lad['body_std_before']:.3f} -> {lad['body_std_after']:.3f} (统一 {lad['unified_body_pt']}pt)")
+
+        # --- Test J: 真实 11 版式 Office 模板（python-pptx 默认母版）全 8 角色压测 ---
+        if importlib.util.find_spec("pptx") is not None:
+            from pptx import Presentation  # type: ignore
+
+            office_tpl = root / "office_11_layouts.pptx"
+            Presentation().save(str(office_tpl))
+            off_prof = inspect_template(office_tpl)
+            assert len(off_prof["layouts"]) == 11, f"预期 11 版式，实际 {len(off_prof['layouts'])}"
+            fig3 = root / "fig3_wide31.png"
+            fig4 = root / "fig4_sq.png"
+            fig5 = root / "fig5_tall12.png"
+            _write_png(fig3, 1800, 600, (37, 99, 235))
+            _write_png(fig4, 900, 900, (15, 118, 110))
+            _write_png(fig5, 600, 1200, (217, 119, 6))
+            off_data = {
+                "metadata": {"title": "Office 11-Layout Stress Test", "footer_text": "11-Layout Office QA"},
+                "slides": [
+                    {"role": "cover", "title": "11 版式真实 Office 模板全链路压测", "subtitle": "8 类角色匈牙利最优匹配"},
+                    {"role": "section", "title": "第一部分：方法与几何算法"},
+                    {"role": "content", "title": "纯文本要点页", "bullets": ["MaxRects 障碍规避", "全局统一字号阶梯", "见 Fig. 1 至 Fig. 5"]},
+                    {"role": "content", "title": "单图全幅页", "figures": [{"id": "Fig. 1", "path": str(fig1), "caption": "单图宽幅"}]},
+                    {"role": "two_content", "title": "双栏图文页", "bullets": ["左文右图继承 Two Content", "参考 Fig. 2"], "figures": [{"id": "Fig. 2", "path": str(fig2), "caption": "双栏竖图"}]},
+                    {"role": "content", "title": "多图混比最优网格页", "figures": [
+                        {"id": "Fig. 3", "path": str(fig3), "caption": "3:1 宽图"},
+                        {"id": "Fig. 4", "path": str(fig4), "caption": "1:1 方图"},
+                        {"id": "Fig. 5", "path": str(fig5), "caption": "1:2 竖图"},
+                    ]},
+                    {"role": "content", "title": "数据表页", "tables": [{"id": "Table 1", "caption": "消融对比", "headers": ["方法", "畸变", "重叠"], "rows": [["v3", "0.0%", "0"]]}]},
+                    {"role": "conclusion", "title": "结论页", "bullets": ["全部 8 角色均零竖排误配", "见 Table 1"]},
+                ],
+            }
+            off_out = out_dir / "office_11_adapted.pptx"
+            off_man = adapt_deck(office_tpl, off_data, off_out, profile=off_prof, engine="python-pptx")
+            write_json(out_dir / "office_11_manifest.json", off_man)
+            _assert_rpr_schema_order(off_out)
+            off_ver = verify_adaptation(off_out, template_path=office_tpl, manifest_path=out_dir / "office_11_manifest.json")
+            assert off_ver["overall_status"] == "pass", f"11 版式压测失败: {off_ver['errors']}"
+            assigns = off_man["solver_metrics"]["role_layout_assignments"]
+            assert not any("vertical" in v.lower() for v in assigns.values()), f"误选竖排版式: {assigns}"
+            assert off_man["solver_metrics"]["font_ladder"]["body_std_after"] == 0.0
+            print(f"[PASS] Test J (11-Layout Office): assignments={assigns}, multi_fig={off_man['solver_metrics']['multi_fig_grids']}")
+        else:
+            print("[SKIP] Test J: 当前解释器未安装 python-pptx，跳过 11 版式真实模板压测")
+
+        print("[ALL PASS] 全部可执行回归测试（含 4 大算法基准、自动入口、8 项致命篡改拦截）均通过！")
     return 0
 
 

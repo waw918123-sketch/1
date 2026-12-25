@@ -150,20 +150,30 @@ def verify_adaptation(
         if changed:
             all_errors.append(f"输入目录文件发生篡改或缺失: {changed[:5]}")
 
-    # 3. 独立重跑全册一致性与母版/主题哈希审计（不信任预写 deviation_report）
-    indep_audit = audit_deck(pptx_path, template_path=template_path, manifest=manifest)
-    audit_errors = [f for f in indep_audit["findings"] if f["severity"] == "error"]
-    checks["independent_audit"] = {
-        "ok": len(audit_errors) == 0,
-        "slide_count": indep_audit["slide_count"],
-        "template_parts_intact": indep_audit["template_hash_check"]["intact"],
-        "all_layouts_inherited": indep_audit["all_layouts_inherited"],
-        "error_count": len(audit_errors),
-        "warning_count": indep_audit["summary"]["warnings"],
-        "error_codes": sorted({f["code"] for f in audit_errors}),
-    }
-    for ae in audit_errors:
-        all_errors.append(f"[{ae['code']}] {ae['message']}")
+    # 3. 独立重跑全册一致性与母版/主题哈希审计（仅在 XML 完好可解析时执行，避免 ParseError 崩溃）
+    xml_parse_ok = not any(("XML 解析失败" in e or "ZIP CRC" in e or "缺少必需" in e) for e in zip_res["errors"])
+    if xml_parse_ok:
+        indep_audit = audit_deck(pptx_path, template_path=template_path, manifest=manifest)
+        audit_errors = [f for f in indep_audit["findings"] if f["severity"] == "error"]
+        checks["independent_audit"] = {
+            "ok": len(audit_errors) == 0,
+            "slide_count": indep_audit["slide_count"],
+            "template_parts_intact": indep_audit["template_hash_check"]["intact"],
+            "all_layouts_inherited": indep_audit["all_layouts_inherited"],
+            "error_count": len(audit_errors),
+            "warning_count": indep_audit["summary"]["warnings"],
+            "error_codes": sorted({f["code"] for f in audit_errors}),
+        }
+        for ae in audit_errors:
+            all_errors.append(f"[{ae['code']}] {ae['message']}")
+    else:
+        checks["independent_audit"] = {
+            "ok": False,
+            "skipped": True,
+            "error_count": 0,
+            "warning_count": 0,
+            "error_codes": ["ZIP_XML_CORRUPT"],
+        }
 
     # 4. 核验 deviation_report 与 render_report 文件存在性（如指定）
     if deviation_path:

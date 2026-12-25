@@ -1,6 +1,6 @@
 ---
 name: academic-ppt-generation-editing
-description: "学术 PPT 生成与精准局部编辑：一键扫描乱序输入并生成/解析 16:9 可编辑 .pptx，支持 10 类外科手术式局部编辑（替换含表格、要点压缩保数值、备注扩写、受众改写、重排、增删页、图注更新、等比换图）。内置 python-pptx（模板继承/原生工作簿图表）+ 纯标准库 OpenXML 双通道、中英双字体 a:ea+a:latin 自动探测绑定、未编辑页与母版字节级零变更保护、chart_policy 数据绑定护栏、版本快照一键回退、视觉总览/前后对比图合成与独立核验。"
+description: "学术 PPT 生成与精准局部编辑：一键扫描乱序输入并生成/解析 16:9 可编辑 .pptx，支持 10 类外科手术式局部编辑（替换含表格、信息熵+科学实体 0-1 背包要点压缩、备注扩写、多受众量化评分改写、重排、增删页、图注更新、等比换图）。内置 python-pptx/标准库 OpenXML 双通道、中英双字体 a:ea+a:latin 探测绑定、未编辑页与母版字节级零变更保护、SimHash/LCS 对齐与语义数值漂移检测、数据驱动图表自动选型、术语一致性扫描、一键回退与独立核验。"
 ---
 
 # 学术 PPT 生成与编辑（`academic-ppt-generation-editing`）
@@ -12,7 +12,7 @@ description: "学术 PPT 生成与精准局部编辑：一键扫描乱序输入�
 - **预算**：`64` 次请求 / `900s` / `16384` tokens；优先批处理跑脚本，避免整稿反复重写。
 - **只读与早落盘**：绝不修改 `/input/`；首步即落盘保留原始 `case_id` 与全部 `output_contract` 键的诚实 `partial` `result.json`。
 - **母版与未编辑页硬保护**：`slideMasters/`、`slideLayouts/`、`theme/`、`notesMasters/` 与非目标页 XML **字节级零变更**；重排仅改 `presentation.xml` 的 `sldIdLst`。
-- **数值/引用/图表红线**：严禁编造数据、取整（`87.3%`→`87%`）或丢引用（`Fig. 3`）；`redraw_from_data` 必绑真数据，无原始数据的位图一律 `cite_original_only`。
+- **数值/引用/图表红线**：严禁编造数据、取整（`87.3%`→`87%`）、数量级/单位偏移（`0.05`→`0.5`、`μM`→`mM`）、`p` 值放宽（`p<0.01`→`p<0.05`）、删限定词（`显著`/`in vitro`）或丢引用（`Fig. 3`）；`redraw_from_data` 必绑真数据并自动拒绝在时间序列/负值/多组占比上滥用饼图，无原始数据位图一律 `cite_original_only`。
 - **双字体与诚实渲染**：新增/改写 Run 同步绑定 `a:latin` + `a:ea`（`a:solidFill` 先于字体）；仅当 `libreoffice`/`soffice` + `pdftoppm` 实测导出成功才报 `rendered_pdf_png`，否则诚实报 `unavailable_fallback_svg`。
 
 ## 动态路径探测
@@ -45,7 +45,7 @@ python3 -B "$SKILL_DIR/scripts/run_case.py" \
   --input-dir /input --work-dir /app/work --out-dir /app/output
 ```
 
-自动串联：`deck_edit`（自动写入 `versions/vNNN/`）→ `deck_diff`（`slide_diff.{json,md}` + `change_log.{json,md}`）→ `deck_render`（导出 PDF/PNG、空白页检测、合成 **`slides_overview.png`** 与 **`before_after_diff.png`**；缺工具则降级 SVG 线框）→ 更新 `result.json` → `verify_edits`。
+自动串联：`deck_edit`（0-1 背包保实体压缩 + 受众评分，写入 `versions/vNNN/`）→ `deck_diff`（SimHash/LCS 对齐 + 语义漂移 + 术语一致性，`slide_diff.{json,md}` + `change_log.{json,md}`）→ `deck_render`（导出 PDF/PNG、空白页检测、合成 `slides_overview.png` 与 `before_after_diff.png`；缺工具降级 SVG 线框）→ 更新 `result.json` → `verify_edits`。
 
 - **目视复核与定向修正**：若存在 `slides_overview.png` / `before_after_diff.png`，实际查看确认无乱码/方块/溢出/裁切/空白页；有问题最多做 **2 轮**定向修正（或 `--rollback v000` 一键按 SHA-256 还原）。
 

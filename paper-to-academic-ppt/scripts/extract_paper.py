@@ -42,6 +42,7 @@ from ppt_common import (
     read_json_safe,
     read_text_safe,
     snapshot_input_hashes,
+    split_sentences_academic,
     utc_now_iso,
     write_json,
 )
@@ -380,17 +381,8 @@ def extract_text_file_pages(path: Path) -> tuple[list[dict[str, Any]], str]:
 
 
 def _split_sentences(text: str) -> list[str]:
-    """将一段文字拆分为句子，保留完整小数与常见缩写（Fig. / Eq. / et al.）。"""
-    protected = re.sub(r"\b(Fig|Figs|Eq|Eqs|Table|Ref|vs|al|Dr|Prof)\.\s*", r"\1<DOT> ", text)
-    protected = re.sub(r"(\d)\.(\d)", r"\1<DEC>\2", protected)
-    raw_parts = re.split(r"(?<=[。！？；;!?\.])\s+|\n+", protected)
-    sents: list[str] = []
-    for p in raw_parts:
-        s = p.replace("<DOT> ", ". ").replace("<DEC>", ".")
-        s = re.sub(r"\s+", " ", s).strip()
-        if len(s) >= 8:
-            sents.append(s)
-    return sents
+    """委托公共模块的中英文学术保护切句（兼容旧调用）。"""
+    return split_sentences_academic(text)
 
 
 def parse_paper_structure(
@@ -556,11 +548,14 @@ def parse_paper_structure(
                 current_section["lines"].append(ln)
                 current_section["page_map"].append((pno, ln))
 
-                # 统计正文引用图表 ID
+                # 统计正文引用图表 ID 并收集上下文句子（供跨模态图文匹配）
                 for rid in extract_ref_ids(ln):
                     all_ref_mentions.add(rid)
                     if rid in figures_tables:
                         figures_tables[rid]["mention_count"] += 1
+                        ctxs = figures_tables[rid].setdefault("context_snippets", [])
+                        if len(ctxs) < 5 and ln != figures_tables[rid].get("caption", "") and not cap_m:
+                            ctxs.append(re.sub(r"\*{1,2}|`", "", ln).strip()[:180])
 
     flush_section()
 
@@ -625,6 +620,12 @@ def parse_paper_structure(
                         "ref_ids": refs,
                     })
 
+    # 按正文引用上下文二次精判 visual_type，并为每句绑定精确页码（供 MMR 论断锚点溯源）
+    for ft in figures_tables.values():
+        ctxs = ft.get("context_snippets") or []
+        if ctxs and ft.get("visual_type") == "figure_unspecified":
+            ft["visual_type"] = classify_visual_type(ft["kind"], ft.get("caption", ""), " ".join(ctxs))
+
     # 若正文引用了某些图表 ID 但没有显式题注行，也诚实登记为 uncaptioned_mention
     for rid in sorted(all_ref_mentions):
         if rid not in figures_tables:
@@ -671,6 +672,16 @@ def parse_paper_structure(
                 "end_page": s["end_page"],
                 "text": s["text"],
                 "sentences": s["sentences"],
+                "sentence_meta": [
+                    {
+                        "text": st,
+                        "page": next((pno for pno, pln in s["page_map"] if st[:16] in pln or pln[:16] in st), s["start_page"]),
+                        "section": s["title"],
+                        "role": s["role"],
+                        "source_file": s["source_file"],
+                    }
+                    for st in s["sentences"]
+                ],
             }
             for s in sections
         ],

@@ -1,4 +1,4 @@
-# 学术 PPT 生成与编辑（`academic-ppt-generation-editing` · v2）
+# 学术 PPT 生成与编辑（`academic-ppt-generation-editing` · v3）
 
 ## 好任务
 
@@ -29,12 +29,14 @@
 
 ## 好效果
 
-> **诚实声明**：本提交不包含平台正式测试案例答案，也不虚构 v2 平台评测得分。线上历史版本记录：**v1（Attempt `#180271`）得分 `69.67`**；v2 尚未提交平台评测，以下仅报告本机真实离线回归实测结果。
+> **诚实声明**：本提交不包含平台正式测试案例答案，也不虚构 v3 平台评测得分。线上历史版本记录：**v1（`#180271`）=`69.67`，v2（`#180469`）=`71.33`**；v3 新增实体 ∞ 权重 0-1 背包压缩、SimHash+LCS 混合对齐与语义数值漂移检测、多受众评分/术语扫描及数据驱动图表自动选型。
 
 ### 双环境实测（`scripts/self_test.py`）
 
-1. **系统 Python 3.12（无 `python-pptx`，纯标准库 OpenXML + `Pillow`）**：**`20/20` 全部通过**（退出码 `0`）。
-2. **隔离 `.venv-ppt`（`python-pptx 1.0.2` + `Pillow 13.0.0` + `lxml 6.2.1` + `pypdf 7.4.2`）**：**`22/22` 全部通过**（退出码 `0`）。
+1. **系统 Python 3.12（无 `python-pptx`，纯标准库 OpenXML + `Pillow`）**：**`25/25` 全部通过**（退出码 `0`）。
+2. **隔离 `.venv-ppt`（`python-pptx 1.0.2` + `Pillow 13.0.0` + `lxml 6.2.1` + `pypdf 7.4.2`）**：**`27/27` 全部通过**（退出码 `0`）。
+
+- **v3 定量算法消融**：实体保真背包压缩 `entities=22, budget_met=5/5`，保留率 **`100.0%` vs 朴素截断 `50.0%`**（avg entropy `0.748`）；重排/改写/增删混合 SimHash+LCS 对齐 **`5/5 (100%)`**（`lcs_edit_dist=3`）；精准拦截 `p<0.01→p<0.05`、`μM→mM`、`0.05→0.5` 与符号翻转（等价 `1000μM→1mM` 零误报）；时间序列/负值自动拒选饼图。
 
 关键验证项：
 - **双字体与 OOXML Schema**：`font_detection_cjk_latin` 与 `ooxml_dual_font_and_schema_order_v0` 均通过（所有含中文 Run 同时含 `a:latin` + `a:ea`，`a:solidFill` 严格先于字体元素，无 `a:pPr/@spcAft`，无 `ns0:` 前缀污染）。

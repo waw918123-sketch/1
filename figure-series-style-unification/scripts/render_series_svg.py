@@ -24,6 +24,9 @@ from series_common import (  # noqa: E402
     NUM_RE,
     RASTER_EMBED_EXTENSIONS,
     SHAPE_TAGS,
+    _parse_style_attr as _parse_style_dict,
+    _strip_ns,
+    align_to_grid,
     build_series_color_remap,
     detect_renderers,
     inspect_png_header,
@@ -134,18 +137,165 @@ def _safe_id(raw: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw)).strip("_") or "asset"
 
 
-def _strip_ns(tag: str) -> str:
-    return tag.split("}", 1)[1] if "}" in tag else tag
+def compute_visual_weight_scale(
+    src_w: float,
+    src_h: float,
+    target_area: float,
+    max_dim: float,
+    fill_factor: float = 0.72,
+) -> tuple[float, float, float]:
+    """等视觉重量面积归一化缩放：保持跨素材渲染视觉面积接近，同时不越出最大包围盒。"""
+    sw = max(1e-3, float(src_w))
+    sh = max(1e-3, float(src_h))
+    eff_area = sw * sh * max(0.25, min(1.0, float(fill_factor)))
+    scale_area = math.sqrt(max(1.0, float(target_area)) / eff_area)
+    scale_cap = float(max_dim) / max(sw, sh)
+    scale = min(scale_area, scale_cap)
+    return scale, sw * scale, sh * scale
 
 
-def _parse_style_dict(style_str: str | None) -> dict[str, str]:
-    out: dict[str, str] = {}
-    if not style_str:
-        return out
-    for part in style_str.split(";"):
-        if ":" in part:
-            k, v = part.split(":", 1)
-            out[k.strip().lower()] = v.strip()
+def compute_aabb_overlaps(boxes: list[dict[str, Any]], padding: float = 2.0) -> list[tuple[int, int]]:
+    """检测 AABB 矩形列表中发生碰撞的下标对（跳过同属 owner 的节点/文本对）。"""
+    overlaps: list[tuple[int, int]] = []
+    n = len(boxes)
+    for i in range(n):
+        a = boxes[i]
+        for j in range(i + 1, n):
+            b = boxes[j]
+            if a.get("owner") and a.get("owner") == b.get("owner"):
+                continue
+            if a.get("kind") == "node" and b.get("kind") == "node" and a.get("fixed") and b.get("fixed"):
+                continue
+            if (
+                a["x"] - padding < b["x"] + b["w"]
+                and a["x"] + a["w"] + padding > b["x"]
+                and a["y"] - padding < b["y"] + b["h"]
+                and a["y"] + a["h"] + padding > b["y"]
+            ):
+                overlaps.append((i, j))
+    return overlaps
+
+
+def resolve_aabb_collisions(
+    boxes: list[dict[str, Any]],
+    bounds: tuple[float, float, float, float],
+    grid_unit: float = 4.0,
+    padding: float = 4.0,
+    max_iters: int = 80,
+) -> list[dict[str, Any]]:
+    """AABB 最小位移避让（贪心分离 + 冲突框最小位移螺旋空位搜索 + 网格对齐重校验）。"""
+    x_min, y_min, x_max, y_max = bounds
+    gu = max(1.0, float(grid_unit))
+    orig = [dict(b) for b in boxes]
+    out = [dict(b) for b in boxes]
+
+    def _clamped_snap(item: dict[str, Any], nx: float, ny: float) -> tuple[float, float]:
+        sx = max(x_min, min(x_max - item["w"], align_to_grid(nx, gu)))
+        sy = max(y_min, min(y_max - item["h"], align_to_grid(ny, gu)))
+        return sx, sy
+
+    def _collides_at(idx: int, cx: float, cy: float, pad: float) -> bool:
+        me = out[idx]
+        for k, other in enumerate(out):
+            if k == idx:
+                continue
+            if me.get("owner") and me.get("owner") == other.get("owner"):
+                continue
+            if (
+                cx - pad < other["x"] + other["w"]
+                and cx + me["w"] + pad > other["x"]
+                and cy - pad < other["y"] + other["h"]
+                and cy + me["h"] + pad > other["y"]
+            ):
+                return True
+        return False
+
+    # 阶段 1：迭代最小穿透轴贪心分离
+    for _ in range(max_iters):
+        pairs = compute_aabb_overlaps(out, padding=padding * 0.5)
+        if not pairs:
+            break
+        moved = False
+        for i, j in pairs:
+            a, b = out[i], out[j]
+            if a.get("fixed") and b.get("fixed"):
+                continue
+            ox = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"]) + padding
+            oy = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"]) + padding
+            if ox <= 0 or oy <= 0:
+                continue
+            acx, acy = a["x"] + a["w"] * 0.5, a["y"] + a["h"] * 0.5
+            bcx, bcy = b["x"] + b["w"] * 0.5, b["y"] + b["h"] * 0.5
+            if oy <= ox * 1.15:
+                dx, dy = 0.0, (1.0 if bcy >= acy else -1.0) * oy
+            else:
+                dx, dy = (1.0 if bcx >= acx else -1.0) * ox, 0.0
+            if a.get("fixed"):
+                b["x"] += dx
+                b["y"] += dy
+            elif b.get("fixed"):
+                a["x"] -= dx
+                a["y"] -= dy
+            else:
+                a["x"] -= dx * 0.5
+                a["y"] -= dy * 0.5
+                b["x"] += dx * 0.5
+                b["y"] += dy * 0.5
+            for item in (a, b):
+                if not item.get("fixed"):
+                    item["x"] = max(x_min, min(x_max - item["w"], item["x"]))
+                    item["y"] = max(y_min, min(y_max - item["h"], item["y"]))
+            moved = True
+        if not moved:
+            break
+
+    # 阶段 2：先吸附网格，再对所有仍发生碰撞的可移动框按距原锚点距离做螺旋网格空位搜索
+    for item in out:
+        if not item.get("fixed"):
+            item["x"], item["y"] = _clamped_snap(item, item["x"], item["y"])
+
+    step = max(4.0, gu)
+    for _pass in range(2):
+        bad_pairs = compute_aabb_overlaps(out, padding=padding * 0.5)
+        if not bad_pairs:
+            break
+        conflict_ids = sorted({idx for pair in bad_pairs for idx in pair if not out[idx].get("fixed")})
+        for idx in conflict_ids:
+            if not _collides_at(idx, out[idx]["x"], out[idx]["y"], padding * 0.5):
+                continue
+            item = out[idx]
+            ax0, ay0 = orig[idx]["x"], orig[idx]["y"]
+            found = False
+            max_ring = int(max(x_max - x_min, y_max - y_min) / step) + 2
+            for ring in range(1, max_ring):
+                best_pt: tuple[float, float] | None = None
+                best_d2 = float("inf")
+                for dx_i in range(-ring, ring + 1):
+                    for dy_i in range(-ring, ring + 1):
+                        if max(abs(dx_i), abs(dy_i)) != ring:
+                            continue
+                        cx, cy = _clamped_snap(item, ax0 + dx_i * step, ay0 + dy_i * step)
+                        if not _collides_at(idx, cx, cy, padding * 0.5):
+                            d2 = (cx - ax0) ** 2 + (cy - ay0) ** 2
+                            if d2 < best_d2:
+                                best_d2 = d2
+                                best_pt = (cx, cy)
+                if best_pt is not None:
+                    item["x"], item["y"] = best_pt
+                    found = True
+                    break
+            if not found:
+                # 兜底扫描更细步长网格
+                sx_cur = x_min
+                while sx_cur <= x_max - item["w"] and not found:
+                    sy_cur = y_min
+                    while sy_cur <= y_max - item["h"]:
+                        if not _collides_at(idx, sx_cur, sy_cur, padding * 0.25):
+                            item["x"], item["y"] = sx_cur, sy_cur
+                            found = True
+                            break
+                        sy_cur += step
+                    sx_cur += step
     return out
 
 
@@ -365,12 +515,15 @@ def _try_inline_svg_asset(
 
         if not inner_parts or not has_primitive:
             return None
-        scale = min(size / parts[2], size / parts[3])
+        # 等视觉重量面积归一化（目标视觉面积 ≈ (size*0.76)^2，同时不超出 size*1.08 包围盒）
+        target_area = (size * 0.76) ** 2
+        scale, rw, rh = compute_visual_weight_scale(parts[2], parts[3], target_area=target_area, max_dim=size * 1.08, fill_factor=0.68)
         tx = cx - (parts[0] + parts[2] / 2.0) * scale
         ty = cy - (parts[1] + parts[3] / 2.0) * scale
         safe_aid = _safe_id(asset_id)
         return (
             f'<g id="asset_{safe_aid}_{seq}" data-asset-id="{escape(asset_id)}" data-asset-embedded="svg" '
+            f'data-render-w="{rw:.2f}" data-render-h="{rh:.2f}" '
             f'transform="translate({tx:.1f},{ty:.1f}) scale({scale:.4f})">{"".join(inner_parts)}</g>'
         )
     except Exception:  # noqa: BLE001
@@ -388,21 +541,30 @@ def _raster_mime(path: Path) -> str:
 
 
 def _try_inline_raster_asset(asset_path: Path, cx: float, cy: float, size: float, asset_id: str, seq: int) -> str | None:
-    """将 PNG/JPG/WebP 素材以等比 data URI 内联为 SVG <image>（拒绝超大文件 > 5MB）。"""
+    """将 PNG/JPG/WebP 素材以等视觉重量面积归一化后的 data URI 内联为 SVG <image>（拒绝超大文件 > 5MB）。"""
     if not asset_path.is_file() or asset_path.suffix.lower() not in RASTER_EMBED_EXTENSIONS:
         return None
     try:
         if asset_path.stat().st_size > 5 * 1024 * 1024:
             return None
+        src_w = src_h = size
+        if asset_path.suffix.lower() == ".png":
+            try:
+                hdr = inspect_png_header(asset_path)
+                if hdr.get("width") and hdr.get("height"):
+                    src_w, src_h = float(hdr["width"]), float(hdr["height"])
+            except Exception:  # noqa: BLE001
+                pass
+        _, rw, rh = compute_visual_weight_scale(src_w, src_h, target_area=(size * 0.76) ** 2, max_dim=size * 1.08, fill_factor=0.80)
         b64 = base64.b64encode(asset_path.read_bytes()).decode("ascii")
         mime = _raster_mime(asset_path)
-        x = cx - size / 2.0
-        y = cy - size / 2.0
+        x = cx - rw / 2.0
+        y = cy - rh / 2.0
         safe_aid = _safe_id(asset_id)
         return (
             f'<image id="asset_{safe_aid}_{seq}" data-asset-id="{escape(asset_id)}" '
             f'data-asset-embedded="raster_data_uri" x="{x:.1f}" y="{y:.1f}" '
-            f'width="{size:.1f}" height="{size:.1f}" preserveAspectRatio="xMidYMid meet" '
+            f'width="{rw:.1f}" height="{rh:.1f}" preserveAspectRatio="xMidYMid meet" '
             f'href="data:{mime};base64,{b64}"/>'
         )
     except Exception:  # noqa: BLE001
@@ -514,6 +676,12 @@ def _compute_node_layout(fig: dict[str, Any], style_cfg: dict[str, Any]) -> dict
                 nx = float(n["x"]) if n.get("x") is not None else start_x + col_i * (box_w + gap_x)
                 ny = float(n["y"]) if n.get("y") is not None else start_y + row_i * (box_h + 24.0)
                 positions[n["id"]] = {"x": nx, "y": ny, "w": box_w, "h": box_h}
+    # 8px/10px 网格吸附对齐
+    grid_unit = float(style_cfg["canvas_rules"].get("grid_unit", 8))
+    for nid, p in positions.items():
+        if not any(n.get("id") == nid and (n.get("x") is not None or n.get("y") is not None) for n in nodes):
+            p["x"] = max(margin, min(w - margin - p["w"], align_to_grid(p["x"], grid_unit)))
+            p["y"] = max(header_h, min(h - legend_h - margin - p["h"], align_to_grid(p["y"], grid_unit)))
     return positions
 
 
@@ -590,7 +758,13 @@ def render_figure_svg(
         ),
     ]
 
-    # 连线层（绘制在节点下方）
+    # 连线层（绘制在节点下方，边标签胶囊经 AABB 碰撞避让避免压节点/互压）
+    grid_unit = float(style_cfg["canvas_rules"].get("grid_unit", 8))
+    collision_boxes: list[dict[str, Any]] = [
+        {"id": nid, "kind": "node", "x": p["x"], "y": p["y"], "w": p["w"], "h": p["h"], "fixed": True}
+        for nid, p in positions.items()
+    ]
+    edge_label_entries: list[tuple[str, float, float, int]] = []
     for edge in fig.get("edges", []):
         src = positions.get(edge.get("from", ""))
         dst = positions.get(edge.get("to", ""))
@@ -624,12 +798,35 @@ def render_figure_svg(
         elabel = str(edge.get("label") or "").strip()
         if elabel:
             pill_w = max(36.0, _display_text_width(elabel, fs["edge_label"]) + 12.0)
+            box_idx = len(collision_boxes)
+            collision_boxes.append(
+                {
+                    "id": f"elbl_{edge['id']}",
+                    "kind": "edge_label",
+                    "x": lx - pill_w / 2.0,
+                    "y": ly - 10.0,
+                    "w": pill_w,
+                    "h": 20.0,
+                    "fixed": False,
+                }
+            )
+            edge_label_entries.append((elabel, pill_w, 20.0, box_idx))
+
+    if edge_label_entries:
+        resolved = resolve_aabb_collisions(
+            collision_boxes,
+            bounds=(margin, 82.0, w - margin, h - margin - 64.0),
+            grid_unit=max(2.0, grid_unit * 0.5),
+            padding=4.0,
+        )
+        for elabel, pill_w, pill_h, b_idx in edge_label_entries:
+            rb = resolved[b_idx]
             parts.append(
-                f'<rect x="{lx - pill_w / 2:.1f}" y="{ly - 10:.1f}" width="{pill_w:.1f}" height="20" '
+                f'<rect x="{rb["x"]:.1f}" y="{rb["y"]:.1f}" width="{pill_w:.1f}" height="{pill_h:.0f}" '
                 f'rx="{radius["badge"]}" fill="{pal["background"]}" stroke="{pal["border"]}" stroke-width="{strokes["divider"]}"/>'
             )
             parts.append(
-                f'<text x="{lx:.1f}" y="{ly + 4:.1f}" text-anchor="middle" font-family="{escape(font_stack)}" '
+                f'<text x="{rb["x"] + pill_w / 2.0:.1f}" y="{rb["y"] + 14.0:.1f}" text-anchor="middle" font-family="{escape(font_stack)}" '
                 f'font-size="{fs["edge_label"]}" fill="{pal["text_secondary"]}">{escape(elabel)}</text>'
             )
 

@@ -118,10 +118,14 @@ def _classify_layout_role(name: str, ltype: str, phs: List[Dict[str, Any]]) -> s
     low = (name or "").lower()
     lt = (ltype or "").lower()
     types = [p.get("ph_type", "") for p in phs]
-    if lt in ("title", "titleonly") or "ctrTitle" in types or "cover" in low or "title slide" in low or "封面" in low:
-        return "cover" if ("ctrTitle" in types or "cover" in low or "title slide" in low or "封面" in low or lt == "title") else "section"
+    if "vert" in lt or "vertical" in low or "竖排" in low:
+        return "vertical"
+    if "ctrTitle" in types or "cover" in low or "title slide" in low or "封面" in low or lt == "title":
+        return "cover"
     if "sec" in lt or "section" in low or "章节" in low:
         return "section"
+    if lt == "titleonly" or "title only" in low:
+        return "title_only"
     if lt in ("twoobj", "twotxtwocontent", "objtx", "txoverobj") or "two" in low or "双栏" in low or "comparison" in low:
         return "two_content"
     body_like = [t for t in types if t in ("body", "obj", "pic", "chart", "tbl")]

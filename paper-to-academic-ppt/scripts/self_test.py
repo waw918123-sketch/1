@@ -32,7 +32,20 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from build_deck import _try_write_pptx_python_pptx, _write_pptx_from_scratch_stdlib, run_auto_pipeline
 from extract_paper import extract_all, extract_pdf_pages
-from ppt_common import detect_cjk_and_latin_fonts, detect_tools
+from outline_planner import _collect_sentence_pool, build_complementary_notes, match_visuals_hungarian, select_claims_bm25_mmr
+from ppt_common import (
+    build_idf_map,
+    compute_overlap_metrics,
+    detect_cjk_and_latin_fonts,
+    detect_tools,
+    dp_paginate_items,
+    dp_wrap_lines,
+    extract_quant_numbers,
+    line_width_variance,
+    solve_font_size_binary,
+    split_sentences_academic,
+    tokenize_academic,
+)
 from render_and_preview import analyze_pngs_and_build_overview
 from verify_deck import verify_all
 
@@ -503,6 +516,133 @@ def run_all_tests() -> None:
         finfo = detect_cjk_and_latin_fonts(force_refresh=True)
         _assert(bool(finfo.get("latin")) and bool(finfo.get("ea")) and bool(finfo.get("cs")), f"边界 4 字体探测字段缺失: {finfo}")
         print(f"[PASS] 边界 4（字体探测）: latin={finfo['latin']}, ea={finfo['ea']}, source={finfo['source']}")
+        passed += 1
+
+        # ---- 算法消融 1：保护切句 + BM25+TextRank+MMR(λ=0.7) vs 顺序截断前 N 句 ----
+        trick_txt = (
+            "Smith et al. (2024) evaluate e.g. voltage drift of 92.4% at p < 0.05 in Fig. 1. "
+            "See Eq. (2) for details; i.e., latency dropped from 41.7 ms to 14.3 ms vs. baseline."
+        )
+        split_out = split_sentences_academic(trick_txt)
+        _assert(len(split_out) == 2, f"保护切句误切缩写或小数: {split_out}")
+
+        ab_in = root / "ab_in"
+        ab_in.mkdir()
+        redundant_md = """# Redundancy Test Paper
+## 1. Introduction
+Battery SOH estimation is important for grid storage safety and fleet management.
+Battery SOH estimation is critical for grid storage safety and fleet operations.
+Battery SOH estimation is vital for grid storage safety and fleet monitoring.
+Existing dense transformers exceed edge memory and latency budgets during real-time inference.
+## 2. Method
+Our framework introduces sparse spectral gating with a lightweight retention controller.
+Fig. 1: Overview schematic architecture diagram of the proposed sparse gating framework.
+## 3. Experiments
+Evaluated on three aging datasets at 25°C to 45°C under 5-fold cross-validation with batch size 1.
+Baseline PatchTST and LSTM-Attn run with 100 warmup iterations on a single edge CPU.
+## 4. Results
+In our experiments we observe stable training convergence across all random seeds.
+In our experiments we observe stable training behavior across all random seeds.
+SASF achieves 92.4% accuracy with 14.3 ms latency (p < 0.001, R² = 0.96) vs baseline 86.1%.
+Removing the spectral gate drops accuracy to 88.5%, isolating the ablation gain.
+Fig. 2: Experimental accuracy comparison curve with error bars (±0.4%) across aging cycles.
+Table 1: Benchmark evaluation summary with accuracy 92.4%, RMSE 1.82%, and latency 14.3 ms.
+## 5. Limitations
+Only tested on cylindrical NMC cells; prismatic and solid-state chemistries remain unevaluated.
+Below -10°C extreme cold conditions may violate the spectral stationarity assumption.
+## 6. Conclusion
+SASF delivers 92.4% accuracy at 14.3 ms latency while scoping chemistry boundaries honestly.
+"""
+        (ab_in / "paper.md").write_text(redundant_md, encoding="utf-8")
+        dg_ab = extract_all(ab_in)
+        pool_ab = _collect_sentence_pool(dg_ab["paper"]["sections"])
+
+        def _mean_pair_jaccard(items: list[dict]) -> float:
+            if len(items) < 2:
+                return 0.0
+            vals = []
+            for a_i in range(len(items)):
+                for b_i in range(a_i + 1, len(items)):
+                    sa, sb = set(tokenize_academic(items[a_i]["text"])), set(tokenize_academic(items[b_i]["text"]))
+                    vals.append(len(sa & sb) / max(len(sa | sb), 1))
+            return sum(vals) / len(vals)
+
+        # 顺序截断基线：仅取前 4 句
+        seq_pick = pool_ab[:4]
+        mmr_pick, _ = select_claims_bm25_mmr(pool_ab, "result", dg_ab["paper"]["title"], 4, mmr_lambda=0.7, prefer_numbers=True)
+        # 比较：覆盖关键角色数、提取数值数、句间 Jaccard 冗余度
+        seq_nums = len({n for x in seq_pick for n in extract_quant_numbers(x["text"])})
+        mmr_nums = len({n for x in mmr_pick for n in extract_quant_numbers(x["text"])})
+        seq_red = _mean_pair_jaccard(seq_pick)
+        mmr_red = _mean_pair_jaccard(mmr_pick)
+        _assert(mmr_nums > seq_nums, f"消融 1 失败：BM25+MMR 数值覆盖未优于顺序截断 ({mmr_nums} vs {seq_nums})")
+        _assert(mmr_red < seq_red, f"消融 1 失败：MMR 句间冗余度未低于顺序截断 ({mmr_red:.3f} vs {seq_red:.3f})")
+        print(f"[PASS] 消融 1（BM25+TextRank+MMR vs 顺序截断）: quant_nums {mmr_nums} vs {seq_nums}, avg_jaccard {mmr_red:.3f} vs {seq_red:.3f}")
+        passed += 1
+
+        # ---- 算法消融 2：跨模态精确最大权二分匹配（schematic/experimental 100% 隔离且无错配）----
+        draft_s = [
+            {"role": "problem", "title": "Dense transformers fail under edge latency budgets", "bullets": ["Existing models degrade under noise"], "evidence_refs": [{"section": "Introduction", "page": 1}], "_raw_claim_blob": "background problem"},
+            {"role": "method", "title": "Sparse spectral gating architecture pipeline", "bullets": ["Framework overview and retention controller"], "evidence_refs": [{"section": "Method", "page": 2}], "_raw_claim_blob": "Fig. 1 schematic diagram pipeline"},
+            {"role": "result", "title": "SASF reaches 92.4% accuracy with error bars", "bullets": ["Fig. 2 experimental curve outperforms baseline"], "evidence_refs": [{"section": "Results", "page": 4}], "_raw_claim_blob": "Fig. 2 accuracy curve error bars"},
+            {"role": "comparison", "title": "Table 1 benchmark summary and ablation", "bullets": ["RMSE 1.82% latency 14.3 ms"], "evidence_refs": [{"section": "Results", "page": 4}], "_raw_claim_blob": "Table 1 benchmark latency RMSE"},
+        ]
+        vis_cands = [
+            {"id": "fig:2", "visual_type": "experimental", "caption": "Experimental accuracy curve with error bars (±0.4%)", "section": "Results", "page": 4, "context_snippets": ["accuracy comparison"]},
+            {"id": "fig:1", "visual_type": "schematic", "caption": "Overview architecture schematic diagram of the framework pipeline", "section": "Method", "page": 2, "context_snippets": ["architecture pipeline"]},
+            {"id": "table:1", "visual_type": "table", "caption": "Benchmark table RMSE 1.82% latency 14.3 ms", "section": "Results", "page": 4, "context_snippets": ["benchmark summary"]},
+        ]
+        # 即使把实验图排在前面也必须精确匹配到正确角色且绝不跨类误配
+        matched = match_visuals_hungarian(draft_s, vis_cands, [])
+        _assert(matched.get(1, {}).get("id") == "fig:1", f"消融 2：方法页未匹配 fig:1 示意图: {matched}")
+        _assert(matched.get(2, {}).get("id") == "fig:2", f"消融 2：结果页未匹配 fig:2 实验图: {matched}")
+        _assert(matched.get(3, {}).get("id") == "table:1", f"消融 2：对比页未匹配 table:1 实验表: {matched}")
+        _assert(0 not in matched, f"消融 2：不应强行将实验图错配到 problem 页: {matched}")
+        print(f"[PASS] 消融 2（精确匈牙利跨模态匹配）: 100% 角色隔离与图号精确匹配 { {k: v['id'] for k, v in matched.items()} }")
+        passed += 1
+
+        # ---- 算法消融 3：DP 均衡断行 vs 贪心断行 + 不可拆原子 + 二分字号 + DP 分页 ----
+        sample_line = "SASF achieves 92.4% accuracy with latency 12.5 ms (p < 0.05) across three aging benchmarks shown in Fig. 2 under irregular charging."
+        wrap_w, wrap_f = 260.0, 12.0
+        dp_lines = dp_wrap_lines(sample_line, wrap_w, wrap_f)
+        # 简易贪心断行基线
+        greedy_lines: list[str] = []
+        cur = ""
+        for w in sample_line.split():
+            cand = (cur + " " + w).strip()
+            if cur and sum(wrap_f * (0.28 if c == " " else 0.54) for c in cand) > wrap_w:
+                greedy_lines.append(cur)
+                cur = w
+            else:
+                cur = cand
+        if cur:
+            greedy_lines.append(cur)
+        dp_var = line_width_variance(dp_lines, wrap_f)
+        gr_var = line_width_variance(greedy_lines, wrap_f)
+        joined_check = "\n".join(dp_lines)
+        _assert("12.5 ms" in joined_check and "p < 0.05" in joined_check and "Fig. 2" in joined_check, f"消融 3：科研原子被拆断: {dp_lines}")
+        _assert(len(re.sub(r"\s+", "", dp_lines[-1])) > 10, f"消融 3：出现孤字尾行: {dp_lines}")
+        _assert(dp_var < gr_var, f"消融 3：DP 行宽方差未严格优于贪心 ({dp_var} vs {gr_var})")
+        bsz_ok, _, _ = solve_font_size_binary(sample_line, 260.0, 90.0, 16.0, 11.0)
+        _assert(11.0 <= bsz_ok <= 16.0, f"消融 3：二分字号越界: {bsz_ok}")
+        spans = dp_paginate_items([40.0, 42.0, 38.0, 41.0, 39.0], max_pages=3, page_capacity=120.0)
+        _assert(all(ed - st >= 2 for st, ed in spans), f"消融 3：DP 分页产生单条孤页: {spans}")
+        print(f"[PASS] 消融 3（DP 断行/二分字号/DP 分页）: var {dp_var:.1f} < greedy {gr_var:.1f}, atoms_intact=True, font={bsz_ok}pt, spans={spans}")
+        passed += 1
+
+        # ---- 算法消融 4：TF-IDF 备注差异化互补（低重叠 + 筛除复述 + 保留 Q&A 证据）----
+        idf_ab = build_idf_map([x["text"] for x in pool_ab])
+        sl_txt = "Result: SASF achieves 92.4% accuracy at 14.3 ms latency\nSASF achieves 92.4% accuracy with 14.3 ms latency (p < 0.001, R² = 0.96) vs baseline 86.1%."
+        naive_copy_ov = compute_overlap_metrics(sl_txt, sl_txt, idf_map=idf_ab)
+        comp_notes, comp_ov = build_complementary_notes(
+            role="result", lang="en", page_num=4, total_pages=7,
+            prev_role="experiment", next_role="limitation",
+            slide_text=sl_txt, ref_display="Fig. 2", section_name="4. Results", source_page=4,
+            candidate_sentences=pool_ab, visual_type="experimental", idf_map=idf_ab,
+        )
+        _assert(comp_ov["jaccard"] < 0.35 and comp_ov["tfidf_cosine"] < naive_copy_ov["tfidf_cosine"] * 0.5, f"消融 4：备注重叠过高: {comp_ov}")
+        _assert("[Anticipated Q&A]" in comp_notes and ("NMC" in comp_notes or "88.5%" in comp_notes or "-10" in comp_notes), f"消融 4：备注未吸收真实 Q&A/消融证据: {comp_notes}")
+        print(f"[PASS] 消融 4（TF-IDF 备注互补）: jaccard={comp_ov['jaccard']:.3f}, tfidf_cos={comp_ov['tfidf_cosine']:.3f} (vs copy 1.000), qa_grounded=True")
         passed += 1
 
         # ---- 真 python-pptx 实测（含 4:3 模板继承 + 图片 + 三线表 + KPI + 图表 + 备注 + 重开）----

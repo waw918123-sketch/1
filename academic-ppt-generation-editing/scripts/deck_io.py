@@ -48,31 +48,90 @@ PROTECTED_PREFIXES = (
     "ppt/notesMasters/",
 )
 
-# 科学数值与单位/统计量正则：覆盖百分数、科学计数法、p 值、带常见单位数值、区间/误差等
+# 科学数值与单位/统计量正则：覆盖百分数、科学计数法(含上标)、p/q 值、带常见单位数值(防单词前缀误匹配)、区间/误差等
 NUMBER_UNIT_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
     r"(?:"
-    r"[pPqQ]\s*[<>≤≥=]\s*\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
-    r"|[+-]?\d+(?:\.\d+)?\s*(?:±\s*\d+(?:\.\d+)?)?\s*(?:%|‰|ms|μs|us|ns|s|min|h|Hz|kHz|MHz|GHz|mm|cm|m|km|nm|μm|um|mg|g|kg|μg|ug|mL|L|μL|uL|mol|mmol|μmol|M|mM|μM|nM|K|°C|℃|eV|keV|MeV|GeV|W|mW|kW|V|mV|A|mA|dB|bp|kb|Mb|GB|MB|KB|TB|×|x)"
+    r"(?:p|q|FDR|α)\s*[<>≤≥=]\s*\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+    r"|[+-]?\d+(?:\.\d+)?(?:\s*[×x*]\s*10(?:\^[+-]?\d+|[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))"
+    r"|[+-]?\d+(?:\.\d+)?\s*(?:±\s*\d+(?:\.\d+)?)?\s*(?:%|‰|μg/mL|mg/mL|mg/kg|ug/mL|kg/m²|m/s²?|cells/mL|mol/L|kHz|MHz|GHz|Hz|ms|μs|us|ns|min|s|h|mm|cm|km|nm|μm|um|m²|cm³|m|mg|kg|μg|ug|ng|g|mL|μL|uL|L|mmol|μmol|umol|mol|fM|pM|nM|μM|uM|mM|M|°C|℃|K|keV|MeV|GeV|eV|mW|kW|W|mV|V|mA|A|dB|bp|kb|Mb|TB|GB|MB|KB|ppm|ppb|kDa|Da|kPa|MPa|Pa|rpm|kcal|kJ|J|fps)(?![A-Za-z])"
+    r"|[+-]?\d+(?:\.\d+)?\s*[×x]"
     r"|[+-]?\d+(?:\.\d+)?[eE][+-]?\d+"
     r"|[+-]?\d+\.\d+"
     r")"
 )
 
+# 科学限定词正则（严禁在要点压缩或改写中丢失；中文“约/仅”避开“约束/约定/仅此”等非限定词）
+QUALIFIER_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(?:"
+    r"not\s+significant(?:ly)?|non-significant|statistically\s+significant|insignificant|significant(?:ly)?"
+    r"|approximate(?:ly)?|approx\.?|in\s+vitro|in\s+vivo|ex\s+vivo|in\s+silico"
+    r"|limited\s+to|only\s+for|only\s+in|only|preliminary|marginal(?:ly)?|tentative(?:ly)?"
+    r"|at\s+least|at\s+most|up\s+to|potential(?:ly)?|correlat(?:e|ed|es|ion)|associat(?:e|ed|es|ion)"
+    r")(?![A-Za-z])"
+    r"|无显著差异|不显著|统计学?显著|显著|近似|大致|仅限|仅在|仅用于|仅覆盖|仅针对|仅占|仅有|仅含"
+    r"|体外|体内|初步|至少|至多|不超过|不低于|暂定|可能|相关|并非因果"
+    r"|(?<![制条简节合预契大])约(?=\s*[+-]?\d|为|占|达|有|等)"
+    r"|(?<![不])仅(?=\s*[\d一二三四五六七八九十适受支持])"
+)
+
 # 图表/文献编号引用正则
 CITATION_RE = re.compile(
-    r"(?:Fig(?:ure|\.)\s*\d+[A-Za-z]?(?:\s*[-–]\s*\d+[A-Za-z]?)?"
-    r"|Table\s*\d+[A-Za-z]?"
-    r"|图\s*\d+[A-Za-z]?"
-    r"|表\s*\d+[A-Za-z]?"
-    r"|Eq(?:uation|\.)\s*\(?\d+\)?"
+    r"(?:(?:(?:Supplementary|Extended\s+Data)\s+)?(?:Fig(?:ure|\.)\s*\d+[A-Za-z]?(?:\s*[-–]\s*\d+[A-Za-z]?)?|Table\s*\d+[A-Za-z]?|Eq(?:uation|\.)\s*\(?\d+\)?)"
+    r"|(?:附)?图\s*\d+[A-Za-z]?"
+    r"|(?:附)?表\s*\d+[A-Za-z]?"
     r"|式\s*\(?\d+\)?"
     r"|Ref\.?\s*\[\d+\])",
     re.IGNORECASE,
 )
 
+# 跨页术语变体对照表（缩写 <-> 常见中英文全称）
+_TERMINOLOGY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("LLM", ("LLM", "大语言模型", "大型语言模型", "Large Language Model")),
+    ("CNN", ("CNN", "卷积神经网络", "Convolutional Neural Network")),
+    ("GNN", ("GNN", "图神经网络", "Graph Neural Network")),
+    ("NLP", ("NLP", "自然语言处理", "Natural Language Processing")),
+    ("RL", ("RL", "强化学习", "Reinforcement Learning")),
+    ("RAG", ("RAG", "检索增强生成", "Retrieval-Augmented Generation")),
+    ("SFT", ("SFT", "监督微调", "Supervised Fine-Tuning")),
+    ("GPU", ("GPU", "图形处理器")),
+    ("CPU", ("CPU", "中央处理器")),
+    ("CI", ("CI", "置信区间", "Confidence Interval")),
+    ("SD", ("SD", "标准差", "Standard Deviation")),
+    ("SE", ("SE", "标准误", "Standard Error")),
+    ("IQR", ("IQR", "四分位距")),
+    ("FDR", ("FDR", "错误发现率", "False Discovery Rate")),
+    ("AUC", ("AUC", "曲线下面积")),
+    ("RMSE", ("RMSE", "均方根误差")),
+    ("MAE", ("MAE", "平均绝对误差")),
+)
+_INLINE_DEF_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,12}|[A-Z][a-z]+(?:\s+[A-Za-z][a-z-]+){1,4})\s*[（(]\s*([A-Z]{2,6})\s*[)）]"
+)
+
 # 常见单位与中文标点归一化空白
 WS_RE = re.compile(r"\s+")
+
+
+def has_cjk(text: str) -> bool:
+    """判断文本是否包含中日韩字符或全角标点。"""
+    return any("\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef" for ch in text)
+
+
+def extract_contract_keys(case_data: dict[str, Any] | None) -> list[str]:
+    """从 case.json 对象提取全部 output_contract 必填键名（统一单一真源）。"""
+    if not isinstance(case_data, dict):
+        return []
+    oc = case_data.get("output_contract")
+    if isinstance(oc, dict):
+        if isinstance(oc.get("required_fields"), list):
+            return [str(k) for k in oc["required_fields"]]
+        if isinstance(oc.get("fields"), dict):
+            return [str(k) for k in oc["fields"].keys()]
+        return [str(k) for k in oc.keys()]
+    if isinstance(oc, list):
+        return [str(k) for k in oc]
+    return []
 
 
 def utc_now_iso() -> str:
@@ -382,20 +441,8 @@ def init_result_skeleton(case_json_path: Path | None, out_path: Path, status: st
     if case_json_path and case_json_path.exists():
         case_data = safe_read_json(case_json_path)
         case_id = str(case_data.get("case_id") or case_data.get("id") or "unknown")
-        oc = case_data.get("output_contract")
-        if isinstance(oc, dict):
-            if isinstance(oc.get("required_fields"), list):
-                contract_keys = [str(k) for k in oc["required_fields"]]
-            elif isinstance(oc.get("fields"), dict):
-                contract_keys = [str(k) for k in oc["fields"].keys()]
-            else:
-                contract_keys = [str(k) for k in oc.keys()]
-            for k in contract_keys:
-                contract_template[k] = None
-        elif isinstance(oc, list):
-            contract_keys = [str(k) for k in oc]
-            for k in contract_keys:
-                contract_template[k] = None
+        contract_keys = extract_contract_keys(case_data)
+        contract_template = {k: None for k in contract_keys}
 
     result: dict[str, Any] = {
         "case_id": case_id,
@@ -608,7 +655,14 @@ def _extract_chart_summary(zf: zipfile.ZipFile, chart_path: str) -> dict[str, An
         name_el = ser.find(f".//{{{NS['c']}}}tx//{{{NS['c']}}}v")
         cats = [el.text for el in ser.findall(f".//{{{NS['c']}}}cat//{{{NS['c']}}}pt/{{{NS['c']}}}v") if el.text is not None]
         vals = [el.text for el in ser.findall(f".//{{{NS['c']}}}val//{{{NS['c']}}}pt/{{{NS['c']}}}v") if el.text is not None]
+        # 兼容 scatterChart 的 xVal / yVal 结构
+        if not cats:
+            cats = [el.text for el in ser.findall(f".//{{{NS['c']}}}xVal//{{{NS['c']}}}pt/{{{NS['c']}}}v") if el.text is not None]
+        if not vals:
+            vals = [el.text for el in ser.findall(f".//{{{NS['c']}}}yVal//{{{NS['c']}}}pt/{{{NS['c']}}}v") if el.text is not None]
         formula_el = ser.find(f".//{{{NS['c']}}}val//{{{NS['c']}}}f")
+        if formula_el is None:
+            formula_el = ser.find(f".//{{{NS['c']}}}yVal//{{{NS['c']}}}f")
         series_list.append(
             {
                 "name": name_el.text if name_el is not None else "",
@@ -628,16 +682,93 @@ def _extract_chart_summary(zf: zipfile.ZipFile, chart_path: str) -> dict[str, An
 
 def extract_numeric_tokens(text: str) -> list[str]:
     """提取文本中的科学数值+单位/统计量 token，保留规范化空白以便比较。"""
-    hits = []
-    for m in NUMBER_UNIT_RE.finditer(text):
-        tok = WS_RE.sub("", m.group(0))
-        hits.append(tok)
+    return [WS_RE.sub("", m.group(0)) for m in NUMBER_UNIT_RE.finditer(text)]
+
+
+def extract_qualifiers(text: str) -> list[str]:
+    """提取文本中的科学限定词/证据强度词（如 significant/approximate/in vitro/显著/约/仅限）。"""
+    hits: list[str] = []
+    for m in QUALIFIER_RE.finditer(text):
+        tok = WS_RE.sub(" ", m.group(0)).strip()
+        if tok:
+            hits.append(tok)
     return hits
+
+
+def normalize_token_key(token: str) -> str:
+    """将 token 去空白并小写，用于引用与锚点宽松一致比对。"""
+    return WS_RE.sub("", token).lower()
 
 
 def extract_citations(text: str) -> list[str]:
     """提取图表/表格/公式/文献编号引用。"""
     return [WS_RE.sub(" ", m.group(0)).strip() for m in CITATION_RE.finditer(text)]
+
+
+def _term_present(term: str, text: str) -> bool:
+    if has_cjk(term):
+        return term in text
+    pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", re.IGNORECASE if len(term) > 3 else 0)
+    return bool(pat.search(text))
+
+
+def scan_terminology_consistency(parsed_deck: dict[str, Any]) -> dict[str, Any]:
+    """扫描全册跨页术语变体（如混用 LLM 与大语言模型且首现未定义），返回一致性矩阵与提示。"""
+    groups: dict[str, set[str]] = {k: set(vs) for k, vs in _TERMINOLOGY_GROUPS}
+    defined_acronyms: dict[str, int] = {}
+
+    for sl in parsed_deck.get("slides", []):
+        full_txt = (sl.get("text") or "") + "\n" + (sl.get("notes_text") or "")
+        for full_term, acro in _INLINE_DEF_RE.findall(full_txt):
+            ft = full_term.strip()
+            ac = acro.strip()
+            if ft and ac and ac not in {"FIG", "REF", "EQ"}:
+                groups.setdefault(ac, {ac}).add(ft)
+                groups[ac].add(ac)
+                defined_acronyms.setdefault(ac, int(sl["index"]))
+
+    findings: list[dict[str, Any]] = []
+    for canonical, variants in sorted(groups.items()):
+        # 按长度降序检查避免长词内子串重复计入
+        var_stats: dict[str, dict[str, Any]] = {}
+        for v in sorted(variants, key=len, reverse=True):
+            pages: list[dict[str, Any]] = []
+            for sl in parsed_deck.get("slides", []):
+                txt = (sl.get("text") or "") + "\n" + (sl.get("notes_text") or "")
+                if _term_present(v, txt):
+                    pages.append({"slide_index": sl["index"], "slide_id": sl["slide_id"]})
+            if pages:
+                var_stats[v] = {
+                    "first_slide": pages[0]["slide_index"],
+                    "slide_indices": [p["slide_index"] for p in pages],
+                    "slide_ids": [p["slide_id"] for p in pages],
+                }
+        if len(var_stats) < 2:
+            continue
+        def_slide = defined_acronyms.get(canonical)
+        acro_info = var_stats.get(canonical)
+        undefined_before_use = bool(
+            acro_info is not None and (def_slide is None or acro_info["first_slide"] < def_slide)
+        )
+        all_pages = {idx for st in var_stats.values() for idx in st["slide_indices"]}
+        findings.append({
+            "concept": canonical,
+            "variants": var_stats,
+            "defined_on_slide": def_slide,
+            "undefined_before_use": undefined_before_use,
+            "mixed_across_slides": len(all_pages) >= 1 and len(var_stats) >= 2,
+            "suggestion": (
+                f"检测到 {sorted(var_stats.keys())} 混用；建议在第 {min(st['first_slide'] for st in var_stats.values())} 页首现时统一定义全称与缩写。"
+                if undefined_before_use
+                else f"检测到 {sorted(var_stats.keys())} 跨页共现，建议全册统一主用写法。"
+            ),
+        })
+
+    return {
+        "concepts_flagged": len(findings),
+        "undefined_before_use_count": sum(1 for f in findings if f["undefined_before_use"]),
+        "findings": findings,
+    }
 
 
 def parse_pptx(pptx_path: Path) -> dict[str, Any]:
@@ -1063,6 +1194,13 @@ def export_deck_inventory(parsed: dict[str, Any], out_dir: Path, deck_label: str
         md_lines.append(f"- 哈希：`raw={sl_i['raw_sha256'][:16]}` | 字体：{', '.join(sl_i['fonts_used']) or '继承母版'}")
         md_lines.append("")
 
+    term_matrix = scan_terminology_consistency(parsed)
+    if term_matrix["findings"]:
+        md_lines.extend(["## 全册术语一致性提示", ""])
+        for tf in term_matrix["findings"]:
+            md_lines.append(f"- `{tf['concept']}`：{tf['suggestion']}（定义页={tf['defined_on_slide']}）")
+        md_lines.append("")
+
     inv_doc = {
         "deck_file": deck_label or parsed["file_name"],
         "deck_sha256": parsed["file_sha256"],
@@ -1071,6 +1209,7 @@ def export_deck_inventory(parsed: dict[str, Any], out_dir: Path, deck_label: str
         "masters": parsed["masters"],
         "layouts": parsed["layouts"],
         "themes": [{"part": t["part"], "name": t["name"], "fonts": t["fonts"], "colors": t["colors"]} for t in parsed["themes"]],
+        "terminology_consistency": term_matrix,
         "slides": slides_inv,
         "exported_at": utc_now_iso(),
     }

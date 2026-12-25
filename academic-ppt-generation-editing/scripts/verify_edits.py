@@ -29,6 +29,8 @@ if str(SCRIPT_DIR) not in sys.path:
 from deck_diff import build_diff
 from deck_io import (
     atomic_write_json,
+    extract_contract_keys,
+    normalize_token_key,
     parse_pptx,
     safe_read_json,
     sha256_file,
@@ -140,26 +142,36 @@ def verify_deck(
             },
         )
         rounding_hits = []
+        semantic_drifts = []
         for nw in diff["numeric_warnings"]:
             for sr in nw.get("suspected_rounding", []):
                 rounding_hits.append({"slide_id": nw["slide_id"], **sr})
+            for ev in nw.get("drifts", []):
+                if ev.get("kind") in ("magnitude_shift", "unit_scale_shift", "sign_flip", "pvalue_threshold_shift", "qualifier_dropped"):
+                    semantic_drifts.append({"slide_id": nw["slide_id"], **ev})
         _add_check(
             checks,
             "no_suspected_numeric_rounding",
             len(rounding_hits) == 0,
             {"suspected_rounding": rounding_hits},
         )
+        _add_check(
+            checks,
+            "no_semantic_numeric_or_qualifier_drift",
+            len(semantic_drifts) == 0,
+            {"drifts": semantic_drifts},
+        )
 
-        # 引用编号完整性（忽略被明确删除页的引用）
+        # 引用编号完整性（大小写与空白规范化比对，避免误杀；忽略明确删除页）
         pb = parse_pptx(base_pptx)
         kept_before_cits: Counter[str] = Counter()
         for sl in pb["slides"]:
             if sl["slide_id"] in deleted_ids:
                 continue
-            kept_before_cits.update(sl["citations"])
+            kept_before_cits.update(normalize_token_key(c) for c in sl["citations"])
         after_cits: Counter[str] = Counter()
         for sl in parsed_after["slides"]:
-            after_cits.update(sl["citations"])
+            after_cits.update(normalize_token_key(c) for c in sl["citations"])
         missing_cits = sorted((kept_before_cits - after_cits).elements())
         _add_check(
             checks,
@@ -170,14 +182,15 @@ def verify_deck(
     else:
         _add_check(checks, "master_theme_protection", True, {"note": "未提供基准版本，跳过哈希对比"})
 
-    # 5b. 源材料数值锚点一致性
+    # 5b. 源材料数值锚点一致性（空白规范化比对，消除 `12.5ms` vs `12.5 ms` 误报）
     if source_anchors_path and source_anchors_path.exists():
         all_deck_text = "\n".join(s["text"] + "\n" + s["notes_text"] for s in parsed_after["slides"])
+        all_norm = normalize_token_key(all_deck_text)
         anchors = safe_read_json(source_anchors_path)
         req_tokens = [str(x) for x in anchors.get("required_tokens", [])]
-        missing_tokens = [tok for tok in req_tokens if tok not in all_deck_text]
+        missing_tokens = [tok for tok in req_tokens if normalize_token_key(tok) not in all_norm]
         forbidden = [str(x) for x in anchors.get("forbidden_values", [])]
-        hit_forbidden = [tok for tok in forbidden if tok in all_deck_text]
+        hit_forbidden = [tok for tok in forbidden if normalize_token_key(tok) in all_norm]
         _add_check(
             checks,
             "source_numeric_anchors",
@@ -266,18 +279,7 @@ def verify_deck(
                 exp_cid = str(case_doc.get("case_id") or case_doc.get("id") or "")
                 if exp_cid and str(res_doc.get("case_id")) != exp_cid:
                     r_errs.append(f"case_id 不一致: 期望 {exp_cid}, 实际 {res_doc.get('case_id')}")
-                oc = case_doc.get("output_contract")
-                oc_keys: list[str] = []
-                if isinstance(oc, dict):
-                    if isinstance(oc.get("required_fields"), list):
-                        oc_keys = [str(k) for k in oc["required_fields"]]
-                    elif isinstance(oc.get("fields"), dict):
-                        oc_keys = [str(k) for k in oc["fields"].keys()]
-                    else:
-                        oc_keys = [str(k) for k in oc.keys()]
-                elif isinstance(oc, list):
-                    oc_keys = [str(k) for k in oc]
-                for k in oc_keys:
+                for k in extract_contract_keys(case_doc):
                     if k not in res_doc:
                         r_errs.append(f"result.json 缺少 output_contract 键: {k}")
         _add_check(checks, "result_json_contract", len(r_errs) == 0, {"errors": r_errs})

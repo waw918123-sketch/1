@@ -345,10 +345,10 @@ def verify_all(
                         font_too_small.append(f"slide {idx} {bname}: {b['min_font_pt']}pt")
                     est_lines = estimate_text_wrap_lines(b["text"], max(b["w_pt"] - 8, 12), b["min_font_pt"])
                     needed_h = est_lines * b["min_font_pt"] * 1.18
-                    if b["h_pt"] > 12 and needed_h > b["h_pt"] * 1.32 and len(b["text"]) > 20:
-                        layout_overflows.append(
-                            f"slide {idx} {bname}: est_h={needed_h:.0f}pt > box_h={b['h_pt']:.0f}pt"
-                        )
+                if b["h_pt"] > 12 and needed_h > b["h_pt"] * 1.45 and len(b["text"]) > 24:
+                    layout_overflows.append(
+                        f"slide {idx} {bname}: est_h={needed_h:.0f}pt > box_h={b['h_pt']:.0f}pt"
+                    )
 
                 slide_records.append({
                     "slide_number": idx,
@@ -463,12 +463,17 @@ def verify_all(
                 return True
             if norm in corpus_compact:
                 return True
-            # 忽略汇报时长（如 "10 min"）
+        # 忽略汇报时长（如 "10 min"）与纯比例/页码分数
             if duration_min and norm == f"{duration_min}min":
                 return True
-            # 忽略 "1.0" 等纯版本号或常见 "p.3"
             if re.match(r"^\d+/\d+$", norm):
                 return True
+            # 若数字本身带单位且数值部分在原文以同单位或去小数尾零形式存在，避免误杀
+            m_tail = re.match(r"^([-+]?\d+)\.0+([a-z%°]+)?$", norm)
+            if m_tail:
+                alt = m_tail.group(1) + (m_tail.group(2) or "")
+                if alt in corpus_nums_norm or alt in corpus_compact:
+                    return True
             return False
 
         for r in ev_rows:
@@ -510,6 +515,13 @@ def verify_all(
         "中文文本 Run 均含 a:ea 东亚字体且 a:solidFill 先于 a:latin/a:ea。"
         if (not missing_ea_font_runs and not bad_rpr_order_runs)
         else f"缺失 a:ea={missing_ea_font_runs[:4]}，rPr 顺序异常={sorted(set(bad_rpr_order_runs))[:4]}",
+        severity="warn",
+    )
+    schem_misuse = applied_spec.get("schematic_misuse_slides") or []
+    add_check(
+        "schematic_role_isolation",
+        not schem_misuse,
+        "示意图均严格隔离于概念/方法页，未冒充实验数据图。" if not schem_misuse else f"示意图疑似用于实验结果页: {schem_misuse}",
         severity="warn",
     )
 

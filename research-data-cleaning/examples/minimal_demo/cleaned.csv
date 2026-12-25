@@ -1,0 +1,7 @@
+sample_id,sample_id__raw,sample_id__qc_status,conc,conc__raw,conc__qc_status,unit,unit__raw,unit__qc_status,ph,ph__raw,ph__qc_status
+S-01,S-01,valid,12.5,12.5,valid,mg/L,μg/mL,unit_standardized,7.1,7.1,valid
+S-02,S-02,valid,0,0 mg/L,cleaned_zero,mg/L,,unit_standardized,6.9,6.9,valid
+S-03,S-03,valid,,ND,not_detected:ND,mg/L,mg/L,valid,7.0,7.0,valid
+S-04,S-04,valid,,-999 mg/L,sentinel_numeric:-999 mg/L,,,valid,15.2,15.2,qc_out_of_range
+S-05,S-05,valid,<0.5,<0.5,censored_bound:<,mg/L,mg/L,valid,7.2,7.2,valid
+S-06,S-06,valid,8.0,8.0,UNKNOWN_NEEDS_CONFIRMATION:ppm->mg/L,ppm,ppm,UNKNOWN_NEEDS_CONFIRMATION,7.0,7.0,valid

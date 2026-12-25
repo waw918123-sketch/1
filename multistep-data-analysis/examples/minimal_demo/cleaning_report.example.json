@@ -1,0 +1,39 @@
+{
+  "example_notice": "合成示例，非正式测试案例",
+  "input_row_count": 7,
+  "output_row_count": 7,
+  "rows_dropped_silently": 0,
+  "row_conservation_ok": true,
+  "exact_duplicate_row_count": 1,
+  "pk_duplicate_extra_rows": 1,
+  "pk_conflict_groups": 0,
+  "outlier_policy": "flag_and_keep",
+  "never_impute_missing": true,
+  "column_quality": {
+    "dose": {
+      "status_counts": {
+        "true_zero": 2,
+        "ok": 5
+      },
+      "n_valid": 7,
+      "n_missing_or_non_numeric": 0,
+      "iqr_lower": -3.5,
+      "iqr_upper": 8.5,
+      "iqr_outlier_count": 0,
+      "mad_outlier_count": 0
+    },
+    "response": {
+      "status_counts": {
+        "ok": 5,
+        "missing": 1,
+        "not_detected": 1
+      },
+      "n_valid": 5,
+      "n_missing_or_non_numeric": 2,
+      "iqr_lower": -5.9,
+      "iqr_upper": 42.900000000000006,
+      "iqr_outlier_count": 0,
+      "mad_outlier_count": 0
+    }
+  }
+}

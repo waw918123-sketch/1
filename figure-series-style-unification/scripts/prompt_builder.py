@@ -68,9 +68,28 @@ def build_prompts_pack(
     anchor_figure: str | None = None,
     target_figures: list[str] | None = None,
 ) -> dict[str, Any]:
-    figures = inventory.get("figures", [])
-    if not figures:
-        figures = []
+    figures = list(inventory.get("figures") or [])
+    if not figures and inventory.get("existing_rasters"):
+        # 纯位图 + 文字说明案例：按输入位图生成提示词骨架，指导生图工具统一风格
+        for idx, rrel in enumerate(inventory["existing_rasters"], start=1):
+            stem = Path(rrel).stem or f"fig_{idx:02d}"
+            figures.append(
+                {
+                    "figure_id": stem,
+                    "title": stem,
+                    "action": "unify_existing_raster",
+                    "source_file": rrel,
+                    "output_filename": f"{stem}.png",
+                    "orientation": "auto",
+                    "flow_direction": "preserve_source",
+                    "width": 1200,
+                    "height": 680,
+                    "nodes": [],
+                    "edges": [],
+                    "required_labels": [],
+                    "notes": "纯位图输入无结构化 nodes/edges，请结合原图与 task.md 逐字核对科学标签与数量。",
+                }
+            )
     targets = set(target_figures or [])
     if not anchor_figure and figures:
         anchor_figure = figures[0]["figure_id"]
@@ -166,8 +185,8 @@ def build_prompts_pack(
                 "flow_direction": fig.get("flow_direction", "LR"),
                 "width": fig.get("width", 1200),
                 "height": fig.get("height", 680),
-                "expected_node_count": len(fig.get("nodes", [])),
-                "expected_edge_count": len(fig.get("edges", [])),
+                "expected_node_count": len(fig.get("nodes", [])) if fig.get("nodes") else None,
+                "expected_edge_count": len(fig.get("edges", [])) if fig.get("edges") else None,
                 "exact_labels": exact_labels,
                 "asset_refs": asset_refs,
                 "positive_prompt": positive_prompt,
@@ -212,7 +231,8 @@ def render_prompts_markdown(pack: dict[str, Any]) -> str:
             [
                 f"## 图稿 `{p['figure_id']}`（{p['action']} | {p['orientation']} | {p['width']}×{p['height']}）",
                 "",
-                f"- 节点数: `{p['expected_node_count']}` / 连线数: `{p['expected_edge_count']}`",
+                f"- 节点数: `{p['expected_node_count'] if p['expected_node_count'] is not None else '待结合原图确认'}` / "
+                f"连线数: `{p['expected_edge_count'] if p['expected_edge_count'] is not None else '待结合原图确认'}`",
                 f"- 必留标签: {', '.join(f'`{lbl}`' for lbl in p['exact_labels'])}",
                 "",
                 "### 正向提示词",

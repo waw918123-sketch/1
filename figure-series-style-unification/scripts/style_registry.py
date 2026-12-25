@@ -73,9 +73,8 @@ def build_style_config(
         style_cfg = copy.deepcopy(DEFAULT_STYLE_CORE)
         palette_source = "default_okabe_ito_scientific"
         palette_note = ""
-        palette_diagnostics: dict[str, Any] | None = None
 
-        # 若存在参考图且提供 input_dir，自动执行 Oklab K-means++ 提色与 CVD/WCAG 优化（无 PIL 安全回退）
+        # 若存在参考图且提供 input_dir，自动提取参考图主色板（无 PIL 时安全回退默认色板）
         ref_rels = list(inventory.get("reference_images") or [])
         if input_dir is not None and ref_rels:
             ref_paths = [input_dir / r for r in ref_rels if (input_dir / r).is_file()]
@@ -83,7 +82,6 @@ def build_style_config(
             style_cfg["palette"] = extracted["palette"]
             palette_source = str(extracted.get("source") or palette_source)
             palette_note = str(extracted.get("note") or "")
-            palette_diagnostics = extracted.get("palette_diagnostics")
             if extracted.get("extracted") and palette_name == "okabe_ito_scientific":
                 palette_name = "reference_extracted_scientific"
 
@@ -114,12 +112,11 @@ def build_style_config(
 
         style_cfg.update(
             {
-                "schema_version": "3.0",
+                "schema_version": "2.0",
                 "case_id": inventory.get("case_id", "unknown-case"),
                 "palette_name": palette_name,
                 "palette_source": palette_source,
                 "palette_extraction_note": palette_note,
-                "palette_diagnostics": palette_diagnostics,
                 "operation_mode": "init",
                 "base_rules_sha256": None,
                 "locked_hash_preserved": True,

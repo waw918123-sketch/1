@@ -1,0 +1,34 @@
+{
+  "_notice": "合成示例，非正式测试案例。仅示意 result.json 对 output_contract 与 deviation_report 的字段形态，不含任何真实论文数据或评测答案。",
+  "case_id": "EXAMPLE-SYNTHETIC-000",
+  "status": "completed",
+  "skill": "academic-ppt-template-adaptation",
+  "output_contract_keys": ["deck_file", "evidence_map", "deviation_summary", "render_status", "verification_status"],
+  "deck_file": "adapted_deck.pptx",
+  "evidence_map": [
+    {"slide": 1, "title": "Synthetic Title Slide", "source_ref": "Cover", "evidence_ids": ["SYN-E1"]},
+    {"slide": 2, "title": "Results Summary (Fig. 1)", "source_ref": "Section 3.1 & Fig. 1", "evidence_ids": ["SYN-F1"]}
+  ],
+  "deviation_summary": {
+    "errors": 0,
+    "warnings": 1,
+    "info": 1,
+    "status": "pass"
+  },
+  "render_status": "unavailable_fallback_svg",
+  "verification_status": "pass",
+  "sources": ["template.pptx", "paper.md", "fig1.png"],
+  "uncertainty": [
+    "示例环境缺少 libreoffice/pdftoppm，仅生成 SVG 版心预览，未执行真实 PDF/PNG 渲染。"
+  ],
+  "change_records": [
+    {
+      "engine": "python-pptx",
+      "template": "template.pptx",
+      "content_source": "markdown:paper.md",
+      "slide_count": 2,
+      "allow_split": true,
+      "deviations_count": 1
+    }
+  ]
+}

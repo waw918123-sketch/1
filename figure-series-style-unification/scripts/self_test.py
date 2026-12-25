@@ -50,118 +50,27 @@ def _read_json(path: Path) -> Any:
 
 def _make_base_case() -> dict[str, Any]:
     return {
-        "case_id": "synthetic-series-001",
-        "title": "微流控酶催化合成系列图（合成测试样例）",
-        "operation_mode": "init",
+        "case_id": "synthetic-series-001", "title": "微流控酶催化合成系列图（合成测试样例）", "operation_mode": "init",
         "output_contract": {
-            "required_fields": [
-                "case_id",
-                "status",
-                "summary",
-                "figures",
-                "style_config",
-                "asset_mapping",
-                "prompts_pack",
-                "verification_report",
-                "uncertainty",
-            ],
-            "required_files": [
-                "style_config.json",
-                "asset_mapping.json",
-                "prompts_pack.json",
-                "prompts_pack.md",
-                "verification_report.json",
-                "figures/fig_01.svg",
-                "figures/fig_02.svg",
-                "figures/fig_03.svg",
-            ],
+            "required_fields": ["case_id", "status", "summary", "figures", "style_config", "asset_mapping", "prompts_pack", "verification_report", "uncertainty"],
+            "required_files": ["style_config.json", "asset_mapping.json", "prompts_pack.json", "prompts_pack.md", "verification_report.json", "figures/fig_01.svg", "figures/fig_02.svg", "figures/fig_03.svg"],
         },
         "assets": [
-            {
-                "asset_id": "asset_reactor",
-                "name": "微反应器",
-                "icon_shape": "hexagon",
-                "color_role": "primary",
-                "path": "assets/reactor.svg",
-                "forbidden_substitutions": ["burners", "centrifuge"],
-            },
-            {
-                "asset_id": "asset_sample",
-                "name": "反应样品管",
-                "icon_shape": "flask",
-                "color_role": "secondary",
-                "path": "assets/sample.svg",
-                "forbidden_substitutions": ["beaker_with_flame"],
-            },
-            {
-                "asset_id": "asset_sensor",
-                "name": "紫外检测器",
-                "icon_shape": "chart",
-                "color_role": "accent",
-                "path": "assets/sensor.svg",
-                "forbidden_substitutions": ["microscope"],
-            },
-            {
-                "asset_id": "asset_optional_missing",
-                "name": "可选辅助标尺",
-                "icon_shape": "document",
-                "color_role": "neutral",
-                "path": "assets/missing_ruler.svg",
-                "forbidden_substitutions": [],
-            },
+            {"asset_id": "asset_reactor", "name": "微反应器", "icon_shape": "hexagon", "color_role": "primary", "path": "assets/reactor.svg", "forbidden_substitutions": ["burners", "centrifuge"]},
+            {"asset_id": "asset_sample", "name": "反应样品管", "icon_shape": "flask", "color_role": "secondary", "path": "assets/sample.svg", "forbidden_substitutions": ["beaker_with_flame"]},
+            {"asset_id": "asset_sensor", "name": "紫外检测器", "icon_shape": "chart", "color_role": "accent", "path": "assets/sensor.svg", "forbidden_substitutions": ["microscope"]},
+            {"asset_id": "asset_optional_missing", "name": "可选辅助标尺", "icon_shape": "document", "color_role": "neutral", "path": "assets/missing_ruler.svg", "forbidden_substitutions": []},
         ],
         "figures": [
-            {
-                "figure_id": "fig_01",
-                "title": "图1 进样与预混流程",
-                "orientation": "landscape",
-                "flow_direction": "LR",
-                "width": 1200,
-                "height": 640,
-                "nodes": [
-                    {"id": "n1", "label": "底物进样", "unit": "μM", "sublabel": "50 μM, 25 °C", "asset_id": "asset_sample"},
-                    {"id": "n2", "label": "酶催化反应", "unit": "kDa", "sublabel": "固定化酶 42 kDa", "asset_id": "asset_reactor"},
-                    {"id": "n3", "label": "在线紫外检测", "unit": "nm", "sublabel": "λ = 280 nm", "asset_id": "asset_sensor"},
-                ],
-                "edges": [
-                    {"id": "e1", "from": "n1", "to": "n2", "label": "0.5 mL/min"},
-                    {"id": "e2", "from": "n2", "to": "n3", "label": "产物流出"},
-                ],
-            },
-            {
-                "figure_id": "fig_02",
-                "title": "图2 梯度洗脱监控",
-                "orientation": "landscape",
-                "flow_direction": "LR",
-                "width": 1200,
-                "height": 640,
-                "nodes": [
-                    {"id": "n1", "label": "缓冲液混合", "unit": "mM", "sublabel": "20 mM PBS", "asset_id": "asset_sample"},
-                    {"id": "n2", "label": "柱上分离", "unit": "MPa", "sublabel": "1.2 MPa", "asset_id": "asset_reactor"},
-                    {"id": "n3", "label": "峰值采集", "unit": "mAU", "sublabel": "254 nm 通道", "asset_id": "asset_sensor"},
-                ],
-                "edges": [
-                    {"id": "e1", "from": "n1", "to": "n2", "label": "梯度洗脱"},
-                    {"id": "e2", "from": "n2", "to": "n3", "label": "实时信号"},
-                ],
-            },
-            {
-                "figure_id": "fig_03",
-                "title": "图3 纵向批次质控",
-                "orientation": "portrait",
-                "flow_direction": "TB",
-                "width": 760,
-                "height": 960,
-                "nodes": [
-                    {"id": "n1", "label": "原始样品复溶", "unit": "mg/mL", "sublabel": "1.0 mg/mL", "asset_id": "asset_sample"},
-                    {"id": "n2", "label": "平行反应校验", "unit": "n = 12", "sublabel": "37 °C 恒温", "asset_id": "asset_reactor"},
-                    {"id": "n3", "label": "吸光度质控", "unit": "RSD%", "sublabel": "RSD < 2.5%", "asset_id": "asset_sensor"},
-                ],
-                "edges": [
-                    {"id": "e1", "from": "n1", "to": "n2", "label": "分装"},
-                    {"id": "e2", "from": "n2", "to": "n3", "label": "判定"},
-                ],
-            },
+            {"figure_id": "fig_01", "title": "图1 进样与预混流程", "orientation": "landscape", "flow_direction": "LR", "width": 1200, "height": 640,
+             "nodes": [{"id": "n1", "label": "底物进样", "unit": "μM", "sublabel": "50 μM, 25 °C", "asset_id": "asset_sample"}, {"id": "n2", "label": "酶催化反应", "unit": "kDa", "sublabel": "固定化酶 42 kDa", "asset_id": "asset_reactor"}, {"id": "n3", "label": "在线紫外检测", "unit": "nm", "sublabel": "λ = 280 nm", "asset_id": "asset_sensor"}],
+             "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "0.5 mL/min"}, {"id": "e2", "from": "n2", "to": "n3", "label": "产物流出"}]},
+            {"figure_id": "fig_02", "title": "图2 梯度洗脱监控", "orientation": "landscape", "flow_direction": "LR", "width": 1200, "height": 640,
+             "nodes": [{"id": "n1", "label": "缓冲液混合", "unit": "mM", "sublabel": "20 mM PBS", "asset_id": "asset_sample"}, {"id": "n2", "label": "柱上分离", "unit": "MPa", "sublabel": "1.2 MPa", "asset_id": "asset_reactor"}, {"id": "n3", "label": "峰值采集", "unit": "mAU", "sublabel": "254 nm 通道", "asset_id": "asset_sensor"}],
+             "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "梯度洗脱"}, {"id": "e2", "from": "n2", "to": "n3", "label": "实时信号"}]},
+            {"figure_id": "fig_03", "title": "图3 纵向批次质控", "orientation": "portrait", "flow_direction": "TB", "width": 760, "height": 960,
+             "nodes": [{"id": "n1", "label": "原始样品复溶", "unit": "mg/mL", "sublabel": "1.0 mg/mL", "asset_id": "asset_sample"}, {"id": "n2", "label": "平行反应校验", "unit": "n = 12", "sublabel": "37 °C 恒温", "asset_id": "asset_reactor"}, {"id": "n3", "label": "吸光度质控", "unit": "RSD%", "sublabel": "RSD < 2.5%", "asset_id": "asset_sensor"}],
+             "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "分装"}, {"id": "e2", "from": "n2", "to": "n3", "label": "判定"}]},
         ],
     }
 
@@ -231,13 +140,7 @@ def _assert_negative_case(name: str, base_case: dict[str, Any], mutate_fn, expec
         _run_py("inspect_series.py", ["--input-dir", str(inp), "--out", str(work / "inventory.json"), "--init-result", str(out / "result.json")])
         _run_py("style_registry.py", ["--inventory", str(work / "inventory.json"), "--out-style", str(out / "style_config.json"), "--out-mapping", str(out / "asset_mapping.json")])
         _run_py("prompt_builder.py", ["--inventory", str(work / "inventory.json"), "--style", str(out / "style_config.json"), "--mapping", str(out / "asset_mapping.json"), "--out-json", str(out / "prompts_pack.json"), "--out-md", str(out / "prompts_pack.md")])
-        _run_py("render_series_svg.py", [
-            "--input-dir", str(inp),
-            "--inventory", str(work / "inventory.json"),
-            "--style", str(out / "style_config.json"),
-            "--mapping", str(out / "asset_mapping.json"),
-            "--out-dir", str(out / "figures"),
-        ])
+        _run_py("render_series_svg.py", ["--input-dir", str(inp), "--inventory", str(work / "inventory.json"), "--style", str(out / "style_config.json"), "--mapping", str(out / "asset_mapping.json"), "--out-dir", str(out / "figures")])
         inv = _read_json(work / "inventory.json")
         sc = _read_json(out / "style_config.json")
         _write_json(out / "result.json", _build_completed_result(base_case, out, inv, sc))
@@ -245,22 +148,7 @@ def _assert_negative_case(name: str, base_case: dict[str, Any], mutate_fn, expec
         # 注入篡改
         extra_args = mutate_fn(inp, work, out) or []
 
-        v_proc = _run_py(
-            "verify_series.py",
-            [
-                "--input-dir", str(inp),
-                "--case-json", str(inp / "case.json"),
-                "--inventory", str(work / "inventory.json"),
-                "--style", str(out / "style_config.json"),
-                "--mapping", str(out / "asset_mapping.json"),
-                "--figures-dir", str(out / "figures"),
-                "--result-json", str(out / "result.json"),
-                "--prompts-json", str(out / "prompts_pack.json"),
-                "--out", str(out / "verification_report.json"),
-                *extra_args,
-            ],
-            expect_rc=1,
-        )
+        v_proc = _run_py("verify_series.py", ["--input-dir", str(inp), "--case-json", str(inp / "case.json"), "--inventory", str(work / "inventory.json"), "--style", str(out / "style_config.json"), "--mapping", str(out / "asset_mapping.json"), "--figures-dir", str(out / "figures"), "--result-json", str(out / "result.json"), "--prompts-json", str(out / "prompts_pack.json"), "--out", str(out / "verification_report.json"), *extra_args], expect_rc=1)
         v_rep = _read_json(out / "verification_report.json")
         assert v_rep["overall_passed"] is False, f"{name}: 应当拦截但 overall_passed=True"
         assert expect_failed_check in v_rep["failed_checks"], (
@@ -302,13 +190,7 @@ def run_all_tests() -> None:
         print(f"  [PASS] 2. style_registry 初始化与校验 (rules_sha256={base_rules_hash[:12]})")
 
         # 3. prompt_builder
-        _run_py("prompt_builder.py", [
-            "--inventory", str(work / "inventory.json"),
-            "--style", str(out / "style_config.json"),
-            "--mapping", str(out / "asset_mapping.json"),
-            "--out-json", str(out / "prompts_pack.json"),
-            "--out-md", str(out / "prompts_pack.md"),
-        ])
+        _run_py("prompt_builder.py", ["--inventory", str(work / "inventory.json"), "--style", str(out / "style_config.json"), "--mapping", str(out / "asset_mapping.json"), "--out-json", str(out / "prompts_pack.json"), "--out-md", str(out / "prompts_pack.md")])
         pack = _read_json(out / "prompts_pack.json")
         assert pack["prompt_count"] == 3
         assert pack["rules_sha256"] == base_rules_hash
@@ -317,15 +199,7 @@ def run_all_tests() -> None:
         print("  [PASS] 3. prompt_builder 生成结构化提示词包与负面约束")
 
         # 4. render_series_svg（默认真实内联 SVG 素材）+ optional raster audit
-        _run_py("render_series_svg.py", [
-            "--input-dir", str(inp),
-            "--inventory", str(work / "inventory.json"),
-            "--style", str(out / "style_config.json"),
-            "--mapping", str(out / "asset_mapping.json"),
-            "--out-dir", str(out / "figures"),
-            "--manifest", str(out / "render_manifest.json"),
-            "--try-png",
-        ])
+        _run_py("render_series_svg.py", ["--input-dir", str(inp), "--inventory", str(work / "inventory.json"), "--style", str(out / "style_config.json"), "--mapping", str(out / "asset_mapping.json"), "--out-dir", str(out / "figures"), "--manifest", str(out / "render_manifest.json"), "--try-png"])
         render_mf = _read_json(out / "render_manifest.json")
         assert render_mf["rendered_count"] == 3
         fig1_txt = (out / "figures" / "fig_01.svg").read_text(encoding="utf-8")
@@ -347,17 +221,7 @@ def run_all_tests() -> None:
 
         # 5. verify_series positive
         _write_json(out / "result.json", _build_completed_result(base_case, out, inv, base_style))
-        v_args = [
-            "--input-dir", str(inp),
-            "--case-json", str(inp / "case.json"),
-            "--inventory", str(work / "inventory.json"),
-            "--style", str(out / "style_config.json"),
-            "--mapping", str(out / "asset_mapping.json"),
-            "--figures-dir", str(out / "figures"),
-            "--result-json", str(out / "result.json"),
-            "--prompts-json", str(out / "prompts_pack.json"),
-            "--out", str(out / "verification_report.json"),
-        ]
+        v_args = ["--input-dir", str(inp), "--case-json", str(inp / "case.json"), "--inventory", str(work / "inventory.json"), "--style", str(out / "style_config.json"), "--mapping", str(out / "asset_mapping.json"), "--figures-dir", str(out / "figures"), "--result-json", str(out / "result.json"), "--prompts-json", str(out / "prompts_pack.json"), "--out", str(out / "verification_report.json")]
         if raster_audit_path:
             v_args.extend(["--raster-audit", str(raster_audit_path)])
         _run_py("verify_series.py", v_args)
@@ -368,143 +232,47 @@ def run_all_tests() -> None:
         ext_case = copy.deepcopy(base_case)
         ext_case["operation_mode"] = "extend"
         ext_case["output_contract"]["required_files"].append("figures/fig_04.svg")
-        ext_case["figures"].append(
-            {
-                "figure_id": "fig_04",
-                "title": "图4 新增动力学验证图",
-                "orientation": "landscape",
-                "flow_direction": "LR",
-                "width": 1200,
-                "height": 640,
-                "nodes": [
-                    {"id": "n1", "label": "低温储样", "unit": "°C", "sublabel": "4 °C", "asset_id": "asset_sample"},
-                    {"id": "n2", "label": "多轮循环催化", "unit": "cycles", "sublabel": "10 cycles", "asset_id": "asset_reactor"},
-                    {"id": "n3", "label": "转化率监测", "unit": "%", "sublabel": "Conv. 96.4%", "asset_id": "asset_sensor"},
-                ],
-                "edges": [
-                    {"id": "e1", "from": "n1", "to": "n2", "label": "自动进样"},
-                    {"id": "e2", "from": "n2", "to": "n3", "label": "周期检测"},
-                ],
-            }
-        )
-        inp_ext = root / "input_ext"
-        out_ext = root / "output_ext"
-        work_ext = root / "work_ext"
+        ext_case["figures"].append({
+            "figure_id": "fig_04", "title": "图4 新增动力学验证图", "orientation": "landscape", "flow_direction": "LR", "width": 1200, "height": 640,
+            "nodes": [{"id": "n1", "label": "低温储样", "unit": "°C", "sublabel": "4 °C", "asset_id": "asset_sample"}, {"id": "n2", "label": "多轮循环催化", "unit": "cycles", "sublabel": "10 cycles", "asset_id": "asset_reactor"}, {"id": "n3", "label": "转化率监测", "unit": "%", "sublabel": "Conv. 96.4%", "asset_id": "asset_sensor"}],
+            "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "自动进样"}, {"id": "e2", "from": "n2", "to": "n3", "label": "周期检测"}],
+        })
+        inp_ext, out_ext, work_ext = root / "input_ext", root / "output_ext", root / "work_ext"
         shutil.copytree(inp, inp_ext)
         _write_json(inp_ext / "case.json", ext_case)
-        work_ext.mkdir()
-        out_ext.mkdir()
+        work_ext.mkdir(); out_ext.mkdir()
         _run_py("inspect_series.py", ["--input-dir", str(inp_ext), "--out", str(work_ext / "inventory.json")])
-        _run_py("style_registry.py", [
-            "--inventory", str(work_ext / "inventory.json"),
-            "--extend",
-            "--base-style", str(out / "style_config.json"),
-            "--base-mapping", str(out / "asset_mapping.json"),
-            "--out-style", str(out_ext / "style_config.json"),
-            "--out-mapping", str(out_ext / "asset_mapping.json"),
-        ])
+        _run_py("style_registry.py", ["--inventory", str(work_ext / "inventory.json"), "--extend", "--base-style", str(out / "style_config.json"), "--base-mapping", str(out / "asset_mapping.json"), "--out-style", str(out_ext / "style_config.json"), "--out-mapping", str(out_ext / "asset_mapping.json")])
         ext_style = _read_json(out_ext / "style_config.json")
         assert ext_style["rules_sha256"] == base_rules_hash, "extend 导致 rules_sha256 漂移！"
-        _run_py("prompt_builder.py", [
-            "--inventory", str(work_ext / "inventory.json"),
-            "--style", str(out_ext / "style_config.json"),
-            "--mapping", str(out_ext / "asset_mapping.json"),
-            "--out-json", str(out_ext / "prompts_pack.json"),
-            "--out-md", str(out_ext / "prompts_pack.md"),
-            "--target", "fig_04",
-        ])
-        _run_py("render_series_svg.py", [
-            "--input-dir", str(inp_ext),
-            "--inventory", str(work_ext / "inventory.json"),
-            "--style", str(out_ext / "style_config.json"),
-            "--mapping", str(out_ext / "asset_mapping.json"),
-            "--out-dir", str(out_ext / "figures"),
-        ])
+        _run_py("prompt_builder.py", ["--inventory", str(work_ext / "inventory.json"), "--style", str(out_ext / "style_config.json"), "--mapping", str(out_ext / "asset_mapping.json"), "--out-json", str(out_ext / "prompts_pack.json"), "--out-md", str(out_ext / "prompts_pack.md"), "--target", "fig_04"])
+        _run_py("render_series_svg.py", ["--input-dir", str(inp_ext), "--inventory", str(work_ext / "inventory.json"), "--style", str(out_ext / "style_config.json"), "--mapping", str(out_ext / "asset_mapping.json"), "--out-dir", str(out_ext / "figures")])
         inv_ext = _read_json(work_ext / "inventory.json")
         _write_json(out_ext / "result.json", _build_completed_result(ext_case, out_ext, inv_ext, ext_style))
-        _run_py("verify_series.py", [
-            "--input-dir", str(inp_ext),
-            "--case-json", str(inp_ext / "case.json"),
-            "--inventory", str(work_ext / "inventory.json"),
-            "--style", str(out_ext / "style_config.json"),
-            "--mapping", str(out_ext / "asset_mapping.json"),
-            "--base-style", str(out / "style_config.json"),
-            "--base-mapping", str(out / "asset_mapping.json"),
-            "--figures-dir", str(out_ext / "figures"),
-            "--result-json", str(out_ext / "result.json"),
-            "--prompts-json", str(out_ext / "prompts_pack.json"),
-            "--out", str(out_ext / "verification_report.json"),
-        ])
+        _run_py("verify_series.py", ["--input-dir", str(inp_ext), "--case-json", str(inp_ext / "case.json"), "--inventory", str(work_ext / "inventory.json"), "--style", str(out_ext / "style_config.json"), "--mapping", str(out_ext / "asset_mapping.json"), "--base-style", str(out / "style_config.json"), "--base-mapping", str(out / "asset_mapping.json"), "--figures-dir", str(out_ext / "figures"), "--result-json", str(out_ext / "result.json"), "--prompts-json", str(out_ext / "prompts_pack.json"), "--out", str(out_ext / "verification_report.json")])
         print("  [PASS] 6. --extend 新增 fig_04 成功且锁死旧规则与 fig_01..03 映射")
 
         # 7. --replace 替换第 2 张图（规则哈希不变、fig_01/03/04 映射锁定）
         rep_case = copy.deepcopy(ext_case)
         rep_case["operation_mode"] = "replace"
         rep_case["figures"][1] = {
-            "figure_id": "fig_02",
-            "title": "图2 替换版快速等度洗脱",
-            "orientation": "landscape",
-            "flow_direction": "LR",
-            "width": 1200,
-            "height": 640,
-            "nodes": [
-                {"id": "n1", "label": "等度缓冲液", "unit": "mM", "sublabel": "50 mM Tris", "asset_id": "asset_sample"},
-                {"id": "n2", "label": "快速柱分离", "unit": "bar", "sublabel": "15 bar", "asset_id": "asset_reactor"},
-                {"id": "n3", "label": "双波长检测", "unit": "nm", "sublabel": "254/280 nm", "asset_id": "asset_sensor"},
-            ],
-            "edges": [
-                {"id": "e1", "from": "n1", "to": "n2", "label": "恒流"},
-                {"id": "e2", "from": "n2", "to": "n3", "label": "采集"},
-            ],
+            "figure_id": "fig_02", "title": "图2 替换版快速等度洗脱", "orientation": "landscape", "flow_direction": "LR", "width": 1200, "height": 640,
+            "nodes": [{"id": "n1", "label": "等度缓冲液", "unit": "mM", "sublabel": "50 mM Tris", "asset_id": "asset_sample"}, {"id": "n2", "label": "快速柱分离", "unit": "bar", "sublabel": "15 bar", "asset_id": "asset_reactor"}, {"id": "n3", "label": "双波长检测", "unit": "nm", "sublabel": "254/280 nm", "asset_id": "asset_sensor"}],
+            "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "恒流"}, {"id": "e2", "from": "n2", "to": "n3", "label": "采集"}],
         }
-        inp_rep = root / "input_rep"
-        work_rep = root / "work_rep"
-        out_rep = root / "output_rep"
+        inp_rep, work_rep, out_rep = root / "input_rep", root / "work_rep", root / "output_rep"
         shutil.copytree(inp_ext, inp_rep)
         _write_json(inp_rep / "case.json", rep_case)
-        work_rep.mkdir()
-        out_rep.mkdir()
+        work_rep.mkdir(); out_rep.mkdir()
         _run_py("inspect_series.py", ["--input-dir", str(inp_rep), "--out", str(work_rep / "inventory.json")])
-        _run_py("style_registry.py", [
-            "--inventory", str(work_rep / "inventory.json"),
-            "--replace",
-            "--target", "fig_02",
-            "--base-style", str(out_ext / "style_config.json"),
-            "--base-mapping", str(out_ext / "asset_mapping.json"),
-            "--out-style", str(out_rep / "style_config.json"),
-            "--out-mapping", str(out_rep / "asset_mapping.json"),
-        ])
+        _run_py("style_registry.py", ["--inventory", str(work_rep / "inventory.json"), "--replace", "--target", "fig_02", "--base-style", str(out_ext / "style_config.json"), "--base-mapping", str(out_ext / "asset_mapping.json"), "--out-style", str(out_rep / "style_config.json"), "--out-mapping", str(out_rep / "asset_mapping.json")])
         rep_style = _read_json(out_rep / "style_config.json")
         assert rep_style["rules_sha256"] == base_rules_hash, "replace 导致 rules_sha256 漂移！"
-        _run_py("prompt_builder.py", [
-            "--inventory", str(work_rep / "inventory.json"),
-            "--style", str(out_rep / "style_config.json"),
-            "--mapping", str(out_rep / "asset_mapping.json"),
-            "--out-json", str(out_rep / "prompts_pack.json"),
-            "--out-md", str(out_rep / "prompts_pack.md"),
-            "--target", "fig_02",
-        ])
-        _run_py("render_series_svg.py", [
-            "--input-dir", str(inp_rep),
-            "--inventory", str(work_rep / "inventory.json"),
-            "--style", str(out_rep / "style_config.json"),
-            "--mapping", str(out_rep / "asset_mapping.json"),
-            "--out-dir", str(out_rep / "figures"),
-        ])
+        _run_py("prompt_builder.py", ["--inventory", str(work_rep / "inventory.json"), "--style", str(out_rep / "style_config.json"), "--mapping", str(out_rep / "asset_mapping.json"), "--out-json", str(out_rep / "prompts_pack.json"), "--out-md", str(out_rep / "prompts_pack.md"), "--target", "fig_02"])
+        _run_py("render_series_svg.py", ["--input-dir", str(inp_rep), "--inventory", str(work_rep / "inventory.json"), "--style", str(out_rep / "style_config.json"), "--mapping", str(out_rep / "asset_mapping.json"), "--out-dir", str(out_rep / "figures")])
         inv_rep = _read_json(work_rep / "inventory.json")
         _write_json(out_rep / "result.json", _build_completed_result(rep_case, out_rep, inv_rep, rep_style))
-        _run_py("verify_series.py", [
-            "--input-dir", str(inp_rep),
-            "--case-json", str(inp_rep / "case.json"),
-            "--inventory", str(work_rep / "inventory.json"),
-            "--style", str(out_rep / "style_config.json"),
-            "--mapping", str(out_rep / "asset_mapping.json"),
-            "--base-style", str(out_ext / "style_config.json"),
-            "--base-mapping", str(out_ext / "asset_mapping.json"),
-            "--figures-dir", str(out_rep / "figures"),
-            "--result-json", str(out_rep / "result.json"),
-            "--out", str(out_rep / "verification_report.json"),
-        ])
+        _run_py("verify_series.py", ["--input-dir", str(inp_rep), "--case-json", str(inp_rep / "case.json"), "--inventory", str(work_rep / "inventory.json"), "--style", str(out_rep / "style_config.json"), "--mapping", str(out_rep / "asset_mapping.json"), "--base-style", str(out_ext / "style_config.json"), "--base-mapping", str(out_ext / "asset_mapping.json"), "--figures-dir", str(out_rep / "figures"), "--result-json", str(out_rep / "result.json"), "--out", str(out_rep / "verification_report.json")])
         print("  [PASS] 7. --replace 替换 fig_02 成功且锁死旧规则与 fig_01/03/04 映射")
 
     # 8. 负向篡改拦截测试
@@ -635,21 +403,10 @@ def run_all_tests() -> None:
             ref_path.write_bytes(TINY_PNG_BYTES)
 
         disordered_case = {
-            "case_id": "v2-disordered-001",
-            "title": "乱序目录既有 SVG 归一化与真实素材内联",
+            "case_id": "v2-disordered-001", "title": "乱序目录既有 SVG 归一化与真实素材内联",
             "output_contract": {
                 "required_fields": ["case_id", "status", "summary", "figures", "style_config", "asset_mapping", "prompts_pack", "style_audit", "verification_report", "uncertainty"],
-                "required_files": [
-                    "style_config.json",
-                    "asset_mapping.json",
-                    "prompts_pack.json",
-                    "prompts_pack.md",
-                    "style_audit.json",
-                    "style_audit.md",
-                    "verification_report.json",
-                    "custom_figs/fig_a.svg",
-                    "custom_figs/fig_b.svg",
-                ],
+                "required_files": ["style_config.json", "asset_mapping.json", "prompts_pack.json", "prompts_pack.md", "style_audit.json", "style_audit.md", "verification_report.json", "custom_figs/fig_a.svg", "custom_figs/fig_b.svg"],
             },
             "assets": [
                 {"asset_id": "asset_probe", "name": "光学探针", "path": "assets/probe.svg", "color_role": "primary", "icon_shape": "diamond"},
@@ -705,66 +462,29 @@ def run_all_tests() -> None:
         shutil.copytree(inp, inp_ext2)
         ext2_case = copy.deepcopy(disordered_case)
         ext2_case["output_contract"]["required_files"].append("custom_figs/fig_c.svg")
-        ext2_case["figures"].append(
-            {
-                "figure_id": "fig_c",
-                "title": "图C 新增复用图",
-                "output_filename": "fig_c.svg",
-                "orientation": "landscape",
-                "flow_direction": "LR",
-                "width": 1000,
-                "height": 540,
-                "nodes": [
-                    {"id": "n1", "label": "探针校准", "unit": "μM", "asset_id": "asset_probe"},
-                    {"id": "n2", "label": "芯片上样", "unit": "mM", "asset_id": "asset_chip"},
-                ],
-                "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "进样"}],
-            }
-        )
+        ext2_case["figures"].append({
+            "figure_id": "fig_c", "title": "图C 新增复用图", "output_filename": "fig_c.svg", "orientation": "landscape", "flow_direction": "LR", "width": 1000, "height": 540,
+            "nodes": [{"id": "n1", "label": "探针校准", "unit": "μM", "asset_id": "asset_probe"}, {"id": "n2", "label": "芯片上样", "unit": "mM", "asset_id": "asset_chip"}],
+            "edges": [{"id": "e1", "from": "n1", "to": "n2", "label": "进样"}],
+        })
         _write_json(inp_ext2 / "meta" / "my_case.json", ext2_case)
-        _run_py("series_forge.py", [
-            "--extend",
-            "--input-dir", str(inp_ext2),
-            "--work-dir", str(work_ext2),
-            "--out-dir", str(out_ext2),
-            "--base-style", str(out / "style_config.json"),
-            "--base-mapping", str(out / "asset_mapping.json"),
-            "--base-figures-dir", str(out / "custom_figs"),
-        ])
+        _run_py("series_forge.py", ["--extend", "--input-dir", str(inp_ext2), "--work-dir", str(work_ext2), "--out-dir", str(out_ext2), "--base-style", str(out / "style_config.json"), "--base-mapping", str(out / "asset_mapping.json"), "--base-figures-dir", str(out / "custom_figs")])
         assert _read_json(out_ext2 / "style_config.json")["rules_sha256"] == v2_style["rules_sha256"]
         assert _sha256(out_ext2 / "custom_figs" / "fig_a.svg") == sha_fa_before, "extend 不得改动 fig_a.svg 字节"
         assert _sha256(out_ext2 / "custom_figs" / "fig_b.svg") == sha_fb_before, "extend 不得改动 fig_b.svg 字节"
 
-        inp_rep2 = root / "messy_rep"
-        out_rep2 = root / "out_rep2"
-        work_rep2 = root / "work_rep2"
+        inp_rep2, out_rep2, work_rep2 = root / "messy_rep", root / "out_rep2", root / "work_rep2"
         shutil.copytree(inp_ext2, inp_rep2)
         rep2_case = copy.deepcopy(ext2_case)
         rep2_case["figures"][2]["nodes"][1]["label"] = "芯片复测"
         _write_json(inp_rep2 / "meta" / "my_case.json", rep2_case)
-        _run_py("series_forge.py", [
-            "--replace",
-            "--target", "fig_c",
-            "--input-dir", str(inp_rep2),
-            "--work-dir", str(work_rep2),
-            "--out-dir", str(out_rep2),
-            "--base-style", str(out_ext2 / "style_config.json"),
-            "--base-mapping", str(out_ext2 / "asset_mapping.json"),
-            "--base-figures-dir", str(out_ext2 / "custom_figs"),
-        ])
+        _run_py("series_forge.py", ["--replace", "--target", "fig_c", "--input-dir", str(inp_rep2), "--work-dir", str(work_rep2), "--out-dir", str(out_rep2), "--base-style", str(out_ext2 / "style_config.json"), "--base-mapping", str(out_ext2 / "asset_mapping.json"), "--base-figures-dir", str(out_ext2 / "custom_figs")])
         assert _read_json(out_rep2 / "style_config.json")["rules_sha256"] == v2_style["rules_sha256"]
         assert _sha256(out_rep2 / "custom_figs" / "fig_a.svg") == sha_fa_before
         assert _sha256(out_rep2 / "custom_figs" / "fig_b.svg") == sha_fb_before
         assert "芯片复测" in (out_rep2 / "custom_figs" / "fig_c.svg").read_text(encoding="utf-8")
 
-        _run_py("series_forge.py", [
-            "--audit-only",
-            "--input-dir", str(inp_rep2),
-            "--work-dir", str(work_rep2),
-            "--out-dir", str(out_rep2),
-            "--base-style", str(out_ext2 / "style_config.json"),
-            "--base-mapping", str(out_ext2 / "asset_mapping.json"),
-        ])
+        _run_py("series_forge.py", ["--audit-only", "--input-dir", str(inp_rep2), "--work-dir", str(work_rep2), "--out-dir", str(out_rep2), "--base-style", str(out_ext2 / "style_config.json"), "--base-mapping", str(out_ext2 / "asset_mapping.json")])
         print("  [PASS] 9. series_forge.py --extend / --replace / --audit-only 字节零漂移通过")
 
         # 11. v2 新增 6 项负向拦截（空占位/未真内联/重写改单位/重写删图元/审计造假/渲染状态造假）
@@ -819,175 +539,80 @@ def run_all_tests() -> None:
         _assert_v2_neg("tamper_style_audit_count", _neg_style_audit_lie, "style_audit_consistency")
         _assert_v2_neg("tamper_result_png_count", _neg_render_status_lie, "result_contract_integrity")
 
-        # 12. v3 算法定量消融 Benchmark + 自由外部 SVG 防误杀验证
-        sys.path.insert(0, str(SCRIPT_DIR))
-        import series_common as sc_mod  # noqa: E402
-        import series_visuals as sv_mod  # noqa: E402
-        import render_series_svg as rs_mod  # noqa: E402
-
-        # (a) CIEDE2000 精度验证（Sharma 2005 标准测试对 #1: L*=50,a*=2.6772,b*=-79.7751 vs L*=50,a*=0,b*=-82.7485 -> 2.0425）
-        de_ref = sc_mod.delta_e_cie2000_lab((50.0, 2.6772, -79.7751), (50.0, 0.0, -82.7485))
-        assert abs(de_ref - 2.0425) < 1e-3, f"CIEDE2000 精度不达标: {de_ref}"
-
-        # (b) WCAG 二分亮度调整验证
-        low_fg = "#94a3b8"
-        fixed_fg = sc_mod.ensure_contrast_hex(low_fg, "#ffffff", 4.5)
-        assert sc_mod.contrast_ratio(fixed_fg, "#ffffff") >= 4.5, f"WCAG 调整失败: {fixed_fg}"
-
-        # (c) 消融 1：Oklab+CIEDE2000+Hungarian vs 简单 RGB 最近邻
-        pal = v2_style["palette"]
-        # 5 个含明暗层级且 RGB 易塌缩的杂色（两蓝偏青、两橙偏红、一紫红）
-        confusing_src = ["#0b5a8c", "#2a8bc2", "#d94f1c", "#f09018", "#b5408e"]
-        pool = [sc_mod.normalize_color(pal[r]) for r in ("primary", "secondary", "accent", "highlight", "alert") if pal.get(r)]
-        pool = list(dict.fromkeys(pool))
-
-        def _naive_rgb_dist(ha: str, hb: str) -> float:
-            ra, ga, ba = sc_mod.hex_to_rgb(ha)
-            rb, gb, bb = sc_mod.hex_to_rgb(hb)
-            return ((ra - rb) ** 2 + (ga - gb) ** 2 + (ba - bb) ** 2) ** 0.5
-
-        rgb_map = {s: min(pool, key=lambda p: _naive_rgb_dist(s, p)) for s in confusing_src}
-        ok_map = sc_mod.build_series_color_remap(confusing_src, pal)
-
-        def _order_inversions(mapping: dict[str, str]) -> int:
-            src_sorted = sorted(confusing_src, key=lambda h: sc_mod.hex_to_oklab(h)[0])
-            inv = 0
-            for i in range(len(src_sorted)):
-                for j in range(i + 1, len(src_sorted)):
-                    if sc_mod.hex_to_oklab(mapping[src_sorted[i]])[0] > sc_mod.hex_to_oklab(mapping[src_sorted[j]])[0] + 0.02:
-                        inv += 1
-            return inv
-
-        def _min_cvd_all(mapping: dict[str, str]) -> float:
-            vals = list(mapping.values())
-            if len(vals) < 2:
-                return 0.0
-            return min(sc_mod.cvd_min_delta_e(vals[i], vals[j]) for i in range(len(vals)) for j in range(i + 1, len(vals)))
-
-        rgb_uniq = len(set(rgb_map.values()))
-        ok_uniq = len(set(ok_map.values()))
-        rgb_inv = _order_inversions(rgb_map)
-        ok_inv = _order_inversions(ok_map)
-        rgb_cvd_all = _min_cvd_all(rgb_map)
-        ok_cvd_all = _min_cvd_all(ok_map)
-        assert ok_uniq >= rgb_uniq and ok_uniq == min(len(confusing_src), len(pool)), f"Hungarian 应防塌缩: ok={ok_uniq}, rgb={rgb_uniq}"
-        assert ok_inv <= rgb_inv, f"明暗反转不应劣于 RGB: ok={ok_inv}, rgb={rgb_inv}"
-        assert ok_cvd_all > rgb_cvd_all, f"全色对最小 CVD ΔE2000 应显著提升: ok={ok_cvd_all:.2f}, rgb={rgb_cvd_all:.2f}"
-        print(
-            f"  [ABLATION-1] ColorRemap (n={len(confusing_src)}): "
-            f"unique_roles RGB={rgb_uniq} -> Oklab+Hungarian={ok_uniq} | "
-            f"L_inversions RGB={rgb_inv} -> {ok_inv} | min_CVD_all_pairs RGB={rgb_cvd_all:.2f} -> {ok_cvd_all:.2f} | "
-            f"CIEDE2000_ref={de_ref:.4f} | WCAG={low_fg}->{fixed_fg}({sc_mod.contrast_ratio(fixed_fg, '#ffffff')}:1)"
+        # 12. v4 正向 + 负向：无 data-node-id/data-edge-id/data-rules-sha256 的外部自由 SVG 零误杀放行，但单位篡改仍拦截
+        free_svg_ok = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="820" height="460" viewBox="0 0 820 460">\n'
+            '  <rect x="0" y="0" width="820" height="460" rx="6" fill="#fefefe"/>\n'
+            '  <rect x="60" y="140" width="240" height="140" rx="6" fill="#eef6ff" stroke="#123456" stroke-width="2.3"/>\n'
+            '  <text x="180" y="218" text-anchor="middle" font-family="Helvetica Neue" font-size="14" fill="#111111">低浓度样品 50 μM</text>\n'
+            '  <rect x="490" y="140" width="260" height="140" rx="6" fill="#eef6ff" stroke="#123456" stroke-width="2.3"/>\n'
+            '  <text x="620" y="218" text-anchor="middle" font-family="Helvetica Neue" font-size="14" fill="#111111">高浓度对照 2 mM (n = 8)</text>\n'
+            '  <text x="395" y="196" text-anchor="middle" font-family="Helvetica Neue" font-size="10" fill="#333333">梯度稀释</text>\n'
+            '</svg>\n'
         )
-
-        # (d) 消融 2：AABB 碰撞避让（12 个故意重叠标签/节点）
-        dense_boxes = [
-            {"id": f"n{i}", "kind": "node", "x": 120.0 + (i % 3) * 140.0, "y": 160.0 + (i // 3) * 90.0, "w": 110.0, "h": 48.0, "fixed": True}
-            for i in range(6)
-        ] + [
-            {"id": f"lbl{i}", "kind": "edge_label", "x": 170.0 + (i % 3) * 35.0, "y": 175.0 + (i // 3) * 18.0, "w": 84.0, "h": 22.0, "fixed": False}
-            for i in range(6)
-        ]
-        ov_before = len(rs_mod.compute_aabb_overlaps(dense_boxes, padding=1.0))
-        resolved_boxes = rs_mod.resolve_aabb_collisions(dense_boxes, bounds=(24.0, 24.0, 960.0, 620.0), grid_unit=4.0, padding=4.0)
-        ov_after = len(rs_mod.compute_aabb_overlaps(resolved_boxes, padding=1.0))
-        assert ov_before > 0 and ov_after == 0, f"碰撞避让应清零: before={ov_before}, after={ov_after}"
-        for rb in resolved_boxes:
-            assert 24.0 <= rb["x"] and rb["x"] + rb["w"] <= 960.0 and 24.0 <= rb["y"] and rb["y"] + rb["h"] <= 620.0
-        print(f"  [ABLATION-2] AABB CollisionAvoidance (12 boxes): overlaps {ov_before} -> {ov_after} (bounds_ok=True)")
-
-        # (e) 消融 3：视觉面积归一化（等视觉重量缩放 vs 简单 fit-to-box）
-        aspect_assets = [(120.0, 12.0), (24.0, 24.0), (80.0, 40.0), (16.0, 64.0)]
-        box_sz = 30.0
-        naive_areas = [(w * min(box_sz / w, box_sz / h)) * (h * min(box_sz / w, box_sz / h)) for w, h in aspect_assets]
-        norm_areas = [
-            (rw * rh)
-            for w, h in aspect_assets
-            for _, rw, rh in [rs_mod.compute_visual_weight_scale(w, h, target_area=(box_sz * 0.72) ** 2, max_dim=box_sz * 1.15, fill_factor=0.72)]
-        ]
-        cv_naive = sc_mod.coeff_of_variation(naive_areas)
-        cv_norm = sc_mod.coeff_of_variation(norm_areas)
-        assert cv_norm < cv_naive * 0.85, f"视觉面积归一化应显著降低 CV: naive={cv_naive:.3f}, norm={cv_norm:.3f}"
-        print(f"  [ABLATION-3] VisualAreaNorm (4 aspect ratios): area_CV fit={cv_naive:.3f} -> norm={cv_norm:.3f} ({(1 - cv_norm / cv_naive) * 100:.1f}% drop)")
-
-        # (f) 消融 4：style_consistency_score 准确抓出注入色偏/字号漂移的离群图稿
-        base_fm = [
-            {
-                "figure_id": f"fig_ok_{i}",
-                "colors": [pal["primary"], pal["secondary"], pal["background"], pal["text_primary"]],
-                "color_distribution": {pal["primary"]: 0.45, pal["secondary"]: 0.25, pal["background"]: 0.20, pal["text_primary"]: 0.10},
-                "stroke_widths": [1.5, 1.6, 1.8],
-                "stroke_width_counts": {"1.5": 2, "1.6": 3, "1.8": 2},
-                "font_sizes": [10.0, 12.0, 20.0],
-                "font_size_values": [10.0, 12.0, 12.0, 20.0],
-                "whitespace_ratio": 0.62 + i * 0.01,
-                "embedded_asset_areas": [420.0, 430.0],
-            }
-            for i in range(3)
-        ]
-        clean_sc = sv_mod.compute_style_consistency_score(base_fm, v2_style)
-        outlier_fm = {
-            "figure_id": "fig_outlier",
-            "colors": ["#ff00aa", "#11ff33", pal["background"], pal["text_primary"]],
-            "color_distribution": {"#ff00aa": 0.55, "#11ff33": 0.25, pal["background"]: 0.15, pal["text_primary"]: 0.05},
-            "stroke_widths": [1.0, 4.5],
-            "stroke_width_counts": {"1": 1, "4.5": 6},
-            "font_sizes": [8.0, 32.0],
-            "font_size_values": [8.0, 32.0, 32.0],
-            "whitespace_ratio": 0.28,
-            "embedded_asset_areas": [140.0, 150.0],
-        }
-        dirty_sc = sv_mod.compute_style_consistency_score([*base_fm, outlier_fm], v2_style)
-        assert clean_sc["score"] > 90.0 and dirty_sc["score"] < clean_sc["score"] - 25.0
-        assert dirty_sc["outlier_diagnosis"]["outlier_figure"] == "fig_outlier"
-        print(
-            f"  [ABLATION-4] StyleConsistencyScore: clean={clean_sc['score']} vs dirty={dirty_sc['score']} "
-            f"-> outlier={dirty_sc['outlier_diagnosis']['outlier_figure']} dim={dirty_sc['outlier_diagnosis']['dominant_drift_dimension']}"
-        )
-
-        # (g) 防误杀测试：无 data-node-id / data-rules-sha256 的合法外部自由 SVG 不应被 verify_series 误杀
-        free_root = root / "free_svg_ok"
+        free_root = root / "v4_free_svg"
         fi, fw, fo = free_root / "inp", free_root / "work", free_root / "out"
-        fi.mkdir(parents=True)
-        fw.mkdir(parents=True)
-        fo.mkdir(parents=True)
-        (fo / "figures").mkdir(parents=True)
-        free_case = {
-            "case_id": "free-svg-001",
-            "title": "外部自由 SVG 防误杀验证",
-            "output_contract": {"required_fields": ["case_id", "status"], "required_files": ["figures/f1.svg"]},
-            "figures": [
-                {
-                    "figure_id": "f1",
-                    "output_filename": "f1.svg",
-                    "orientation": "landscape",
-                    "nodes": [{"id": "n1", "label": "靶标蛋白", "unit": "μM"}],
-                    "edges": [{"id": "e1", "from": "n1", "to": "n1", "label": "结合"}],
-                }
-            ],
-        }
-        _write_json(fi / "case.json", free_case)
-        (fo / "figures" / "f1.svg").write_text(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450">'
-            '<rect x="50" y="100" width="200" height="80" fill="#eef4ff" stroke="#0072b2" stroke-width="2"/>'
-            '<text x="150" y="145" text-anchor="middle" font-size="14">靶标蛋白 20 μM 结合</text></svg>\n',
-            encoding="utf-8",
-        )
-        _run_py("inspect_series.py", ["--input-dir", str(fi), "--out", str(fw / "series_inventory.json")])
-        _run_py("style_registry.py", ["--inventory", str(fw / "series_inventory.json"), "--out-style", str(fo / "style_config.json"), "--out-mapping", str(fo / "asset_mapping.json")])
-        _write_json(fo / "result.json", {"case_id": "free-svg-001", "status": "completed"})
-        _run_py("verify_series.py", ["--input-dir", str(fi), "--work-dir", str(fw), "--out-dir", str(fo)], expect_rc=0)
+        shutil.copytree(inp, fi)
+        shutil.copytree(work, fw)
+        shutil.copytree(out, fo)
+        (fo / "custom_figs" / "fig_a.svg").write_text(free_svg_ok, encoding="utf-8")
+        # 同步重建 audit-only 使 style_audit.json 与外部自由 SVG 统计口径一致（自由 SVG 不阻断）
+        _run_py("series_forge.py", ["--audit-only", "--input-dir", str(fi), "--work-dir", str(fw), "--out-dir", str(fo)])
         free_rep = _read_json(fo / "verification_report.json")
-        assert free_rep["overall_passed"] is True and any("needs_visual_check" in w for w in free_rep["warnings"])
-        # 同样的自由 SVG 若被篡改单位 μM -> mM，仍应准确拦截
-        (fo / "figures" / "f1.svg").write_text(
-            (fo / "figures" / "f1.svg").read_text(encoding="utf-8").replace("20 μM", "20 mM"),
-            encoding="utf-8",
-        )
-        _run_py("verify_series.py", ["--input-dir", str(fi), "--work-dir", str(fw), "--out-dir", str(fo)], expect_rc=1)
-        print("  [PASS] 10. 自由外部 SVG 防误杀（正常通过标 needs_visual_check，改单位仍精准拦截）")
+        assert free_rep["overall_passed"] is True, f"外部自由 SVG 应零误杀放行: {free_rep}"
+        assert free_rep["warning_count"] > 0, "外部自由 SVG 应产生 WARNING 提醒而非静默或 FAIL"
+        print(f"  [PASS] 10. 外部无属性自由 SVG 零误杀放行 (warnings={free_rep['warning_count']})")
 
-    print("\nALL SELF-TESTS PASSED (10 正向/防误杀 + 14 负向篡改拦截 + 4 定量算法消融 Benchmark).")
+        # 同一外部自由 SVG 篡改单位 50 μM -> 50 mM，仍必须硬拦截 FAIL
+        (fo / "custom_figs" / "fig_a.svg").write_text(free_svg_ok.replace("50 μM", "50 mM"), encoding="utf-8")
+        _run_py("verify_series.py", ["--input-dir", str(fi), "--work-dir", str(fw), "--out-dir", str(fo)], expect_rc=1)
+        free_bad_rep = _read_json(fo / "verification_report.json")
+        assert "scientific_content_and_layout" in free_bad_rep["failed_checks"], (
+            f"自由 SVG 单位篡改应被拦截: {free_bad_rep}"
+        )
+        print("  [PASS-NEG] tamper_free_svg_unit -> 准确拦截 scientific_content_and_layout")
+
+        # 13. v4 正向：纯位图 + 文字说明（无结构化 nodes/edges、无 SVG）优雅通过，零空占位 SVG
+        for variant, fig_spec in [
+            ("no_figures_field", None),
+            ("raster_figures_no_nodes", [
+                {"figure_id": "panel_1", "title": "机制图1", "source_file": "raw_figs/panel_1.png", "orientation": "landscape"},
+                {"figure_id": "panel_2", "title": "机制图2", "source_file": "raw_figs/panel_2.png", "orientation": "portrait"},
+            ]),
+        ]:
+            bmp_root = root / f"v4_bmp_{variant}"
+            bi, bw, bo = bmp_root / "inp", bmp_root / "work", bmp_root / "out"
+            (bi / "raw_figs").mkdir(parents=True)
+            (bi / "refs").mkdir(parents=True)
+            (bi / "raw_figs" / "panel_1.png").write_bytes(TINY_PNG_BYTES)
+            (bi / "raw_figs" / "panel_2.png").write_bytes(TINY_PNG_BYTES)
+            (bi / "refs" / "style_ref.png").write_bytes(TINY_PNG_BYTES)
+            (bi / "task.md").write_text("# 纯位图系列图测试\n仅提供位图与文字说明，请统一风格。\n", encoding="utf-8")
+            bmp_case: dict[str, Any] = {
+                "case_id": f"v4-bmp-{variant}",
+                "title": "纯位图系列图测试",
+                "output_contract": {
+                    "required_fields": ["case_id", "status", "summary", "style_config", "asset_mapping", "prompts_pack", "uncertainty"],
+                    "required_files": ["style_config.json", "asset_mapping.json", "prompts_pack.json", "prompts_pack.md"],
+                },
+            }
+            if fig_spec is not None:
+                bmp_case["figures"] = fig_spec
+            _write_json(bi / "case.json", bmp_case)
+            _run_py("series_forge.py", ["--auto", "--input-dir", str(bi), "--work-dir", str(bw), "--out-dir", str(bo)])
+            bmp_res = _read_json(bo / "result.json")
+            assert bmp_res["status"] == "partial", f"{variant}: 无结构化 nodes/SVG 时应诚实保持 partial"
+            assert not list((bo / "figures").glob("*.svg")), f"{variant}: 不应产出空壳占位 SVG"
+            assert (bo / "style_config.json").is_file() and (bo / "asset_mapping.json").is_file()
+            bmp_pack = _read_json(bo / "prompts_pack.json")
+            assert bmp_pack["prompt_count"] == 2, f"{variant}: 应基于位图生成 2 条提示词骨架"
+            if has_pil:
+                assert (bo / "series_contact_sheet.png").is_file(), f"{variant}: 含 PIL 时应生成联系表"
+            bmp_ver = _read_json(bo / "verification_report.json")
+            assert bmp_ver["overall_passed"] is True, f"{variant}: verify 应通过: {bmp_ver}"
+        print("  [PASS] 11. 纯位图+文字说明（无结构化 nodes/无 SVG）优雅通过且零空占位图")
+
+    print("\nALL SELF-TESTS PASSED (11 正向链路 + 15 负向篡改拦截).")
 
 
 if __name__ == "__main__":

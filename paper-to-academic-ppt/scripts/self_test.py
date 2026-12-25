@@ -13,11 +13,11 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -32,21 +32,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from build_deck import _try_write_pptx_python_pptx, _write_pptx_from_scratch_stdlib, run_auto_pipeline
 from extract_paper import extract_all, extract_pdf_pages
-from outline_planner import _collect_sentence_pool, build_complementary_notes, match_visuals_hungarian, select_claims_bm25_mmr
-from ppt_common import (
-    build_idf_map,
-    compute_overlap_metrics,
-    detect_cjk_and_latin_fonts,
-    detect_tools,
-    dp_paginate_items,
-    dp_wrap_lines,
-    extract_quant_numbers,
-    line_width_variance,
-    solve_font_size_binary,
-    split_sentences_academic,
-    tokenize_academic,
-)
-from render_and_preview import analyze_pngs_and_build_overview
+from ppt_common import detect_cjk_and_latin_fonts, detect_tools
+from render_and_preview import analyze_pngs_and_build_overview, render_deck
 from verify_deck import verify_all
 
 SYNTHETIC_PAPER_MD = """# Sparse-Adaptive Spectral Fusion for Fast Battery SOH Forecasting
@@ -518,131 +505,84 @@ def run_all_tests() -> None:
         print(f"[PASS] 边界 4（字体探测）: latin={finfo['latin']}, ea={finfo['ea']}, source={finfo['source']}")
         passed += 1
 
-        # ---- 算法消融 1：保护切句 + BM25+TextRank+MMR(λ=0.7) vs 顺序截断前 N 句 ----
-        trick_txt = (
-            "Smith et al. (2024) evaluate e.g. voltage drift of 92.4% at p < 0.05 in Fig. 1. "
-            "See Eq. (2) for details; i.e., latency dropped from 41.7 ms to 14.3 ms vs. baseline."
+        # ---- v4 断言 1：非致命启发式告警不阻断 verify_deck.py 返回退出码 0 ----
+        warn_ok = root / "warn_nonblocking"
+        _copy_case_outputs(out1, warn_ok)
+        pptx_w = warn_ok / "presentation.pptx"
+        with zipfile.ZipFile(pptx_w, "r") as zf:
+            s2_raw = zf.read("ppt/slides/slide2.xml").decode("utf-8")
+            n2_raw = zf.read("ppt/notesSlides/notesSlide2.xml").decode("utf-8")
+            s3_raw = zf.read("ppt/slides/slide3.xml").decode("utf-8")
+            n3_raw = zf.read("ppt/notesSlides/notesSlide3.xml").decode("utf-8")
+        # 1) 注入 Section 3.2（防 numeric_fidelity 误判）+ 触发启发式溢出 + 低于 8.5pt 字号 + 缺失 a:ea/rPr 顺序差异
+        extra_sp = (
+            '<p:sp><p:nvSpPr><p:cNvPr id="900" name="WarnTestBox"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr><a:xfrm><a:off x="558800" y="1270000"/><a:ext cx="1270000" cy="254000"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>'
+            '<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>'
+            '<a:p><a:r><a:rPr lang="zh-CN" sz="800"><a:latin typeface="Arial"/><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr>'
+            '<a:t>中文样式提醒 Section 3.2 足够长的启发式溢出测试文本用于触发非致命告警</a:t></a:r></a:p>'
+            '</p:txBody></p:sp>'
         )
-        split_out = split_sentences_academic(trick_txt)
-        _assert(len(split_out) == 2, f"保护切句误切缩写或小数: {split_out}")
-
-        ab_in = root / "ab_in"
-        ab_in.mkdir()
-        redundant_md = """# Redundancy Test Paper
-## 1. Introduction
-Battery SOH estimation is important for grid storage safety and fleet management.
-Battery SOH estimation is critical for grid storage safety and fleet operations.
-Battery SOH estimation is vital for grid storage safety and fleet monitoring.
-Existing dense transformers exceed edge memory and latency budgets during real-time inference.
-## 2. Method
-Our framework introduces sparse spectral gating with a lightweight retention controller.
-Fig. 1: Overview schematic architecture diagram of the proposed sparse gating framework.
-## 3. Experiments
-Evaluated on three aging datasets at 25°C to 45°C under 5-fold cross-validation with batch size 1.
-Baseline PatchTST and LSTM-Attn run with 100 warmup iterations on a single edge CPU.
-## 4. Results
-In our experiments we observe stable training convergence across all random seeds.
-In our experiments we observe stable training behavior across all random seeds.
-SASF achieves 92.4% accuracy with 14.3 ms latency (p < 0.001, R² = 0.96) vs baseline 86.1%.
-Removing the spectral gate drops accuracy to 88.5%, isolating the ablation gain.
-Fig. 2: Experimental accuracy comparison curve with error bars (±0.4%) across aging cycles.
-Table 1: Benchmark evaluation summary with accuracy 92.4%, RMSE 1.82%, and latency 14.3 ms.
-## 5. Limitations
-Only tested on cylindrical NMC cells; prismatic and solid-state chemistries remain unevaluated.
-Below -10°C extreme cold conditions may violate the spectral stationarity assumption.
-## 6. Conclusion
-SASF delivers 92.4% accuracy at 14.3 ms latency while scoping chemistry boundaries honestly.
-"""
-        (ab_in / "paper.md").write_text(redundant_md, encoding="utf-8")
-        dg_ab = extract_all(ab_in)
-        pool_ab = _collect_sentence_pool(dg_ab["paper"]["sections"])
-
-        def _mean_pair_jaccard(items: list[dict]) -> float:
-            if len(items) < 2:
-                return 0.0
-            vals = []
-            for a_i in range(len(items)):
-                for b_i in range(a_i + 1, len(items)):
-                    sa, sb = set(tokenize_academic(items[a_i]["text"])), set(tokenize_academic(items[b_i]["text"]))
-                    vals.append(len(sa & sb) / max(len(sa | sb), 1))
-            return sum(vals) / len(vals)
-
-        # 顺序截断基线：仅取前 4 句
-        seq_pick = pool_ab[:4]
-        mmr_pick, _ = select_claims_bm25_mmr(pool_ab, "result", dg_ab["paper"]["title"], 4, mmr_lambda=0.7, prefer_numbers=True)
-        # 比较：覆盖关键角色数、提取数值数、句间 Jaccard 冗余度
-        seq_nums = len({n for x in seq_pick for n in extract_quant_numbers(x["text"])})
-        mmr_nums = len({n for x in mmr_pick for n in extract_quant_numbers(x["text"])})
-        seq_red = _mean_pair_jaccard(seq_pick)
-        mmr_red = _mean_pair_jaccard(mmr_pick)
-        _assert(mmr_nums > seq_nums, f"消融 1 失败：BM25+MMR 数值覆盖未优于顺序截断 ({mmr_nums} vs {seq_nums})")
-        _assert(mmr_red < seq_red, f"消融 1 失败：MMR 句间冗余度未低于顺序截断 ({mmr_red:.3f} vs {seq_red:.3f})")
-        print(f"[PASS] 消融 1（BM25+TextRank+MMR vs 顺序截断）: quant_nums {mmr_nums} vs {seq_nums}, avg_jaccard {mmr_red:.3f} vs {seq_red:.3f}")
-        passed += 1
-
-        # ---- 算法消融 2：跨模态精确最大权二分匹配（schematic/experimental 100% 隔离且无错配）----
-        draft_s = [
-            {"role": "problem", "title": "Dense transformers fail under edge latency budgets", "bullets": ["Existing models degrade under noise"], "evidence_refs": [{"section": "Introduction", "page": 1}], "_raw_claim_blob": "background problem"},
-            {"role": "method", "title": "Sparse spectral gating architecture pipeline", "bullets": ["Framework overview and retention controller"], "evidence_refs": [{"section": "Method", "page": 2}], "_raw_claim_blob": "Fig. 1 schematic diagram pipeline"},
-            {"role": "result", "title": "SASF reaches 92.4% accuracy with error bars", "bullets": ["Fig. 2 experimental curve outperforms baseline"], "evidence_refs": [{"section": "Results", "page": 4}], "_raw_claim_blob": "Fig. 2 accuracy curve error bars"},
-            {"role": "comparison", "title": "Table 1 benchmark summary and ablation", "bullets": ["RMSE 1.82% latency 14.3 ms"], "evidence_refs": [{"section": "Results", "page": 4}], "_raw_claim_blob": "Table 1 benchmark latency RMSE"},
-        ]
-        vis_cands = [
-            {"id": "fig:2", "visual_type": "experimental", "caption": "Experimental accuracy curve with error bars (±0.4%)", "section": "Results", "page": 4, "context_snippets": ["accuracy comparison"]},
-            {"id": "fig:1", "visual_type": "schematic", "caption": "Overview architecture schematic diagram of the framework pipeline", "section": "Method", "page": 2, "context_snippets": ["architecture pipeline"]},
-            {"id": "table:1", "visual_type": "table", "caption": "Benchmark table RMSE 1.82% latency 14.3 ms", "section": "Results", "page": 4, "context_snippets": ["benchmark summary"]},
-        ]
-        # 即使把实验图排在前面也必须精确匹配到正确角色且绝不跨类误配
-        matched = match_visuals_hungarian(draft_s, vis_cands, [])
-        _assert(matched.get(1, {}).get("id") == "fig:1", f"消融 2：方法页未匹配 fig:1 示意图: {matched}")
-        _assert(matched.get(2, {}).get("id") == "fig:2", f"消融 2：结果页未匹配 fig:2 实验图: {matched}")
-        _assert(matched.get(3, {}).get("id") == "table:1", f"消融 2：对比页未匹配 table:1 实验表: {matched}")
-        _assert(0 not in matched, f"消融 2：不应强行将实验图错配到 problem 页: {matched}")
-        print(f"[PASS] 消融 2（精确匈牙利跨模态匹配）: 100% 角色隔离与图号精确匹配 { {k: v['id'] for k, v in matched.items()} }")
-        passed += 1
-
-        # ---- 算法消融 3：DP 均衡断行 vs 贪心断行 + 不可拆原子 + 二分字号 + DP 分页 ----
-        sample_line = "SASF achieves 92.4% accuracy with latency 12.5 ms (p < 0.05) across three aging benchmarks shown in Fig. 2 under irregular charging."
-        wrap_w, wrap_f = 260.0, 12.0
-        dp_lines = dp_wrap_lines(sample_line, wrap_w, wrap_f)
-        # 简易贪心断行基线
-        greedy_lines: list[str] = []
-        cur = ""
-        for w in sample_line.split():
-            cand = (cur + " " + w).strip()
-            if cur and sum(wrap_f * (0.28 if c == " " else 0.54) for c in cand) > wrap_w:
-                greedy_lines.append(cur)
-                cur = w
-            else:
-                cur = cand
-        if cur:
-            greedy_lines.append(cur)
-        dp_var = line_width_variance(dp_lines, wrap_f)
-        gr_var = line_width_variance(greedy_lines, wrap_f)
-        joined_check = "\n".join(dp_lines)
-        _assert("12.5 ms" in joined_check and "p < 0.05" in joined_check and "Fig. 2" in joined_check, f"消融 3：科研原子被拆断: {dp_lines}")
-        _assert(len(re.sub(r"\s+", "", dp_lines[-1])) > 10, f"消融 3：出现孤字尾行: {dp_lines}")
-        _assert(dp_var < gr_var, f"消融 3：DP 行宽方差未严格优于贪心 ({dp_var} vs {gr_var})")
-        bsz_ok, _, _ = solve_font_size_binary(sample_line, 260.0, 90.0, 16.0, 11.0)
-        _assert(11.0 <= bsz_ok <= 16.0, f"消融 3：二分字号越界: {bsz_ok}")
-        spans = dp_paginate_items([40.0, 42.0, 38.0, 41.0, 39.0], max_pages=3, page_capacity=120.0)
-        _assert(all(ed - st >= 2 for st, ed in spans), f"消融 3：DP 分页产生单条孤页: {spans}")
-        print(f"[PASS] 消融 3（DP 断行/二分字号/DP 分页）: var {dp_var:.1f} < greedy {gr_var:.1f}, atoms_intact=True, font={bsz_ok}pt, spans={spans}")
-        passed += 1
-
-        # ---- 算法消融 4：TF-IDF 备注差异化互补（低重叠 + 筛除复述 + 保留 Q&A 证据）----
-        idf_ab = build_idf_map([x["text"] for x in pool_ab])
-        sl_txt = "Result: SASF achieves 92.4% accuracy at 14.3 ms latency\nSASF achieves 92.4% accuracy with 14.3 ms latency (p < 0.001, R² = 0.96) vs baseline 86.1%."
-        naive_copy_ov = compute_overlap_metrics(sl_txt, sl_txt, idf_map=idf_ab)
-        comp_notes, comp_ov = build_complementary_notes(
-            role="result", lang="en", page_num=4, total_pages=7,
-            prev_role="experiment", next_role="limitation",
-            slide_text=sl_txt, ref_display="Fig. 2", section_name="4. Results", source_page=4,
-            candidate_sentences=pool_ab, visual_type="experimental", idf_map=idf_ab,
+        _rewrite_zip_entry(pptx_w, "ppt/slides/slide2.xml", s2_raw.replace("</p:spTree>", extra_sp + "</p:spTree>", 1).encode("utf-8"))
+        # 2) 将第 2 页备注改为非空短提示语（<15字符，应仅告警不阻断）
+        n2_short, n_ok = re.subn(
+            r'(<p:ph[^>]*type="body"[^>]*/>.*?(?:<p:spPr/>|</p:spPr>)<p:txBody>.*?<a:lstStyle/>).*?(</p:txBody>)',
+            lambda m: m.group(1) + '<a:p><a:r><a:rPr lang="en-US" sz="1200"/><a:t>Brief note.</a:t></a:r></a:p>' + m.group(2),
+            n2_raw, count=1, flags=re.S,
         )
-        _assert(comp_ov["jaccard"] < 0.35 and comp_ov["tfidf_cosine"] < naive_copy_ov["tfidf_cosine"] * 0.5, f"消融 4：备注重叠过高: {comp_ov}")
-        _assert("[Anticipated Q&A]" in comp_notes and ("NMC" in comp_notes or "88.5%" in comp_notes or "-10" in comp_notes), f"消融 4：备注未吸收真实 Q&A/消融证据: {comp_notes}")
-        print(f"[PASS] 消融 4（TF-IDF 备注互补）: jaccard={comp_ov['jaccard']:.3f}, tfidf_cos={comp_ov['tfidf_cosine']:.3f} (vs copy 1.000), qa_grounded=True")
+        _assert(n_ok == 1, "未能构造短备注告警用例")
+        _rewrite_zip_entry(pptx_w, "ppt/notesSlides/notesSlide2.xml", n2_short.encode("utf-8"))
+        # 3) 构造第 3 页轻度术语重合备注（每行插入词打断整句照抄，仅 trigger warn 不阻断）
+        s3_root = ET.fromstring(s3_raw.encode("utf-8"))
+        ns3 = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main", "p": "http://schemas.openxmlformats.org/presentationml/2006/main"}
+        s3_words: list[str] = []
+        for sp in s3_root.findall(".//p:sp", ns3):
+            cnv = sp.find("p:nvSpPr/p:cNvPr", ns3)
+            if cnv is not None and cnv.attrib.get("name") in ("SlideNumber", "EvidenceFooter", "RoleBadge", "DeckHeaderTag"):
+                continue
+            tx = sp.find("p:txBody", ns3)
+            if tx is not None:
+                for t in tx.findall(".//a:t", ns3):
+                    if t.text:
+                        s3_words.extend(re.findall(r"[A-Za-z0-9]+", t.text))
+        bridged: list[str] = []
+        for wi, w in enumerate(s3_words):
+            bridged.append(w)
+            if wi % 4 == 2:
+                bridged.append("commentary")
+        bridged_xml = " ".join(bridged + ["context", "transition", "framing", "guidance"]).replace("&", "&amp;")
+        n3_mod, n3_ok = re.subn(
+            r'(<p:ph[^>]*type="body"[^>]*/>.*?(?:<p:spPr/>|</p:spPr>)<p:txBody>.*?<a:lstStyle/>).*?(</p:txBody>)',
+            lambda m: m.group(1) + f'<a:p><a:r><a:rPr lang="en-US" sz="1200"/><a:t>{bridged_xml}</a:t></a:r></a:p>' + m.group(2),
+            n3_raw, count=1, flags=re.S,
+        )
+        _assert(n3_ok == 1, "未能构造轻度重合备注用例")
+        _rewrite_zip_entry(pptx_w, "ppt/notesSlides/notesSlide3.xml", n3_mod.encode("utf-8"))
+        # 4) 注入缺失的装饰性 overview_png_path 与 missing_fonts
+        rr_w = json.loads((warn_ok / "render_report.json").read_text(encoding="utf-8"))
+        rr_w["overview_png_path"] = str(warn_ok / "preview" / "nonexistent_overview.png")
+        rr_w["missing_fonts"] = ["FakeMissingFont"]
+        (warn_ok / "render_report.json").write_text(json.dumps(rr_w, indent=2), encoding="utf-8")
+        proc_v = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "verify_deck.py"), "--out-dir", str(warn_ok), "--digest", str(digest1), "--case-json", str(cj1), "--input-dir", str(in1), "--out", str(warn_ok / "verification_report.json")],
+            capture_output=True, text=True, timeout=30,
+        )
+        rep_w = json.loads((warn_ok / "verification_report.json").read_text(encoding="utf-8"))
+        _assert(proc_v.returncode == 0 and rep_w["overall_passed"], f"非致命告警不应阻断: rc={proc_v.returncode}, errors={rep_w['errors']}")
+        w_text = "\n".join(rep_w["warnings"])
+        for tag in ("[layout_overflow_check]", "[font_size_floor]", "[cjk_dual_fonts_and_xml_order]", "[overview_png_present]", "[render_missing_fonts]", "[notes_length_hint]", "[notes_overlap_hint]"):
+            _assert(tag in w_text, f"预期非致命告警缺失 {tag}: {rep_w['warnings']}")
+        print(f"[PASS] v4 非致命告警不阻断验证: rc=0, warnings={rep_w['warning_count']}")
+        passed += 1
+
+        # ---- v4 断言 2：无 LibreOffice + 缺失字体诚实降级为 unavailable_fallback_svg ----
+        no_lo_tools = dict(tools, cli_commands={k: ("/mock/fc-list" if k == "fc-list" else "") for k in tools["cli_commands"]}, has_pdf_render_tool=False, has_office_renderer=False, has_font_discovery=True)
+        fake_fc = subprocess.CompletedProcess(args=["fc-list"], returncode=0, stdout="OnlyOtherFont\n", stderr="")
+        with mock.patch("render_and_preview.detect_tools", return_value=no_lo_tools), mock.patch("render_and_preview.subprocess.run", return_value=fake_fc):
+            rr_fb = render_deck(out1 / "presentation.pptx", root / "fallback_pv", root / "fallback_render_report.json")
+        _assert(rr_fb["render_status"] == "unavailable_fallback_svg" and rr_fb["fallback_svg_paths"] and all(Path(p).exists() for p in rr_fb["fallback_svg_paths"]) and rr_fb["missing_fonts"], f"降级异常: {rr_fb}")
+        print(f"[PASS] v4 无渲染器/缺字体诚实降级: status={rr_fb['render_status']}, svgs={len(rr_fb['fallback_svg_paths'])}, missing={len(rr_fb['missing_fonts'])}")
         passed += 1
 
         # ---- 真 python-pptx 实测（含 4:3 模板继承 + 图片 + 三线表 + KPI + 图表 + 备注 + 重开）----

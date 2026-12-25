@@ -102,103 +102,6 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-# 多字节 UTF-8 被误读为 Latin-1/cp1252 后常见的高置信前导碎片（用于安全触发单元格级乱码修复）
-CELL_MOJI_TRIGGERS = re.compile(
-    r"(?:Ã[\x80-\xbf]|Â[\x80-\xbfµ°±×÷]|â€[\x80-\xbf™œž˜–—‘’“”]|âˆ[\x80-\xbf’−]|â„[\x80-\xbf]|ï¼[\x80-\xbf]|ï»¿|"
-    r"[\xe4-\xe9][\x80-\xbf]{2}|[\xc3\xc2][\x80-\xbf]\s*[\x80-\xbf]|锟斤拷)"
-)
-# 常见双重乱码（UTF-8→Latin-1→UTF-8→Latin-1）特征：Ãƒ / Ã‚ / Ã¤ / Ã¦ 等
-DOUBLE_MOJI_TRIGGERS = re.compile(r"(?:Ãƒ|Ã‚|Ã¢|Ã¤|Ã¥|Ã¦|Ã§|Ã¨|Ã©|Ã¯|Âµ|Â°|Â±|â€)")
-CJK_OR_SCI_RE = re.compile(r"[\u4e00-\u9fffµμ°±×÷≤≥−–—⁻¹²³℃‰]")
-C1_CTRL_RE = re.compile(r"[\x80-\x9f]")
-
-
-def _moji_score(s: str) -> int:
-    return (
-        len(CELL_MOJI_TRIGGERS.findall(s)) * 5
-        + len(DOUBLE_MOJI_TRIGGERS.findall(s)) * 3
-        + len(C1_CTRL_RE.findall(s)) * 4
-        + s.count("\ufffd") * 10
-        + len(CONTROL_CHAR_RE.findall(s)) * 4
-    )
-
-
-def repair_cell_mojibake(raw: str, max_rounds: int = 2) -> tuple[str, list[str]]:
-    """单元格级乱码修复（cp1252/latin-1 -> utf-8/gb18030，最多 2 轮）。
-
-    严格护栏：
-    - 仅当存在明显多字节乱码特征时才尝试；合法拉丁文（如 José、café、naïve、Ångström、Müller）原样跳过。
-    - 采用 2 轮有界搜索并强优先自同步的 utf-8 链路（避免 gb18030 误将双重 UTF-8 乱码解成伪汉字）。
-    - 最终结果必须无新增替换符/控制字符、严格降低乱码分，且含有效中文/科研符号。
-    """
-    if not raw or not (CELL_MOJI_TRIGGERS.search(raw) or DOUBLE_MOJI_TRIGGERS.search(raw)):
-        return raw, []
-    orig_score = _moji_score(raw)
-    if orig_score == 0:
-        return raw, []
-    orig_ctrl = len(CONTROL_CHAR_RE.findall(raw))
-
-    # (current_str, steps, gb_penalty)
-    frontier: list[tuple[str, list[str], int]] = [(raw, [], 0)]
-    best: tuple[int, int, int, str, list[str]] | None = None  # (score, gb_penalty, rounds, cand, steps)
-    seen: set[str] = {raw}
-
-    for rnd in range(1, max_rounds + 1):
-        next_frontier: list[tuple[str, list[str], int]] = []
-        for cur, steps, gb_pen in frontier:
-            cur_score = _moji_score(cur)
-            for src_enc in ("cp1252", "latin-1"):
-                try:
-                    raw_bytes = cur.encode(src_enc, errors="strict")
-                except UnicodeEncodeError:
-                    continue
-                for dst_enc in ("utf-8", "gb18030"):
-                    try:
-                        cand = raw_bytes.decode(dst_enc, errors="strict")
-                    except UnicodeDecodeError:
-                        continue
-                    if cand in seen or "\ufffd" in cand:
-                        continue
-                    if len(CONTROL_CHAR_RE.findall(cand)) > orig_ctrl:
-                        continue
-                    cand_score = _moji_score(cand)
-                    if cand_score >= cur_score:
-                        continue
-                    new_steps = steps + [f"r{rnd}:{src_enc}->{dst_enc}"]
-                    new_gb = gb_pen + (10 if dst_enc == "gb18030" else 0)
-                    has_cjk_or_sci = bool(CJK_OR_SCI_RE.search(cand))
-                    # 防止把合法拉丁序列错改
-                    if cand_score == 0 and not has_cjk_or_sci:
-                        continue
-                    seen.add(cand)
-                    rank = (cand_score, new_gb, len(new_steps), cand, new_steps)
-                    if has_cjk_or_sci and (best is None or rank[:3] < best[:3]):
-                        best = rank
-                    if cand_score > 0 and rnd < max_rounds:
-                        next_frontier.append((cand, new_steps, new_gb))
-        frontier = next_frontier
-        if not frontier:
-            break
-
-    if best is None or best[0] >= orig_score:
-        return raw, []
-    return best[3], best[4]
-
-
-def extract_case_id(obj: dict[str, Any]) -> Any:
-    for k in ("case_id", "caseId", "id", "name"):
-        if obj.get(k) not in (None, ""):
-            return obj[k]
-    return None
-
-
-def extract_contract_obj(obj: dict[str, Any]) -> Any:
-    for k in ("output_contract", "required_outputs", "output_fields"):
-        if k in obj and obj[k] is not None:
-            return obj[k]
-    return None
-
-
 def count_mojibake_hits(text: str) -> int:
     sample = text[:20000]
     return sum(len(p.findall(sample)) for p in MOJIBAKE_PATTERNS)
@@ -269,7 +172,6 @@ def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
     elif utf16_hint:
         ordered_encodings = [utf16_hint] + [e for e in ordered_encodings if e != utf16_hint]
 
-    has_non_ascii = any(b >= 0x80 for b in raw[:20000])
     for enc in ordered_encodings:
         try:
             text = raw.decode(enc, errors="strict")
@@ -286,11 +188,6 @@ def decode_bytes_with_report(raw: bytes) -> dict[str, Any]:
             continue
         moji = count_mojibake_hits(text)
         repl = text.count("\ufffd")
-        # 严格有效的含非 ASCII 字节 UTF-8 文件极大概率确为 UTF-8（绝不能让 gb18030 把其中乱码单元格误解成伪汉字）
-        if enc in ("utf-8-sig", "utf-8") and bom is None and utf16_hint is None and has_non_ascii and repl == 0:
-            score = -100.0 + (0.0 if enc == "utf-8-sig" else 0.01)
-            candidates.append((score, enc, text, moji, repl))
-            continue
         pref_penalty = {
             "utf-8-sig": 0 if bom == "UTF-8-BOM" else 0.1,
             "utf-8": 0.05,
@@ -765,15 +662,13 @@ def inspect_json_file(path: Path) -> dict[str, Any]:
     }
     if isinstance(obj, dict):
         summary["top_keys"] = list(obj.keys())[:80]
-        cid = extract_case_id(obj)
-        if cid is not None:
-            summary["case_id"] = cid
-        oc = extract_contract_obj(obj)
-        if oc is not None:
-            summary["output_contract"] = oc
-        if any(k in obj for k in ("dictionary", "data_dictionary", "schema", "fields")):
+        if "case_id" in obj:
+            summary["case_id"] = obj["case_id"]
+        if "output_contract" in obj:
+            summary["output_contract"] = obj["output_contract"]
+        if "dictionary" in obj or "data_dictionary" in obj:
             summary["has_dictionary"] = True
-        if any(k in obj for k in ("workorder", "cleaning_workorder", "cleaning_rules", "instructions")):
+        if "workorder" in obj or "cleaning_workorder" in obj:
             summary["has_workorder"] = True
     elif isinstance(obj, list):
         summary["record_count"] = len(obj)
@@ -843,7 +738,7 @@ def inspect_directory(input_dir: Path, max_file_mb: float = 50.0) -> dict[str, A
     return {
         "schema_version": "research-data-cleaning/inspection/v1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "input_dir": input_dir.name,
+        "input_dir": str(input_dir),
         "python_version": sys.version.split()[0],
         "available_optional_packages": detect_available_tools(),
         "file_count": len(files_report),
@@ -852,25 +747,48 @@ def inspect_directory(input_dir: Path, max_file_mb: float = 50.0) -> dict[str, A
     }
 
 
+_CONTRACT_META_KEYS = frozenset({
+    "$schema", "$id", "$comment", "schema_version", "version", "type", "title",
+    "description", "additionalproperties", "notes", "note", "comment", "comments",
+    "instructions", "example", "examples", "format", "encoding", "filename",
+    "file", "path", "output_dir", "output_files", "result_file", "result_path",
+    "files", "required_files", "required_outputs", "artifacts", "deliverables",
+    "optional", "optional_fields", "rules", "constraints", "validation",
+    "grading", "rubric", "metadata", "status_values",
+})
+_CONTRACT_NESTED_SCHEMA_KEYS = (
+    "result_schema", "result_json", "output_schema", "json_schema",
+    "response_schema", "payload_schema", "schema", "contract",
+)
+
+
 def extract_contract_keys(oc: Any) -> list[str]:
     if isinstance(oc, list):
         return [k for k in oc if isinstance(k, str)]
     if isinstance(oc, dict):
-        if isinstance(oc.get("required"), list):
-            return [k for k in oc["required"] if isinstance(k, str)]
-        if isinstance(oc.get("required_fields"), list):
-            return [k for k in oc["required_fields"] if isinstance(k, str)]
+        for list_key in ("required", "required_fields", "required_keys", "top_level_keys", "keys"):
+            val = oc.get(list_key)
+            if isinstance(val, list):
+                return [k for k in val if isinstance(k, str)]
         if isinstance(oc.get("fields"), dict):
             return list(oc["fields"].keys())
         if isinstance(oc.get("fields"), list):
-            return [
-                k["name"] if isinstance(k, dict) and isinstance(k.get("name"), str) else k
-                for k in oc["fields"]
-                if isinstance(k, str) or (isinstance(k, dict) and isinstance(k.get("name"), str))
-            ]
+            out: list[str] = []
+            for k in oc["fields"]:
+                if isinstance(k, str):
+                    out.append(k)
+                elif isinstance(k, dict) and isinstance(k.get("name"), str) and k.get("required", True) is not False:
+                    out.append(k["name"])
+            return out
         if isinstance(oc.get("properties"), dict):
             return list(oc["properties"].keys())
-        return list(oc.keys())
+        for nested_key in _CONTRACT_NESTED_SCHEMA_KEYS:
+            nested = oc.get(nested_key)
+            if isinstance(nested, (dict, list)):
+                keys = extract_contract_keys(nested)
+                if keys:
+                    return keys
+        return [k for k in oc.keys() if isinstance(k, str) and k.lower() not in _CONTRACT_META_KEYS]
     return []
 
 

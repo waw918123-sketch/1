@@ -1,0 +1,16 @@
+{
+  "_notice": "合成示例，非正式测试案例（仅演示 result.json 契约字段，非正式评测输出）",
+  "case_id": "EXAMPLE-SYNTHETIC-PPT-001",
+  "status": "partial",
+  "summary": "合成示例：第 2 页压缩、第 3 页备注与表格更新，母版与未编辑页零变更。",
+  "output_contract_keys": ["editable_deck", "slide_evidence_map", "render_and_version_records"],
+  "editable_deck": "deck.pptx",
+  "slide_evidence_map": [{"slide_id": "257", "source_ref": "Section 4.1, Fig. 2", "citations": ["Fig. 2"]}],
+  "render_and_version_records": {"render_status": "unavailable_fallback_svg", "current_version": "v001", "untouched_verified": true},
+  "verification_passed": true,
+  "render_status": "unavailable_fallback_svg",
+  "sources": ["case.json", "task.md", "starting_deck.pptx", "ablation.csv"],
+  "uncertainty": ["合成示例缺 LibreOffice/pdftoppm，仅导出 SVG 线框预览。"],
+  "change_records": [{"version_id": "v001", "parent_version": "v000", "action": "edit", "target_slide_ids": ["257", "258"]}],
+  "artifacts": {"deck": "deck.pptx", "slide_diff_json": "slide_diff.json", "render_report": "render_report.json", "verification_report": "verification_report.json"}
+}

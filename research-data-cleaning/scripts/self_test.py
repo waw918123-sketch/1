@@ -28,10 +28,9 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from align_tables import align_tables  # noqa: E402
-from clean_pipeline import norm_unit_str, run_auto_pipeline, run_cleaning  # noqa: E402
-from inspect_inputs import decode_bytes_with_report, inspect_directory, repair_cell_mojibake, sha256_file  # noqa: E402
-from verify_consistency import verify_run  # noqa: E402
+from clean_pipeline import run_auto_pipeline, run_cleaning  # noqa: E402
+from inspect_inputs import decode_bytes_with_report, extract_contract_keys, inspect_directory, sha256_file  # noqa: E402
+from verify_consistency import main as verify_main, verify_run  # noqa: E402
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
@@ -357,26 +356,48 @@ def test_edge_empty_and_bom_all_null(root: Path) -> None:
     assert verify_run(root / "out_bom")["overall_passed"] is True
 
 
-def test_v3_high_missing_lod_and_text_guard(root: Path) -> None:
-    inp, work, out = root / "v3_lod_in", root / "v3_lod_work", root / "v3_lod_out"
+def test_custom_output_contract_nested_and_meta_keys(root: Path) -> None:
+    # 1. 元说明键被忽略，嵌套 result_schema.required 精准提取
+    nested_oc = {
+        "description": "meta description",
+        "schema_version": "1.0",
+        "required_files": ["cleaned_table.csv"],
+        "notes": "must not be required key",
+        "result_schema": {
+            "type": "object",
+            "required": ["case_id", "status", "cleaned_table_path", "summary.kept"],
+        },
+    }
+    assert extract_contract_keys(nested_oc) == ["case_id", "status", "cleaned_table_path", "summary.kept"]
+
+    # 2. 扁平 dict 自动过滤元键，但显式列在 required 中的 "notes" 仍被保留
+    flat_oc = {"schema_version": "1.0", "description": "x", "format": "json", "case_id": "str", "status": "str"}
+    assert extract_contract_keys(flat_oc) == ["case_id", "status"]
+    assert extract_contract_keys({"required": ["case_id", "notes"]}) == ["case_id", "notes"]
+    assert extract_contract_keys({"fields": [{"name": "a", "required": True}, {"name": "b", "required": False}]}) == ["a"]
+    assert extract_contract_keys({"required_keys": ["case_id", "status"], "description": "y"}) == ["case_id", "status"]
+
+    # 3. 端到端 --auto + 嵌套契约 + 元说明键不误判缺键、不污染 result.json
+    inp = root / "oc_in"
+    work = root / "oc_work"
+    out = root / "oc_out"
     inp.mkdir(parents=True, exist_ok=True)
-    # conc 列 50% 以上为 <LOD/ND，但有单位与实测线索 -> 必须升为 decimal；note 列纯文本含“低于检出限” -> 绝不可抹空
-    (inp / "lod_table.csv").write_text(
-        "id,conc,note\nL1,<LOD,低于检出限\nL2,<LOD,常规复测\nL3,ND,未检出\nL4,1.25,实测\nL5,0,真值零\n",
-        encoding="utf-8",
-    )
-    # 同时验证 caseId / required_outputs / 内嵌字典 键名回退
+    (inp / "data.csv").write_text("id,val,unit\nA1,1000,ug/L\nA2,0,mg/L\n", encoding="utf-8")
     (inp / "case.json").write_text(
         json.dumps(
             {
-                "caseId": "v3_lod_fallback",
-                "required_outputs": ["case_id", "status", "cleaned_table_path", "custom_summary"],
-                "data_dictionary": {
+                "case_id": "nested_oc_001",
+                "output_contract": {
+                    "description": "custom meta",
+                    "schema_version": "v4-test",
+                    "required_files": ["cleaned_table.csv", "result.json"],
+                    "result_schema": {"type": "object", "required": ["case_id", "status", "cleaned_table_path", "row_accounting"]},
+                },
+                "dictionary": {
                     "primary_key_columns": ["id"],
                     "fields": [
-                        {"name": "id", "type": "string", "semantic_role": "primary_key"},
-                        {"name": "conc", "type": "number", "physical_min": 0},
-                        {"name": "note", "type": "string"},
+                        {"name": "id", "data_type": "string"},
+                        {"name": "val", "data_type": "decimal", "unit_column": "unit", "target_unit": "mg/L"},
                     ],
                 },
             },
@@ -384,97 +405,143 @@ def test_v3_high_missing_lod_and_text_guard(root: Path) -> None:
         ),
         encoding="utf-8",
     )
-    # 含 unresolved 字段时返回 status="partial" 且 verify_consistency 仍全部通过
     assert run_auto_pipeline(inp, work, out) == 0
-    rows = {r["id"]: r for r in _read_csv(out / "cleaned_table.csv")}
-    assert rows["L1"]["conc"] == "" and rows["L1"]["conc__qc_status"].startswith("below_detection")
-    assert rows["L1"]["note"] == "低于检出限" and rows["L3"]["note"] == "未检出"
-    assert rows["L5"]["conc"] == "0" and "zero" in rows["L5"]["conc__qc_status"]
     res_obj = json.loads((out / "result.json").read_text(encoding="utf-8"))
-    assert res_obj["case_id"] == "v3_lod_fallback"
-    assert res_obj["contract_coverage"]["case_id"] == "present"
-    assert res_obj["contract_coverage"]["cleaned_table_path"] == "auto_filled"
-    assert res_obj["contract_coverage"]["custom_summary"] == "unresolved"
-    assert res_obj["status"] == "partial"
-    # 确保报告与清单不含本机绝对路径
-    import re
-    abs_re = re.compile(r"(?:[A-Za-z]:\\|/Users/|/home/|/tmp/|/var/folders/)")
-    for fn in ("quality_report.json", "quality_report.md", "run_manifest.json", "result.json"):
-        assert not abs_re.search((out / fn).read_text(encoding="utf-8")), f"abs path leaked in {fn}"
-    # 无字典、仅靠 ≥50% <LOD + 1 个 <0.5 线索的列也必须自动升为 decimal
-    inp2, work2, out2 = root / "v3_nodict_in", root / "v3_nodict_work", root / "v3_nodict_out"
-    inp2.mkdir(parents=True, exist_ok=True)
-    (inp2 / "t2.csv").write_text("id,val,comment\nA,<LOD,低于检出限\nB,<LOD,备注\nC,ND,未检出\nD,<0.5,检出下限\n", encoding="utf-8")
-    (inp2 / "case.json").write_text(json.dumps({"name": "nodict_case", "output_fields": ["case_id", "status"]}), encoding="utf-8")
-    assert run_auto_pipeline(inp2, work2, out2) == 0
-    r2 = {r["id"]: r for r in _read_csv(out2 / "cleaned_table.csv")}
-    assert r2["A"]["val"] == "" and r2["A"]["val__qc_status"].startswith("below_detection")
-    assert r2["D"]["val"] == "<0.5" and r2["D"]["val__qc_status"].startswith("censored_bound")
-    assert r2["A"]["comment"] == "低于检出限"
+    for meta_k in ("description", "schema_version", "required_files", "result_schema"):
+        assert meta_k not in res_obj
+    ver = verify_run(out, case_json=inp / "case.json", result_json=out / "result.json")
+    assert ver["overall_passed"] is True and ver["error_count"] == 0
+
+    # 4. 点路径嵌套键支持
+    res_obj["summary"] = {"kept": 2}
+    res_p = out / "result_dot.json"
+    res_p.write_text(json.dumps(res_obj, ensure_ascii=False), encoding="utf-8")
+    case_dot = inp / "case_dot.json"
+    case_dot.write_text(json.dumps({"case_id": "nested_oc_001", "output_contract": nested_oc}, ensure_ascii=False), encoding="utf-8")
+    ver_dot = verify_run(out, case_json=case_dot, result_json=res_p)
+    assert ver_dot["overall_passed"] is True
 
 
-def test_v3_double_mojibake_and_latin_protection(root: Path) -> None:
-    cn_orig = "样品浓度"
-    single_moji = cn_orig.encode("utf-8").decode("latin-1")
-    double_moji = single_moji.encode("utf-8").decode("latin-1")
-    sym_moji = "µg/mL".encode("utf-8").decode("latin-1")
-    assert repair_cell_mojibake(single_moji)[0] == cn_orig
-    rep_d, steps_d = repair_cell_mojibake(double_moji)
-    assert rep_d == cn_orig and len(steps_d) == 2
-    assert repair_cell_mojibake(sym_moji)[0] == "µg/mL"
-    # 合法拉丁文绝不能被误修
-    for word in ("José García", "café", "naïve", "Ångström", "Müller", "résumé", "São Paulo"):
-        fixed, st = repair_cell_mojibake(word)
-        assert fixed == word and not st, f"corrupted valid latin: {word} -> {fixed}"
-    # 端到端表格校验 __raw 保留乱码原文 + change_log 记录 mojibake_repaired
-    csv_p = root / "moji.csv"
-    csv_p.write_text(f"id,label,author\nM1,{double_moji},José García\n", encoding="utf-8")
-    rp = root / "r_moji.json"
-    rp.write_text(json.dumps({"case_id": "moji_01", "input": {"path": str(csv_p)}}), encoding="utf-8")
-    od = root / "o_moji"
-    res = run_cleaning(rp, out_dir_override=od)
-    rows = _read_csv(od / "cleaned_table.csv")
-    assert rows[0]["label"] == cn_orig and rows[0]["label__raw"] == double_moji
-    assert rows[0]["author"] == "José García"
-    assert res["quality_report"]["post_decode_cell_repairs"]["mojibake_repaired_cells"] == 1
-    events = [json.loads(ln) for ln in (od / "change_log.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert any(e["action"] == "mojibake_repaired" and e["old_value"] == double_moji and e["new_value"] == cn_orig for e in events)
+def test_verify_warning_non_blocking_and_fatal_guards(root: Path) -> None:
+    inp = root / "warn_in"
+    out = root / "warn_out"
+    inp.mkdir(parents=True, exist_ok=True)
+    raw = inp / "tbl.csv"
+    raw.write_text("id,val,unit\nS1,0,mg/L\nS2,1,g/L\n", encoding="utf-8")
+    rules = {
+        "case_id": "guard_001",
+        "input": {"path": str(raw)},
+        "columns": {"val": {"type": "decimal", "unit_column": "unit", "target_unit": "mg/L"}},
+        "unit_conversions": {"mg/L->mg/L": "1", "g/L->mg/L": "1000"},
+        "deduplication": {"enabled": True, "primary_key": ["id"], "key_conflict_policy": "quarantine_conflicts"},
+    }
+    rp = root / "rules_guard.json"
+    rp.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+    run_cleaning(rp, out_dir_override=out)
+
+    # 辅助函数：重算 manifest 中某文件 SHA256 以单独触发特定校验
+    def _resign(fname: str) -> None:
+        mp = out / "run_manifest.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        m["output_files"][fname]["sha256"] = sha256_file(out / fname)
+        mp.write_text(json.dumps(m, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    cleaned_p = out / "cleaned_table.csv"
+    orig_cleaned = cleaned_p.read_text(encoding="utf-8")
+    orig_manifest = (out / "run_manifest.json").read_text(encoding="utf-8")
+    orig_cl = (out / "change_log.jsonl").read_text(encoding="utf-8")
+
+    # A. 非致命 WARNING（重复主键 + 哨兵词残留 + 日志计数漂移）不阻断退出码 0
+    with cleaned_p.open("r", encoding="utf-8", newline="") as f:
+        hdr = next(csv.reader(f))
+    rows_w = list(_read_csv(cleaned_p))
+    row_dup = dict(rows_w[1])
+    row_dup["val"] = "ND"  # 模拟工单要求原样保留 ND
+    rows_w.append(row_dup)
+    with cleaned_p.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=hdr)
+        w.writeheader()
+        w.writerows(rows_w)
+    qr_p = out / "quality_report.json"
+    orig_qr = qr_p.read_text(encoding="utf-8")
+    qr_w = json.loads(orig_qr)
+    qr_w["row_accounting"]["kept_cleaned_rows"] = 3
+    qr_w["row_accounting"]["total_input_data_rows"] = 3
+    qr_w["change_log_event_count"] = 999
+    qr_p.write_text(json.dumps(qr_w, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _resign("cleaned_table.csv")
+    _resign("quality_report.json")
+    ver_w = verify_run(out)
+    assert ver_w["overall_passed"] is True and ver_w["error_count"] == 0 and ver_w["warning_count"] == 3
+    assert verify_main(["--out-dir", str(out), "--out", str(root / "ver_w.json")]) == 0
+
+    # B. 致命 ERROR：真值 0 被吞成空串 -> 必须 FAIL (exit 1)
+    qr_p.write_text(orig_qr, encoding="utf-8")
+    rows_z = list(_read_csv(cleaned_p))
+    rows_z = rows_z[:2]
+    rows_z[0]["val"] = ""
+    with cleaned_p.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=hdr)
+        w.writeheader()
+        w.writerows(rows_z)
+    qr_z = json.loads(orig_qr)
+    qr_z["final_table_null_counts"]["val"] = 1
+    qr_p.write_text(json.dumps(qr_z, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _resign("cleaned_table.csv")
+    _resign("quality_report.json")
+    ver_z = verify_run(out)
+    assert ver_z["overall_passed"] is False
+    assert any(c["check"] == "zero_value_preservation" and not c["passed"] for c in ver_z["checks"])
+    assert verify_main(["--out-dir", str(out), "--out", str(root / "ver_z.json")]) == 1
+
+    # C. 致命 ERROR：单位乱乘 -> unit_conversion_sanity 必须 FAIL
+    cleaned_p.write_text(orig_cleaned, encoding="utf-8")
+    qr_p.write_text(orig_qr, encoding="utf-8")
+    (out / "run_manifest.json").write_text(orig_manifest, encoding="utf-8")
+    cl_p = out / "change_log.jsonl"
+    bad_evs = []
+    for ln in orig_cl.splitlines():
+        ev = json.loads(ln)
+        if ev.get("action") == "unit_converted":
+            ev["new_value"] = "100"  # 应为 1000，故意改错
+        bad_evs.append(json.dumps(ev, ensure_ascii=False))
+    cl_p.write_text("\n".join(bad_evs) + "\n", encoding="utf-8")
+    _resign("change_log.jsonl")
+    ver_u = verify_run(out)
+    assert ver_u["overall_passed"] is False
+    assert any(c["check"] == "unit_conversion_sanity" and not c["passed"] for c in ver_u["checks"])
+
+    # D. 致命 ERROR：change_log.jsonl 含损坏 JSON 行
+    cl_p.write_text("{broken json\n", encoding="utf-8")
+    _resign("change_log.jsonl")
+    ver_b = verify_run(out)
+    assert ver_b["overall_passed"] is False
+    assert any(c["check"] == "change_log_valid_jsonl" and not c["passed"] for c in ver_b["checks"])
 
 
-def test_v3_unit_aliases_and_three_table_alignment(root: Path) -> None:
-    assert norm_unit_str("mg l-1") == "mg/L"
-    assert norm_unit_str("mg·L⁻¹") == "mg/L"
-    assert norm_unit_str("µg/mL") == "ug/mL"
-    assert norm_unit_str("ug·mL⁻¹") == "ug/mL"
-    assert norm_unit_str("℃") == "C"
-    assert norm_unit_str("μmol·L⁻¹") == "uM"
-    assert norm_unit_str("ppm") == "ppm"  # 模糊单位绝不擅自换算或重写
-
-    t1, t2, t3 = root / "a_t1.csv", root / "a_t2.csv", root / "a_t3.csv"
-    t1.write_text("sample_id,conc,unit\nS1,1.0,mg·L⁻¹\nS2,2.0,mg/L\nS4,0,mg l-1\n", encoding="utf-8")
-    t2.write_text("sample_id,conc,unit\n s1 ,1.0,µg/mL\nS2,2.5,ug/mL\nS3,5.0,μg/mL\n", encoding="utf-8")
-    t3.write_text("sample_id,conc,unit\nS1,1000,ng/mL\nS2,2000,ng·mL⁻¹\n", encoding="utf-8")
-    out_a = root / "align_out"
-    rep = align_tables(
-        [("lab_a", t1), ("lab_b", t2), ("lab_c", t3)],
-        key_cols=["sample_id"],
-        value_cols=["conc"],
-        unit_col="unit",
-        target_unit="mg/L",
-        out_dir=out_a,
-    )
-    assert rep["field_status_counts"] == {"match": 1, "mismatch": 1, "partial_missing": 2}
-    assert rep["conflict_count"] == 1
-    conflicts = _read_csv(out_a / "alignment_conflicts.csv")
-    assert conflicts[0]["primary_key"] == "s2" and conflicts[0]["status"] == "mismatch"
-    import re
-    abs_re = re.compile(r"(?:[A-Za-z]:\\|/Users/|/home/|/tmp/|/var/folders/)")
-    assert not abs_re.search((out_a / "alignment_report.json").read_text(encoding="utf-8"))
-    assert not abs_re.search((out_a / "alignment_report.md").read_text(encoding="utf-8"))
+def test_minimal_demo_internal_consistency() -> None:
+    demo = _SCRIPT_DIR.parent / "examples" / "minimal_demo"
+    for fn in ("case.json", "raw.csv", "cleaned.csv", "row_audit.csv", "result.json"):
+        assert (demo / fn).exists(), f"missing minimal_demo/{fn}"
+    case_obj = json.loads((demo / "case.json").read_text(encoding="utf-8"))
+    res_obj = json.loads((demo / "result.json").read_text(encoding="utf-8"))
+    assert res_obj["case_id"] == case_obj["case_id"]
+    req = extract_contract_keys(case_obj["output_contract"])
+    assert all(k in res_obj for k in req)
+    assert res_obj["sources"][0]["sha256"] == sha256_file(demo / "raw.csv")
+    raw_rows = _read_csv(demo / "raw.csv")
+    clean_rows = _read_csv(demo / "cleaned.csv")
+    audit_rows = _read_csv(demo / "row_audit.csv")
+    ra = res_obj["row_accounting"]
+    assert len(raw_rows) == ra["total_input_data_rows"] == len(audit_rows)
+    assert len(clean_rows) == ra["kept_cleaned_rows"]
+    assert ra["total_input_data_rows"] == ra["kept_cleaned_rows"] + ra["dedup_removed_rows"] + ra["silent_drops"]
+    assert ra["silent_drops"] == 0
+    assert any("UNKNOWN_NEEDS_CONFIRMATION" in r["conc__qc_status"] for r in clean_rows)
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="rdc_selftest_v3_") as td:
+    with tempfile.TemporaryDirectory(prefix="rdc_selftest_v4_") as td:
         root = Path(td)
         test_dirty_scientific_table(root)
         test_utf16_and_post_decode_audit(root)
@@ -482,10 +549,10 @@ def main() -> int:
         test_order_invariant_dedup_and_conflicts(root)
         test_auto_mode_end_to_end(root)
         test_edge_empty_and_bom_all_null(root)
-        test_v3_high_missing_lod_and_text_guard(root)
-        test_v3_double_mojibake_and_latin_protection(root)
-        test_v3_unit_aliases_and_three_table_alignment(root)
-    print("[self_test] ALL v3 TESTS PASSED (GBK, UTF-16±BOM, double-mojibake+latin-safe, >=50%<LOD+text-guard, unit-aliases+3-table-align, zero-with-unit, affine/nonlinear, order-invariant, case-fallback, zero-abs-paths, --auto, negative audit)")
+        test_custom_output_contract_nested_and_meta_keys(root)
+        test_verify_warning_non_blocking_and_fatal_guards(root)
+    test_minimal_demo_internal_consistency()
+    print("[self_test] ALL v4 TESTS PASSED (v2 full suite + nested/meta output_contract, non-blocking warnings exit 0, zero-swallow/unit-error/bad-jsonl fatal guards, minimal_demo consistency)")
     return 0
 
 

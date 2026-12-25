@@ -29,7 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from deck_diff import build_diff, render_changelog_md, render_diff_md
 from deck_edit import _load_or_init_manifest, apply_edits, rollback_version
-from deck_generate import generate_deck, select_chart_type
+from deck_generate import generate_deck
 from deck_io import (
     atomic_write_json,
     atomic_write_text,
@@ -226,22 +226,18 @@ def _build_auto_outline(input_dir: Path, manifest: dict[str, Any], out_outline: 
                         except Exception:
                             continue
                     if num_cols:
-                        sel_cols = num_cols[:2]
-                        cats = [str(r[cat_col]) for r in rows]
-                        ser_vals = [{"name": c, "values": [float(r[c]) for r in rows]} for c in sel_cols]
-                        sel = select_chart_type(cats, ser_vals, cat_col_name=cat_col, requested_kind="auto", title_hint=Path(data_rel).stem)
                         chart_spec = {
                             "chart_id": f"auto_data_{d_idx}",
                             "chart_policy": "redraw_from_data",
-                            "kind": sel["kind"],
+                            "kind": "bar",
                             "title": f"{Path(data_rel).stem}",
                             "source_data": str(dp.resolve()),
                             "category_col": cat_col,
-                            "value_cols": sel_cols,
+                            "value_cols": num_cols[:2],
                             "source_ref": data_rel,
-                            "caption": f"数据表 {data_rel} 自动绑定（图型：{sel['kind']}；类别列：{cat_col}；数值列：{', '.join(sel_cols)}）。",
+                            "caption": f"数据表 {data_rel} 自动绑定（类别列：{cat_col}；数值列：{', '.join(num_cols[:2])}）。",
                         }
-                        bullets.append(f"样本行数：{len(rows)}；数值列：{', '.join(sel_cols)}；自动选型：{sel['kind']}。")
+                        bullets.append(f"样本行数：{len(rows)}；数值列：{', '.join(num_cols[:2])}。")
             except Exception as exc:
                 bullets.append(f"CSV 解析异常：{exc}")
         elif dp.suffix.lower() == ".json":
@@ -323,7 +319,8 @@ def _ensure_result_json(
         if case_json_path and case_json_path.exists():
             case_data = safe_read_json(case_json_path)
             doc.setdefault("case_id", str(case_data.get("case_id") or case_data.get("id") or "unknown"))
-            for k in extract_contract_keys(case_data):
+            oc_keys, _ = extract_contract_keys(case_data.get("output_contract"))
+            for k in oc_keys:
                 doc.setdefault(k, None)
         for req_k in ("sources", "uncertainty", "change_records", "artifacts", "status"):
             if req_k not in doc:

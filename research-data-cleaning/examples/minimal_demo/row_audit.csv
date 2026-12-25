@@ -1,0 +1,8 @@
+source_line_1based,sample_id,disposition,reason,changed_fields,uncertainty_flag
+2,S-01,kept,unit_identity_standardized(μg/mL->mg/L),unit,
+3,s-01,dedup_removed,pk_normalized_duplicate_of_line_2,__row__,
+4,S-02,kept,true_zero_with_unit_preserved,conc;unit,
+5,S-03,kept,not_detected_no_impute,conc,not_detected:ND
+6,S-04,kept,sentinel_numeric_no_impute;ph_above_physical_max_14,conc,qc_out_of_range:ph=15.2
+7,S-05,kept,censored_bound_preserved_verbatim,,censored_bound:<0.5
+8,S-06,kept,unknown_unit_no_blind_conversion,,UNKNOWN_NEEDS_CONFIRMATION:ppm->mg/L

@@ -1,6 +1,7 @@
 # 最小调用示例（仅为接口演示，非正式测试案例）
 
 > 本目录全部输入与示意输出均用于说明 Skill 的调用方式与输出结构，不代表正式评测案例或答案。
+> 若需查看完整一致的 5 文件高分交付物示意（含 `case.json`、`raw.csv`、`cleaned.csv`、`row_audit.csv`、`result.json` 与 `UNKNOWN_NEEDS_CONFIRMATION`），请直接参阅 `examples/minimal_demo/`（**合成示例，非正式测试案例**）。
 
 ## 1. 调用命令
 

@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""论文转学术 PPT 公共基础与核心算法模块（纯 Python 3 标准库）。
+"""论文转学术 PPT 公共基础工具模块（纯 Python 3 标准库）。
 
-提供：
-1. 工具链探测、跨平台 CJK/Latin 字体探测、多编码读取、SHA-256 指纹与 result.json 契约；
-2. 图表编号、定量数值/单位正则提取、中英文保护切句与 Markdown 管道表解析；
-3. 轻量 NLP 与优化算法：学术分词、BM25、TextRank、TF-IDF 余弦、精确最大权二分匹配、
-   Knuth-Plass 简化平方惩罚 DP 断行（含不可拆科研原子保护）、二分字号求解与 DP 均匀分页。
+提供工具链探测、多编码安全读取、SHA-256 指纹、result.json 契约初始化、
+图表编号与数值/单位正则提取、文本重叠度计算及图像尺寸解析能力。
 """
 
 from __future__ import annotations
@@ -13,13 +10,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import re
 import shutil
 import struct
 import subprocess
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +31,7 @@ CJK_FONT_PRIORITY: tuple[str, ...] = (
     "Microsoft YaHei",
     "PingFang SC",
     "SimHei",
+    # 兜底近亲字体（仅在主优先级均缺失时使用）
     "Noto Sans SC",
     "WenQuanYi Micro Hei",
     "Hiragino Sans GB",
@@ -50,6 +46,7 @@ LATIN_FONT_PRIORITY: tuple[str, ...] = (
     "Arial",
 )
 
+# 常见字体文件名到字体族名映射（无 fc-list 时扫描系统字体目录）
 _FONT_FILE_HINTS: tuple[tuple[str, str], ...] = (
     ("notosanscjksc", "Noto Sans CJK SC"),
     ("notosanscjk-regular", "Noto Sans CJK SC"),
@@ -95,16 +92,17 @@ QUANT_NUMBER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 图表与公式编号正则（仅匹配同行水平空白，绝不跨行误拼上一行尾词与下一行数字）
+# 图表与公式编号正则（支持中英文常见写法与子图号如 Fig. 1a）
 REF_ID_RE = re.compile(
     r"(?:"
-    r"(?P<en_kind>Figures?|Figs?|Tables?|Tbls?|Equations?|Eqs?|Algorithms?|Alg)\.?[ \t]*\(?(?P<en_num>[IVX]+|\d+[a-zA-Z]?)\)?"
+    r"(?P<en_kind>Figures?|Figs?|Tables?|Tbls?|Equations?|Eqs?|Algorithms?|Alg)\s*\.?\s*\(?(?P<en_num>[IVX]+|\d+[a-zA-Z]?)\)?"
     r"|"
-    r"(?P<zh_kind>附图|附表|图|表|公式|算法)[ \t]*\(?(?P<zh_num>\d+[a-zA-Z]?)\)?"
+    r"(?P<zh_kind>附图|附表|图|表|公式|算法)\s*\(?(?P<zh_num>\d+[a-zA-Z]?)\)?"
     r")",
     re.IGNORECASE,
 )
 
+# 示意图与实验图判定词
 SCHEMATIC_KEYWORDS = (
     "overview", "architecture", "pipeline", "framework", "workflow",
     "schematic", "diagram", "illustration", "concept", "block diagram",
@@ -120,6 +118,7 @@ EXPERIMENTAL_KEYWORDS = (
     "实验", "结果", "对比", "消融", "误差", "曲线", "准确率", "性能", "回归", "实测", "显著性",
 )
 
+# 常见节名映射（归类到标准叙事角色）
 SECTION_ROLE_KEYWORDS = {
     "abstract": ("abstract", "summary", "摘要", "概述"),
     "problem": (
@@ -156,39 +155,6 @@ SECTION_ROLE_KEYWORDS = {
     "references": ("reference", "acknowledg", "appendix", "参考文献", "致谢", "附录"),
 }
 
-_STOP_EN = frozenset({
-    "the", "and", "for", "that", "with", "this", "from", "are", "was", "were",
-    "has", "have", "had", "not", "but", "our", "their", "they", "them", "its",
-    "can", "may", "will", "would", "could", "also", "into", "over", "under",
-    "than", "then", "when", "where", "which", "while", "both", "each", "more",
-    "most", "such", "some", "only", "very", "used", "using", "based", "been",
-    "being", "between", "through", "across", "during", "after", "before",
-    "about", "against", "without", "within", "these", "those", "there", "here",
-    "all", "any", "one", "two", "three", "show", "shows", "shown", "fig", "table",
-})
-_STOP_ZH_CHARS = frozenset("的了在是和与为等对将及中上下也并通过本文我们提出方法进行使用可以")
-
-# 不可拆原子正则（用于 DP 断行保护：图表编号 / 比较式 / 数值+误差+单位）
-_WRAP_ATOMIC_RE = re.compile(
-    rf"(?:"
-    rf"(?:Figures?|Figs?|Tables?|Tbls?|Equations?|Eqs?|Algorithms?|Alg)\s*\.?\s*\(?(?:[IVX]+|\d+[a-zA-Z]?)\)?|"
-    rf"(?:附图|附表|图|表|公式|算法)\s*\(?\d+[a-zA-Z]?\)?|"
-    rf"p\s*[<>≤≥=]\s*0?\.\d+(?:e[-+]?\d+)?|"
-    rf"R[²2]\s*=\s*\d+(?:\.\d+)?|"
-    rf"n\s*=\s*\d+(?:,\d{{3}})*|"
-    rf"[-+−]?\d+(?:,\d{{3}})*(?:\.\d+)?\s*(?:±|\+/-)\s*\d+(?:\.\d+)?\s*(?:{UNIT_PATTERN})?|"
-    rf"[-+−]?\d+(?:,\d{{3}})*(?:\.\d+)?\s*(?:{UNIT_PATTERN})(?![A-Za-z0-9_])|"
-    rf"[A-Za-z][A-Za-z0-9_\-\.]*[A-Za-z0-9]|"
-    rf"[\u4e00-\u9fff]|"
-    rf"\S"
-    rf")",
-    re.IGNORECASE,
-)
-_NO_LINE_START = frozenset("，。；：、！？）》】」』”’%‰,.!?;:)]}")
-_NO_LINE_END = frozenset("（《【「『“‘([{#")
-_NARROW_LATIN = frozenset("iljtfr.,:;!'|()[]{}")
-_WIDE_LATIN = frozenset("mwMWQGDO@%")
-
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -202,12 +168,19 @@ def _list_installed_fonts_via_fc() -> set[str]:
         proc = subprocess.run([fc_list, ":", "family"], capture_output=True, text=True, timeout=15)
         if proc.returncode != 0:
             return set()
-        return {fam.strip() for ln in proc.stdout.splitlines() for fam in ln.split(",") if fam.strip()}
+        found: set[str] = set()
+        for ln in proc.stdout.splitlines():
+            for fam in ln.split(","):
+                f = fam.strip()
+                if f:
+                    found.add(f)
+        return found
     except Exception:
         return set()
 
 
 def _list_installed_fonts_via_dirs() -> set[str]:
+    """在无 fc-list 时通过系统常见字体目录快速扫描可用字体族名。"""
     candidate_dirs: list[Path] = []
     windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
     if windir:
@@ -225,14 +198,15 @@ def _list_installed_fonts_via_dirs() -> set[str]:
         if not d.exists() or not d.is_dir():
             continue
         try:
-            for _root_dir, _dirs, files in os.walk(d):
+            for root_dir, _dirs, files in os.walk(d):
                 for fn in files:
                     low = fn.lower()
                     if not low.endswith((".ttf", ".ttc", ".otf")):
                         continue
                     compact = re.sub(r"[\s_\-]+", "", low)
                     for hint, fam in _FONT_FILE_HINTS:
-                        if re.sub(r"[\s_\-]+", "", hint) in compact:
+                        h_comp = re.sub(r"[\s_\-]+", "", hint)
+                        if h_comp in compact:
                             found.add(fam)
         except OSError:
             continue
@@ -246,12 +220,26 @@ def detect_cjk_and_latin_fonts(force_refresh: bool = False) -> dict[str, Any]:
         return dict(_FONT_DETECT_CACHE)
 
     fc_fonts = _list_installed_fonts_via_fc()
-    dir_fonts = set() if fc_fonts else _list_installed_fonts_via_dirs()
-    source = "fc-list" if fc_fonts else ("font_dirs" if dir_fonts else "default")
+    dir_fonts: set[str] = set()
+    source = "default"
+    if fc_fonts:
+        source = "fc-list"
+    else:
+        dir_fonts = _list_installed_fonts_via_dirs()
+        if dir_fonts:
+            source = "font_dirs"
 
-    lower_map = {f.lower(): f for f in (fc_fonts | dir_fonts)}
-    ea_hits = [c for c in CJK_FONT_PRIORITY if c.lower() in lower_map]
-    latin_hits = [c for c in LATIN_FONT_PRIORITY if c.lower() in lower_map]
+    all_fonts = fc_fonts | dir_fonts
+    lower_map = {f.lower(): f for f in all_fonts}
+
+    ea_hits: list[str] = []
+    for cand in CJK_FONT_PRIORITY:
+        if cand.lower() in lower_map:
+            ea_hits.append(cand)
+    latin_hits: list[str] = []
+    for cand in LATIN_FONT_PRIORITY:
+        if cand.lower() in lower_map:
+            latin_hits.append(cand)
 
     ea_font = ea_hits[0] if ea_hits else DEFAULT_EA_FONT
     latin_font = latin_hits[0] if latin_hits else DEFAULT_LATIN_FONT
@@ -271,54 +259,30 @@ def detect_cjk_and_latin_fonts(force_refresh: bool = False) -> dict[str, Any]:
 
 
 def normalize_pdf_text(text: str) -> str:
-    """清理 PDF 提取文本中的空字节、常见连字、软连字符与英文跨行断词。"""
+    """清理 PDF 提取文本中的空字节、常见连字、软连字符与异常换行。"""
     if not text:
         return ""
     s = text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").replace("\u00ad", "")
-    for bad, good in (("\ufb00", "ff"), ("\ufb01", "fi"), ("\ufb02", "fl"), ("\ufb03", "ffi"), ("\ufb04", "ffl"), ("\u00a0", " ")):
+    lig_map = {
+        "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl",
+        "\ufb03": "ffi", "\ufb04": "ffl", "\u00a0": " ",
+    }
+    for bad, good in lig_map.items():
         if bad in s:
             s = s.replace(bad, good)
-    return re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", s)
-
-
-def split_sentences_academic(text: str) -> list[str]:
-    """中英文学术兼容切句：保护小数点、Fig. 1、Eq. (2)、et al.、e.g.、i.e.、vs. 等不误切。"""
-    if not text:
-        return []
-    s = text.replace("\r\n", "\n").replace("\r", "\n")
-    # 先保护多词缩写，再保护单词缩写与小数点
-    s = re.sub(r"\bet\s+al\.\s*", "et al<DOT> ", s, flags=re.I)
-    s = re.sub(r"\b(e\.g|i\.e|cf|resp)\.\s*", lambda m: m.group(0).replace(".", "<DOT>"), s, flags=re.I)
-    s = re.sub(
-        r"\b(Fig|Figs|Eq|Eqs|Tab|Tabs|Table|Tbl|Ref|Refs|Sec|Alg|vs|approx|Dr|Prof|Mr|Mrs|Ms|No|Vol|pp)\.\s*",
-        r"\1<DOT> ", s, flags=re.I,
-    )
-    # 保护单字母人名缩写（如 "J. Smith"）及小数点（"92.4%", "v2.0"）
-    s = re.sub(r"\b([A-Z])\.\s+(?=[A-Z][a-z])", r"\1<DOT> ", s)
-    s = re.sub(r"(\d)\.(\d)", r"\1<DEC>\2", s)
-    # 英文句末切分：句点/问号/感叹号/分号后接空白+大写/数字/引号/中文；中文句末符直接切
-    raw_parts = re.split(r"(?<=[。！？；!?])\s*|(?<=[\.;])\s+(?=[A-Z0-9\u4e00-\u9fff\"'“(（])|\n+", s)
-    sents: list[str] = []
-    for p in raw_parts:
-        clean = p.replace("<DOT>", ".").replace("<DEC>", ".")
-        clean = re.sub(r"\s+", " ", clean).strip()
-        if not clean:
-            continue
-        # 极短碎片合并到前句（如单独的 "et al." 或编号前缀）
-        if len(clean) < 8 and sents and not clean.startswith(("#", "|")):
-            sents[-1] = sents[-1] + " " + clean
-        elif len(clean) >= 8:
-            sents.append(clean)
-    return sents
+    # 合并明显被硬断行的英文单词（如 "accur-\nacy" -> "accuracy"）
+    s = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", s)
+    return s
 
 
 def parse_markdown_tables(text: str, source_file: str = "", page: int = 1, section: str = "") -> list[dict[str, Any]]:
-    """从 Markdown/文本中解析真实存在的管道表格（绝不捏造）。"""
+    """从 Markdown/文本中解析结构化表格（仅提取真实存在的管道表格，绝不捏造）。"""
     lines = (text or "").splitlines()
     tables: list[dict[str, Any]] = []
     i = 0
     while i < len(lines) - 1:
-        hdr_ln, sep_ln = lines[i].strip(), lines[i + 1].strip()
+        hdr_ln = lines[i].strip()
+        sep_ln = lines[i + 1].strip()
         if "|" in hdr_ln and "|" in sep_ln and re.match(r"^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$", sep_ln):
             headers = [c.strip() for c in hdr_ln.strip("|").split("|")]
             rows: list[list[str]] = []
@@ -328,12 +292,24 @@ def parse_markdown_tables(text: str, source_file: str = "", page: int = 1, secti
                 if not rln or "|" not in rln or re.match(r"^\|?\s*[-:\s|]+\|?$", rln):
                     break
                 cells = [c.strip() for c in rln.strip("|").split("|")]
-                cells = (cells + [""] * len(headers))[:len(headers)]
+                if len(cells) < len(headers):
+                    cells.extend([""] * (len(headers) - len(cells)))
+                elif len(cells) > len(headers):
+                    cells = cells[:len(headers)]
                 rows.append(cells)
                 j += 1
             if headers and rows:
-                caption = lines[i - 1].strip() if (i > 0 and re.match(r"^(?:Table|Tbl|表)\s*\.?\s*\d+", lines[i - 1].strip(), re.I)) else ""
-                tables.append({"headers": headers, "rows": rows, "caption": caption, "source_file": source_file, "page": page, "section": section})
+                caption = ""
+                if i > 0 and re.match(r"^(?:Table|Tbl|表)\s*\.?\s*\d+", lines[i - 1].strip(), re.I):
+                    caption = lines[i - 1].strip()
+                tables.append({
+                    "headers": headers,
+                    "rows": rows,
+                    "caption": caption,
+                    "source_file": source_file,
+                    "page": page,
+                    "section": section,
+                })
             i = j
             continue
         i += 1
@@ -348,13 +324,19 @@ def detect_tools() -> dict[str, Any]:
     }
     cli_cmds = {
         name: shutil.which(name) or ""
-        for name in ("pdftotext", "pdftoppm", "pdfinfo", "libreoffice", "soffice", "fc-list", "tesseract")
+        for name in (
+            "pdftotext", "pdftoppm", "pdfinfo",
+            "libreoffice", "soffice", "fc-list", "tesseract",
+        )
     }
     return {
         "python_modules": py_mods,
         "cli_commands": cli_cmds,
         "has_pptx_lib": py_mods["pptx"],
-        "has_pdf_text_tool": bool(cli_cmds["pdftotext"] or py_mods["fitz"] or py_mods["pypdf"] or py_mods["PyPDF2"] or py_mods["pdfplumber"]),
+        "has_pdf_text_tool": bool(
+            cli_cmds["pdftotext"] or py_mods["fitz"] or py_mods["pypdf"]
+            or py_mods["PyPDF2"] or py_mods["pdfplumber"]
+        ),
         "has_pdf_render_tool": bool(cli_cmds["pdftoppm"] or py_mods["fitz"]),
         "has_office_renderer": bool(cli_cmds["libreoffice"] or cli_cmds["soffice"]),
         "has_ocr_tool": bool(cli_cmds["tesseract"]),
@@ -372,19 +354,22 @@ def sha256_file(path: Path) -> str:
 
 
 def snapshot_input_hashes(input_dir: Path) -> dict[str, str]:
+    """计算输入目录下全部文件的相对路径 -> SHA-256（只读）。"""
     hashes: dict[str, str] = {}
     if not input_dir.exists():
         return hashes
     for p in sorted(input_dir.rglob("*")):
         if p.is_file() and not p.is_symlink():
+            rel = p.relative_to(input_dir).as_posix()
             try:
-                hashes[p.relative_to(input_dir).as_posix()] = sha256_file(p)
+                hashes[rel] = sha256_file(p)
             except OSError:
                 continue
     return hashes
 
 
 def read_text_safe(path: Path) -> tuple[str, str]:
+    """自动探测 UTF-8-SIG/UTF-8/UTF-16/GB18030 读取文本，返回 (文本, 编码名)。"""
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig", errors="replace"), "utf-8-sig"
@@ -401,7 +386,9 @@ def read_text_safe(path: Path) -> tuple[str, str]:
 def read_json_safe(path: Path) -> dict[str, Any]:
     text, _ = read_text_safe(path)
     data = json.loads(text)
-    return data if isinstance(data, dict) else {"_raw": data}
+    if isinstance(data, dict):
+        return data
+    return {"_raw": data}
 
 
 def write_json(path: Path, data: Any) -> None:
@@ -409,20 +396,34 @@ def write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def sanitize_filename(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", name).strip("_") or "item"
-
-
 def normalize_ref_id(raw: str) -> str:
-    m = REF_ID_RE.search(raw.strip())
+    """将 Figure 1 / Fig.1 / 图 1 归一化为便于对账的标准 ID。"""
+    s = raw.strip()
+    m = REF_ID_RE.search(s)
     if not m:
-        return re.sub(r"\s+", " ", raw.strip().lower())
+        return re.sub(r"\s+", " ", s.lower())
     if m.group("en_kind"):
-        kind, num = m.group("en_kind").lower(), m.group("en_num").lower()
-        canon = "fig" if kind.startswith("fig") else ("table" if kind.startswith(("tab", "tbl")) else ("eq" if kind.startswith("eq") else "alg"))
+        kind = m.group("en_kind").lower()
+        num = m.group("en_num").lower()
+        if kind.startswith("fig"):
+            canon = "fig"
+        elif kind.startswith(("tab", "tbl")):
+            canon = "table"
+        elif kind.startswith("eq"):
+            canon = "eq"
+        else:
+            canon = "alg"
         return f"{canon}:{num}"
-    zh_kind, zh_num = m.group("zh_kind"), m.group("zh_num").lower()
-    canon = "fig" if zh_kind in ("图", "附图") else ("table" if zh_kind in ("表", "附表") else ("eq" if zh_kind == "公式" else "alg"))
+    zh_kind = m.group("zh_kind")
+    zh_num = m.group("zh_num").lower()
+    if zh_kind in ("图", "附图"):
+        canon = "fig"
+    elif zh_kind in ("表", "附表"):
+        canon = "table"
+    elif zh_kind == "公式":
+        canon = "eq"
+    else:
+        canon = "alg"
     return f"{canon}:{zh_num}"
 
 
@@ -431,11 +432,15 @@ def format_ref_display(canon_id: str, lang: str = "zh") -> str:
         return canon_id
     kind, num = canon_id.split(":", 1)
     num_disp = num.upper() if num in ("i", "ii", "iii", "iv", "v", "vi", "vii", "viii") else num
-    mapping = {"fig": "图", "table": "表", "eq": "公式", "alg": "算法"} if lang == "zh" else {"fig": "Fig.", "table": "Table", "eq": "Eq.", "alg": "Alg."}
+    if lang == "zh":
+        mapping = {"fig": "图", "table": "表", "eq": "公式", "alg": "算法"}
+        return f"{mapping.get(kind, kind.title())} {num_disp}"
+    mapping = {"fig": "Fig.", "table": "Table", "eq": "Eq.", "alg": "Alg."}
     return f"{mapping.get(kind, kind.title())} {num_disp}"
 
 
 def extract_ref_ids(text: str) -> list[str]:
+    """提取文本中出现的全部归一化图表/公式 ID（去重保序）。"""
     seen: list[str] = []
     for m in REF_ID_RE.finditer(text or ""):
         cid = normalize_ref_id(m.group(0))
@@ -445,20 +450,27 @@ def extract_ref_ids(text: str) -> list[str]:
 
 
 def normalize_number_token(raw: str) -> str:
-    s = raw.strip().lower().replace("−", "-").replace("–", "-").replace("℃", "°c").replace("μ", "u")
-    return re.sub(r"\s+", "", s.replace(",", "").replace("+/-", "±"))
+    """规范化数值表示（去空白/千分位逗号/统一减号），保留精度防止误放行篡改。"""
+    s = raw.strip().lower()
+    s = s.replace("−", "-").replace("–", "-").replace("℃", "°c").replace("μ", "u")
+    s = s.replace(",", "").replace("+/-", "±")
+    s = re.sub(r"\s+", "", s)
+    return s
 
 
 def extract_quant_numbers(text: str) -> list[str]:
+    """提取定量数值（含单位、百分比、小数、误差与 p/R² 表达式）。"""
     found: list[str] = []
     for m in QUANT_NUMBER_RE.finditer(text or ""):
         val = re.sub(r"\s+", " ", m.group(1).strip())
+        # 排除明显年份/章节号如 2.1（只保留有单位、%、p=、±、或不是独立小节编号的）
         if val and val not in found:
             found.append(val)
     return found
 
 
-def classify_visual_type(kind: str, caption: str, context: str = "") -> str:
+def classify_visual_type(kind: str, caption: str) -> str:
+    """区分示意图（schematic）与实验数据图（experimental）/表格/公式。"""
     if kind == "table":
         return "table"
     if kind == "eq":
@@ -470,535 +482,77 @@ def classify_visual_type(kind: str, caption: str, context: str = "") -> str:
         return "schematic"
     if has_exp:
         return "experimental"
-    # 题注模糊时结合正文引用上下文二次判断
-    if context:
-        ctx_low = context.lower()
-        c_schem = sum(1 for k in SCHEMATIC_KEYWORDS if k in ctx_low)
-        c_exp = sum(1 for k in EXPERIMENTAL_KEYWORDS if k in ctx_low)
-        if c_schem > c_exp and c_schem >= 1:
-            return "schematic"
-        if c_exp > c_schem and c_exp >= 1:
-            return "experimental"
     return "schematic" if has_schem else "figure_unspecified"
 
 
 def detect_language(text: str) -> str:
+    """基于中文字符占比判断文档主语言。"""
     if not text:
         return "en"
     sample = text[:8000]
     zh_chars = len(re.findall(r"[\u4e00-\u9fff]", sample))
     alpha_chars = len(re.findall(r"[A-Za-z]", sample))
-    return "zh" if (zh_chars > 30 and zh_chars * 2 >= max(alpha_chars, 1)) else "en"
-
-
-# ==================== 轻量 NLP：学术分词 / BM25 / TextRank / TF-IDF ====================
-
-def tokenize_academic(text: str) -> list[str]:
-    """中英文混合学术分词（英文保留指标词与数值 token，中文输出有效 2-gram）。"""
-    if not text:
-        return []
-    low = text.lower().replace("−", "-").replace("℃", "°c")
-    tokens: list[str] = []
-    # 英文词/指标/数字百分比
-    for m in re.finditer(r"[a-z][a-z0-9\-_]{1,}|(?:\d+(?:\.\d+)?%?)", low):
-        tok = m.group(0).strip("-_")
-        if len(tok) < 2 and not tok.isdigit():
-            continue
-        if tok in _STOP_EN:
-            continue
-        tokens.append(tok)
-    # 中文连续段 2-gram（过滤双字全停用）
-    for seg in re.findall(r"[\u4e00-\u9fff]+", low):
-        if len(seg) == 1:
-            if seg not in _STOP_ZH_CHARS:
-                tokens.append(seg)
-            continue
-        for i in range(len(seg) - 1):
-            bg = seg[i:i + 2]
-            if bg[0] in _STOP_ZH_CHARS and bg[1] in _STOP_ZH_CHARS:
-                continue
-            tokens.append(bg)
-    return tokens
+    if zh_chars > 30 and zh_chars * 2 >= max(alpha_chars, 1):
+        return "zh"
+    return "en"
 
 
 def text_ngrams(text: str, n: int = 2) -> set[str]:
+    """构建中英文混合词/字符 n-gram 集合，用于备注与页内文字去重检测。"""
     cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", (text or "").lower()).strip()
     if not cleaned:
         return set()
     grams: set[str] = set()
+    # 英文词级 n-gram + 单词
     words = [w for w in cleaned.split() if len(w) >= 2]
     for w in words:
         if re.search(r"[\u4e00-\u9fff]", w):
+            # 中文按字符 bigram
             compact = re.sub(r"\s+", "", w)
             if len(compact) <= n:
                 grams.add(compact)
             else:
-                grams.update(compact[i:i + n] for i in range(len(compact) - n + 1))
+                for i in range(len(compact) - n + 1):
+                    grams.add(compact[i:i + n])
         else:
             grams.add(w)
-    for i in range(len(words) - 1):
-        if not (re.search(r"[\u4e00-\u9fff]", words[i]) or re.search(r"[\u4e00-\u9fff]", words[i + 1])):
-            grams.add(f"{words[i]} {words[i + 1]}")
+    if len(words) >= 2:
+        for i in range(len(words) - 1):
+            if not (re.search(r"[\u4e00-\u9fff]", words[i]) or re.search(r"[\u4e00-\u9fff]", words[i + 1])):
+                grams.add(f"{words[i]} {words[i + 1]}")
     return grams
 
 
-class BM25Index:
-    """轻量纯标准库 BM25 索引（k1=1.5, b=0.75）。"""
-
-    def __init__(self, docs_tokens: list[list[str]], k1: float = 1.5, b: float = 0.75) -> None:
-        self.docs = docs_tokens
-        self.k1 = k1
-        self.b = b
-        self.n_docs = len(docs_tokens)
-        self.doc_lens = [len(d) for d in docs_tokens]
-        self.avg_dl = (sum(self.doc_lens) / self.n_docs) if self.n_docs else 1.0
-        self.doc_tfs = [Counter(d) for d in docs_tokens]
-        df: Counter[str] = Counter()
-        for tf in self.doc_tfs:
-            for term in tf:
-                df[term] += 1
-        self.idf = {
-            t: math.log((self.n_docs - freq + 0.5) / (freq + 0.5) + 1.0)
-            for t, freq in df.items()
-        }
-
-    def score_all(self, query_tokens: list[str]) -> list[float]:
-        if not self.n_docs or not query_tokens:
-            return [0.0] * self.n_docs
-        uniq_q = Counter(query_tokens)
-        scores: list[float] = []
-        for idx, tf in enumerate(self.doc_tfs):
-            dl = self.doc_lens[idx]
-            norm_base = self.k1 * (1.0 - self.b + self.b * (dl / max(self.avg_dl, 1e-6)))
-            sc = 0.0
-            for q_tok, q_wt in uniq_q.items():
-                freq = tf.get(q_tok, 0)
-                if freq <= 0:
-                    continue
-                idf = self.idf.get(q_tok, 0.0)
-                sc += (1.0 + 0.2 * min(q_wt - 1, 3)) * idf * (freq * (self.k1 + 1.0)) / (freq + norm_base)
-            scores.append(sc)
-        return scores
-
-
-def compute_textrank_scores(docs_tokens: list[list[str]], damping: float = 0.85, max_iter: int = 12) -> list[float]:
-    """轻量幂迭代 TextRank 句子中心度（纯标准库，上限 90 句防耗时）。"""
-    n = len(docs_tokens)
-    if n == 0:
-        return []
-    if n == 1:
-        return [1.0]
-    sets = [set(d) for d in docs_tokens]
-    weights = [[0.0] * n for _ in range(n)]
-    out_sum = [0.0] * n
-    for i in range(n):
-        if not sets[i]:
-            continue
-        for j in range(i + 1, n):
-            if not sets[j]:
-                continue
-            inter = len(sets[i] & sets[j])
-            if inter == 0:
-                continue
-            sim = inter / math.sqrt(len(sets[i]) * len(sets[j]))
-            if sim >= 0.08:
-                weights[i][j] = weights[j][i] = sim
-                out_sum[i] += sim
-                out_sum[j] += sim
-    ranks = [1.0 / n] * n
-    base = (1.0 - damping) / n
-    for _ in range(max_iter):
-        new_r = [base] * n
-        for j in range(n):
-            if out_sum[j] <= 1e-9:
-                continue
-            contrib = damping * ranks[j] / out_sum[j]
-            for i in range(n):
-                if weights[j][i] > 0:
-                    new_r[i] += contrib * weights[j][i]
-        ranks = new_r
-    mx = max(ranks) or 1.0
-    return [r / mx for r in ranks]
-
-
-def tfidf_cosine_similarity(text_a: str, text_b: str, idf_map: dict[str, float] | None = None) -> float:
-    """计算两段文本之间的 TF-IDF 加权余弦相似度。"""
-    ta, tb = tokenize_academic(text_a), tokenize_academic(text_b)
-    if not ta or not tb:
-        return 0.0
-    ca, cb = Counter(ta), Counter(tb)
-    if idf_map is None:
-        # 双文档平滑 IDF
-        keys = set(ca) | set(cb)
-        idf_map = {k: (1.0 if (k in ca and k in cb) else 1.4) for k in keys}
-    va = {k: (1.0 + math.log(v)) * idf_map.get(k, 1.0) for k, v in ca.items()}
-    vb = {k: (1.0 + math.log(v)) * idf_map.get(k, 1.0) for k, v in cb.items()}
-    dot = sum(val * vb[k] for k, val in va.items() if k in vb)
-    if dot <= 0:
-        return 0.0
-    na = math.sqrt(sum(v * v for v in va.values()))
-    nb = math.sqrt(sum(v * v for v in vb.values()))
-    return dot / (na * nb) if (na > 0 and nb > 0) else 0.0
-
-
-def build_idf_map(texts: list[str]) -> dict[str, float]:
-    n = len(texts)
-    if n == 0:
-        return {}
-    df: Counter[str] = Counter()
-    for t in texts:
-        for tok in set(tokenize_academic(t)):
-            df[tok] += 1
-    return {t: math.log((n + 1.0) / (c + 1.0)) + 1.0 for t, c in df.items()}
-
-
-def compute_overlap_metrics(slide_text: str, notes_text: str, idf_map: dict[str, float] | None = None) -> dict[str, float]:
-    """计算页内文字与演讲备注重叠指标：Jaccard、containment、整行照抄率与 TF-IDF 余弦。"""
-    s_grams, n_grams = text_ngrams(slide_text), text_ngrams(notes_text)
+def compute_overlap_metrics(slide_text: str, notes_text: str) -> dict[str, float]:
+    """计算页内文字与演讲备注的重叠指标：Jaccard 与页文本被包含率（containment）。"""
+    s_grams = text_ngrams(slide_text)
+    n_grams = text_ngrams(notes_text)
     if not s_grams or not n_grams:
-        return {"jaccard": 0.0, "containment": 0.0, "exact_line_ratio": 0.0, "tfidf_cosine": 0.0}
+        return {"jaccard": 0.0, "containment": 0.0, "exact_line_ratio": 0.0}
     inter = len(s_grams & n_grams)
     union = len(s_grams | n_grams)
     jaccard = inter / union if union else 0.0
     containment = inter / len(s_grams) if s_grams else 0.0
-    s_lines = [re.sub(r"\s+", " ", ln.strip().lower()) for ln in (slide_text or "").splitlines() if len(ln.strip()) >= 8]
+
+    # 检查整句逐字照抄比例
+    s_lines = [
+        re.sub(r"\s+", " ", ln.strip().lower())
+        for ln in (slide_text or "").splitlines()
+        if len(ln.strip()) >= 8
+    ]
     notes_low = re.sub(r"\s+", " ", (notes_text or "").lower())
-    exact_line_ratio = sum(1 for ln in s_lines if ln in notes_low) / len(s_lines) if s_lines else 0.0
-    cos = tfidf_cosine_similarity(slide_text, notes_text, idf_map=idf_map)
+    copied = sum(1 for ln in s_lines if ln in notes_low)
+    exact_line_ratio = copied / len(s_lines) if s_lines else 0.0
+
     return {
         "jaccard": round(jaccard, 4),
         "containment": round(containment, 4),
         "exact_line_ratio": round(exact_line_ratio, 4),
-        "tfidf_cosine": round(cos, 4),
     }
 
 
-# ==================== 优化算法：精确最大权二分匹配（匈牙利/Kuhn-Munkres） ====================
-
-def max_weight_bipartite_matching(weights: list[list[float]], min_weight: float = 1e-6) -> list[tuple[int, int, float]]:
-    """纯标准库 O(n^3) 精确匈牙利最大权二分匹配，返回 [(row_idx, col_idx, weight)]。
-
-    weights[i][j] <= min_weight 的边视作不可匹配（不强制分配）；内部自动补齐为方阵并转为最小权分配。
-    """
-    n_rows = len(weights)
-    n_cols = max((len(r) for r in weights), default=0)
-    if n_rows == 0 or n_cols == 0:
-        return []
-    k = max(n_rows, n_cols)
-    # 以 0 作为“不匹配”哑边权（将有效边转为负成本，无效边成本为 0）
-    cost = [[0.0] * k for _ in range(k)]
-    for i in range(n_rows):
-        for j in range(len(weights[i])):
-            w = float(weights[i][j])
-            if w > min_weight:
-                cost[i][j] = -w
-
-    u = [0.0] * (k + 1)
-    v = [0.0] * (k + 1)
-    p = [0] * (k + 1)
-    way = [0] * (k + 1)
-    inf = 1e18
-
-    for i in range(1, k + 1):
-        p[0] = i
-        j0 = 0
-        minv = [inf] * (k + 1)
-        used = [False] * (k + 1)
-        while True:
-            used[j0] = True
-            i0 = p[j0]
-            delta = inf
-            j1 = 0
-            for j in range(1, k + 1):
-                if used[j]:
-                    continue
-                cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
-                if cur < minv[j]:
-                    minv[j] = cur
-                    way[j] = j0
-                if minv[j] < delta:
-                    delta = minv[j]
-                    j1 = j
-            for j in range(k + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
-            j0 = j1
-            if p[j0] == 0:
-                break
-        while True:
-            j1 = way[j0]
-            p[j0] = p[j1]
-            j0 = j1
-            if j0 == 0:
-                break
-
-    pairs: list[tuple[int, int, float]] = []
-    for j in range(1, k + 1):
-        i = p[j]
-        if 1 <= i <= n_rows and 1 <= j <= n_cols and j - 1 < len(weights[i - 1]):
-            w = float(weights[i - 1][j - 1])
-            if w > min_weight:
-                pairs.append((i - 1, j - 1, round(w, 4)))
-    pairs.sort(key=lambda x: x[0])
-    return pairs
-
-
-# ==================== 排版算法：DP 均衡断行 / 二分字号 / DP 均匀分页 ====================
-
-def char_width_pt(ch: str, font_pt: float) -> float:
-    """更贴近真实字体的中英字符宽度估算（pt）。"""
-    if ch == " ":
-        return font_pt * 0.28
-    o = ord(ch)
-    if o > 127:
-        if ch in "±≤≥×÷−–°":
-            return font_pt * 0.68
-        if ch in "，。；：、！？）》】」』”’（《【「『“‘":
-            return font_pt * 0.88
-        return font_pt * 1.02
-    if ch in _NARROW_LATIN:
-        return font_pt * 0.33
-    if ch in _WIDE_LATIN:
-        return font_pt * 0.72
-    if ch.isupper():
-        return font_pt * 0.62
-    return font_pt * 0.54
-
-
-def string_width_pt(text: str, font_pt: float) -> float:
-    return sum(char_width_pt(ch, font_pt) for ch in text)
-
-
-def _tokenize_for_wrap(para: str) -> list[str]:
-    """切分为不可拆断的排版原子，并执行中文避头避尾标点黏连。"""
-    raw = _WRAP_ATOMIC_RE.findall(para)
-    if not raw:
-        return []
-    tokens: list[str] = []
-    for tk in raw:
-        if tokens and tk[0] in _NO_LINE_START:
-            tokens[-1] = tokens[-1] + tk
-        elif tokens and tokens[-1][-1] in _NO_LINE_END:
-            tokens[-1] = tokens[-1] + tk
-        else:
-            tokens.append(tk)
-    return tokens
-
-
-def _join_wrap_tokens(tokens: list[str]) -> str:
-    """按中英文自然间距拼接行内原子。"""
-    if not tokens:
-        return ""
-    out = tokens[0]
-    for prev, cur in zip(tokens, tokens[1:]):
-        prev_cjk = bool(re.search(r"[\u4e00-\u9fff\uff00-\uffef\u3000-\u303f]", prev[-1]))
-        cur_cjk = bool(re.search(r"[\u4e00-\u9fff\uff00-\uffef\u3000-\u303f]", cur[0]))
-        if prev_cjk and cur_cjk:
-            out += cur
-        elif prev[-1] in _NO_LINE_END or cur[0] in _NO_LINE_START:
-            out += cur
-        else:
-            out += " " + cur
-    return out
-
-
-def dp_wrap_lines(text: str, width_pt: float, font_pt: float, orphan_penalty: float = 65.0) -> list[str]:
-    """Knuth-Plass 简化平方惩罚 DP 断行：均衡行宽、保护数值+单位/Fig. N、惩罚孤字尾行。"""
-    if not text or width_pt <= 8 or font_pt <= 1:
-        return [text or ""]
-    all_lines: list[str] = []
-    for para in text.split("\n"):
-        p = re.sub(r"\s+", " ", para).strip()
-        if not p:
-            all_lines.append("")
-            continue
-        if string_width_pt(p, font_pt) <= width_pt:
-            all_lines.append(p)
-            continue
-        raw_toks = _tokenize_for_wrap(p)
-        # 极长单个非原子词按字符安全拆分，避免死循环或溢出
-        toks: list[str] = []
-        for tk in raw_toks:
-            if string_width_pt(tk, font_pt) <= width_pt or len(tk) <= 1:
-                toks.append(tk)
-            else:
-                buf = ""
-                for ch in tk:
-                    if buf and string_width_pt(buf + ch, font_pt) > width_pt:
-                        toks.append(buf)
-                        buf = ch
-                    else:
-                        buf += ch
-                if buf:
-                    toks.append(buf)
-        n = len(toks)
-        tok_ws = [string_width_pt(t, font_pt) for t in toks]
-        inf = 1e18
-        dp = [inf] * (n + 1)
-        prev_idx = [-1] * (n + 1)
-        dp[0] = 0.0
-
-        def _seg_width(i: int, j: int) -> float:
-            w = sum(tok_ws[i:j])
-            for k in range(i, j - 1):
-                p_cjk = bool(re.search(r"[\u4e00-\u9fff\uff00-\uffef\u3000-\u303f]", toks[k][-1]))
-                c_cjk = bool(re.search(r"[\u4e00-\u9fff\uff00-\uffef\u3000-\u303f]", toks[k + 1][0]))
-                if not (p_cjk and c_cjk) and toks[k][-1] not in _NO_LINE_END and toks[k + 1][0] not in _NO_LINE_START:
-                    w += font_pt * 0.28
-            return w
-
-        for j in range(1, n + 1):
-            for i in range(j - 1, -1, -1):
-                lw = _seg_width(i, j)
-                if lw > width_pt and i < j - 1:
-                    break
-                slack = max(0.0, width_pt - lw)
-                ratio = slack / max(width_pt, 1.0)
-                if j == n:
-                    # 末行避免孤字/极短尾行
-                    txt_seg = _join_wrap_tokens(toks[i:j])
-                    eff_len = len(re.sub(r"\s+", "", txt_seg))
-                    cost = (ratio ** 2) * 18.0
-                    if i > 0 and (lw < width_pt * 0.22 or eff_len <= 2):
-                        cost += orphan_penalty
-                else:
-                    cost = (ratio ** 2) * 100.0
-                if dp[i] + cost < dp[j]:
-                    dp[j] = dp[i] + cost
-                    prev_idx[j] = i
-
-        cur = n
-        para_lines: list[str] = []
-        while cur > 0:
-            st = prev_idx[cur]
-            if st < 0:
-                st = cur - 1
-            para_lines.append(_join_wrap_tokens(toks[st:cur]))
-            cur = st
-        para_lines.reverse()
-        all_lines.extend(para_lines)
-    return all_lines or [""]
-
-
-def line_width_variance(lines: list[str], font_pt: float) -> float:
-    """计算多行文本非末行宽度方差（衡量排版均衡度）。"""
-    sample = lines[:-1] if len(lines) > 1 else lines
-    if len(sample) < 2:
-        return 0.0
-    ws = [string_width_pt(ln, font_pt) for ln in sample]
-    mean = sum(ws) / len(ws)
-    return round(sum((w - mean) ** 2 for w in ws) / len(ws), 2)
-
-
-def solve_font_size_binary(
-    text: str,
-    width_pt: float,
-    height_pt: float,
-    max_pt: float,
-    min_pt: float = 11.0,
-    line_spacing: float = 1.26,
-    step_pt: float = 0.25,
-) -> tuple[float, list[str], bool]:
-    """二分法在 [min_pt, max_pt] 求解满足高度约束的最大可读字号（步长 0.25pt）。"""
-    if max_pt <= min_pt:
-        lines = dp_wrap_lines(text, max(width_pt - 8, 12), min_pt)
-        return round(min_pt, 2), lines, False
-    n_steps = max(0, int(round((max_pt - min_pt) / step_pt)))
-    lo, hi = 0, n_steps
-    best_idx = 0
-    best_lines = dp_wrap_lines(text, max(width_pt - 8, 12), min_pt)
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        sz = min_pt + mid * step_pt
-        lines = dp_wrap_lines(text, max(width_pt - 8, 12), sz)
-        needed_h = len(lines) * sz * line_spacing + 6
-        if needed_h <= height_pt:
-            best_idx = mid
-            best_lines = lines
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    best_sz = round(min_pt + best_idx * step_pt, 2)
-    return best_sz, best_lines, (best_sz < max_pt - 0.05)
-
-
-def dp_paginate_items(loads: list[float], max_pages: int, page_capacity: float) -> list[tuple[int, int]]:
-    """DP 均匀分页：将有序条目划分为 <= max_pages 页，最小化各页负载方差并消除孤零零末页。"""
-    n = len(loads)
-    if n == 0 or max_pages <= 0:
-        return []
-    if max_pages == 1 or sum(loads) <= page_capacity:
-        return [(0, n)]
-    # 估算最少可行页数
-    total = sum(loads)
-    min_k = max(1, min(max_pages, math.ceil(total / max(page_capacity, 1e-6))))
-    target = total / min_k
-    prefix = [0.0]
-    for ld in loads:
-        prefix.append(prefix[-1] + ld)
-
-    inf = 1e18
-    # dp[k][i]: 前 i 个元素分为 k 页的最小平方惩罚
-    dp = [[inf] * (n + 1) for _ in range(min_k + 1)]
-    cut = [[-1] * (n + 1) for _ in range(min_k + 1)]
-    dp[0][0] = 0.0
-    for k in range(1, min_k + 1):
-        for i in range(k, n + 1):
-            for j in range(k - 1, i):
-                seg = prefix[i] - prefix[j]
-                if seg > page_capacity and i - j > 1:
-                    continue
-                pen = (seg - target) ** 2
-                if i - j == 1 and n >= min_k * 2:
-                    pen += target * target * 0.6  # 惩罚单条孤页
-                if dp[k - 1][j] + pen < dp[k][i]:
-                    dp[k][i] = dp[k - 1][j] + pen
-                    cut[k][i] = j
-    if dp[min_k][n] >= inf / 2:
-        # 若页容量不足以装入 min_k 页，则放宽到 max_pages 均分
-        chunk = max(1, math.ceil(n / max_pages))
-        return [(s, min(n, s + chunk)) for s in range(0, n, chunk)]
-
-    spans: list[tuple[int, int]] = []
-    cur, k = n, min_k
-    while k > 0:
-        st = cut[k][cur]
-        spans.append((st, cur))
-        cur = st
-        k -= 1
-    spans.reverse()
-    return spans
-
-
-def estimate_text_wrap_lines(text: str, width_pt: float, font_pt: float) -> int:
-    """使用 DP 断行估算文本在指定宽度(pt)与字号(pt)下的行数（兼容旧接口）。"""
-    return max(1, len(dp_wrap_lines(text, width_pt, font_pt)))
-
-
-def truncate_smart(text: str, max_len: int) -> tuple[str, bool]:
-    """智能截断（不破坏单词/数字+单位/图表编号完整性）。"""
-    clean = re.sub(r"\s+", " ", (text or "").strip())
-    if len(clean) <= max_len:
-        return clean, False
-    cut = clean[:max_len - 1]
-    # 避免切断未完成的图表前缀（如 "... and Fig" / "... Table" / "... 图"）
-    cut = re.sub(r"(?:^|[\s,;，；])(?:and\s+|in\s+|see\s+)?(?:Figures?|Figs?|Tables?|Tbls?|Equations?|Eqs?|Alg(?:orithms?)?|图|表|公式|算法)\.?$", "", cut, flags=re.I)
-    # 避免切断小数/百分比/单位（如 "92.4%"）
-    if re.search(r"\d(?:\.\d*)?$", cut) and len(cut) > max_len // 2:
-        m_num = re.search(r"\s+\S*\d\S*$", cut)
-        if m_num:
-            cut = cut[:m_num.start()]
-    elif re.search(r"[A-Za-z0-9]$", cut) and " " in cut[max_len // 2:]:
-        cut = cut.rsplit(" ", 1)[0]
-    return cut.rstrip(" ,;；，、.") + "…", True
-
-
-# ==================== 约束解析、result.json 契约与图像尺寸 ====================
-
 def extract_case_constraints(case_json: dict[str, Any] | None, task_md: str = "") -> dict[str, Any]:
+    """从 case.json 和 task.md 解析页数上限、受众、时长、语言与契约键。"""
     cj = case_json or {}
     constraints: dict[str, Any] = {
         "case_id": cj.get("case_id") or cj.get("id") or "unknown_case",
@@ -1010,7 +564,13 @@ def extract_case_constraints(case_json: dict[str, Any] | None, task_md: str = ""
         "language": "",
         "template_hint": "",
     }
-    search_dicts = [cj] + [cj[k] for k in ("constraints", "requirements", "presentation", "inputs", "task") if isinstance(cj.get(k), dict)]
+    # 扫描 case.json 顶层及嵌套约束字典
+    search_dicts = [cj]
+    for k in ("constraints", "requirements", "presentation", "inputs", "task"):
+        v = cj.get(k)
+        if isinstance(v, dict):
+            search_dicts.append(v)
+
     for d in search_dicts:
         for key in ("max_slides", "slide_limit", "slide_count_max", "page_limit", "max_pages"):
             if d.get(key) is not None and constraints["max_slides"] is None:
@@ -1043,6 +603,7 @@ def extract_case_constraints(case_json: dict[str, Any] | None, task_md: str = ""
             if d.get(key) and not constraints["template_hint"]:
                 constraints["template_hint"] = str(d[key])
 
+    # 从 task.md 文本中补提显式页数与时长约束
     if task_md:
         if constraints["max_slides"] is None:
             m = re.search(r"(?:不超过|最多|上限|<=|≤|max(?:imum)?|at most|no more than)\s*(\d{1,2})\s*(?:页|张|slides?)", task_md, re.I)
@@ -1051,13 +612,16 @@ def extract_case_constraints(case_json: dict[str, Any] | None, task_md: str = ""
             else:
                 m2 = re.search(r"(\d{1,2})\s*(?:[-–~到至])\s*(\d{1,2})\s*(?:页|张|slides?)", task_md, re.I)
                 if m2:
-                    constraints["min_slides"], constraints["max_slides"] = int(m2.group(1)), int(m2.group(2))
+                    constraints["min_slides"] = int(m2.group(1))
+                    constraints["max_slides"] = int(m2.group(2))
         if constraints["duration_min"] is None:
             m = re.search(r"(\d{1,3})\s*(?:分钟|min(?:utes?)?)", task_md, re.I)
             if m:
                 constraints["duration_min"] = int(m.group(1))
 
-    constraints["max_slides"] = max(3, min(constraints["max_slides"] or 12, 40))
+    if constraints["max_slides"] is None:
+        constraints["max_slides"] = 12
+    constraints["max_slides"] = max(3, min(constraints["max_slides"], 40))
     return constraints
 
 
@@ -1070,9 +634,11 @@ def init_result_json(
     change_log: list[dict[str, Any]] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """初始化或更新保留原始 case_id 与全部 output_contract 键的诚实 result.json。"""
     cj = case_json or {}
     case_id = cj.get("case_id") or cj.get("id") or "unknown_case"
     contract = cj.get("output_contract") if isinstance(cj.get("output_contract"), dict) else {}
+
     existing: dict[str, Any] = {}
     if out_path.exists():
         try:
@@ -1080,7 +646,8 @@ def init_result_json(
         except Exception:
             existing = {}
 
-    result = dict(existing)
+    result: dict[str, Any] = dict(existing)
+    # 确保全部 output_contract 声明键均存在（不覆盖已有非空实际值）
     for key, spec in contract.items():
         if key not in result:
             if isinstance(spec, dict) and "default" in spec:
@@ -1098,13 +665,17 @@ def init_result_json(
     result["sources"] = sources if sources is not None else result.get("sources", [])
     result["uncertainty"] = uncertainty if uncertainty is not None else result.get("uncertainty", [])
     result["change_log"] = change_log if change_log is not None else result.get("change_log", [])
+
     if extra:
-        result.update(extra)
+        for k, v in extra.items():
+            result[k] = v
+
     write_json(out_path, result)
     return result
 
 
 def get_image_size(path: Path) -> tuple[int, int] | None:
+    """获取 PNG/JPEG 像素尺寸（优先 PIL，缺失时纯标准库解析文件头）。"""
     try:
         from PIL import Image  # type: ignore
         with Image.open(path) as im:
@@ -1113,8 +684,11 @@ def get_image_size(path: Path) -> tuple[int, int] | None:
         pass
     try:
         data = path.read_bytes()
+        # PNG IHDR
         if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
-            return struct.unpack(">II", data[16:24])
+            w, h = struct.unpack(">II", data[16:24])
+            return (w, h)
+        # JPEG SOF
         if len(data) >= 4 and data[:2] == b"\xff\xd8":
             i = 2
             while i < len(data) - 9:
@@ -1128,7 +702,43 @@ def get_image_size(path: Path) -> tuple[int, int] | None:
                 if marker in (0xD8, 0xD9):
                     i += 2
                     continue
-                i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+                seg_len = struct.unpack(">H", data[i + 2:i + 4])[0]
+                i += 2 + seg_len
     except Exception:
         return None
     return None
+
+
+def estimate_text_wrap_lines(text: str, width_pt: float, font_pt: float) -> int:
+    """估算文本在指定宽度(pt)与字号(pt)下需要的行数（兼容中英文宽字符）。"""
+    if not text or width_pt <= 4 or font_pt <= 1:
+        return 1
+    total_lines = 0
+    for para in text.split("\n"):
+        if not para.strip():
+            total_lines += 1
+            continue
+        cur_w = 0.0
+        lines = 1
+        for ch in para:
+            # 中文与全角符号约 1.02 * font_pt，英文与数字平均约 0.54 * font_pt
+            cw = font_pt * (1.02 if ord(ch) > 127 else (0.30 if ch == " " else 0.54))
+            if cur_w + cw > width_pt and cur_w > 0:
+                lines += 1
+                cur_w = cw
+            else:
+                cur_w += cw
+        total_lines += lines
+    return max(1, total_lines)
+
+
+def truncate_smart(text: str, max_len: int) -> tuple[str, bool]:
+    """智能截断（不破坏单词/数字完整性，返回 (文本, 是否发生截断)）。"""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) <= max_len:
+        return clean, False
+    cut = clean[:max_len - 1]
+    # 若结尾是英文半个单词则回退到空格
+    if re.search(r"[A-Za-z0-9]$", cut) and " " in cut[max_len // 2:]:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;；，、") + "…", True

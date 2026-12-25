@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import re
 import sys
 import zipfile
 from pathlib import Path
@@ -31,7 +30,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from deck_io import (
     NS,
-    _RPR_ORDER,
     atomic_write_json,
     detect_cjk_and_latin_fonts,
     ensure_run_fonts,
@@ -110,105 +108,6 @@ def _adaptive_font_pt(
         if needed_h <= h_pt * 1.02:
             return pt
     return min_pt
-
-
-_ORDERED_COL_RE = re.compile(
-    r"(?:time|date|year|month|day|week|quarter|epoch|step|iter|round|hour|min|sec|ms|temp|conc|dose|gradient|lr|时间|年份|日期|月份|轮次|迭代|温度|浓度|剂量|梯度|步数)",
-    re.IGNORECASE,
-)
-_ORDERED_VAL_RE = re.compile(r"^(?:(?:19|20)\d{2}(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?|Q[1-4]|(?:19|20)\d{2}Q[1-4]|(?:epoch|step|round|iter|t)\s*\d+|第\s*\d+\s*[轮步天月周期])$", re.IGNORECASE)
-_NUM_WITH_UNIT_VAL_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*(?:%|ms|μs|s|min|h|°C|℃|K|nm|μm|mm|cm|m|mg|g|kg|nM|μM|mM|M|Hz|kHz|MHz|V|mV|W|GB|MB)?$")
-_SCATTER_HINT_RE = re.compile(r"(?:scatter|corr|relation|vs\b|散点|相关|回归)", re.IGNORECASE)
-
-
-def _try_parse_numeric_axis(categories: list[str]) -> list[float] | None:
-    vals: list[float] = []
-    for c in categories:
-        m = _NUM_WITH_UNIT_VAL_RE.match(str(c).strip())
-        if not m:
-            return None
-        vals.append(float(m.group(1)))
-    return vals if vals else None
-
-
-def select_chart_type(
-    categories: list[str],
-    series_list: list[dict[str, Any]],
-    cat_col_name: str = "",
-    requested_kind: str = "auto",
-    title_hint: str = "",
-) -> dict[str, Any]:
-    """基于真实变量类型、维度与取值约束自动选型图表，严禁在时间序列/负值/多组占比上滥用饼图。"""
-    req = (requested_kind or "auto").strip().lower()
-    n_cats = len(categories)
-    n_ser = len(series_list)
-    has_negative = any(v < 0 for s in series_list for v in s["values"])
-    num_axis = _try_parse_numeric_axis(categories)
-    is_monotonic_num = bool(
-        num_axis and len(num_axis) >= 3 and (
-            all(num_axis[i] < num_axis[i + 1] for i in range(len(num_axis) - 1))
-            or all(num_axis[i] > num_axis[i + 1] for i in range(len(num_axis) - 1))
-        )
-    )
-    is_ordered_label = n_cats >= 3 and (
-        bool(_ORDERED_COL_RE.search(cat_col_name))
-        or sum(1 for c in categories if _ORDERED_VAL_RE.match(str(c).strip())) >= max(2, int(n_cats * 0.7))
-        or is_monotonic_num
-    )
-    col_sums = [sum(s["values"][i] for s in series_list) for i in range(n_cats)] if (n_cats and n_ser) else []
-    sum_is_100 = (not has_negative) and bool(col_sums) and (
-        all(98.5 <= sm <= 101.5 for sm in col_sums) or all(0.985 <= sm <= 1.015 for sm in col_sums)
-    )
-    avg_label_w = sum(_estimate_visual_width(str(c)) for c in categories) / max(n_cats, 1)
-    prefer_horiz = n_cats > 6 or avg_label_w > 11.0
-    is_dual_continuous = bool(
-        num_axis and n_cats >= 3 and (
-            (not is_monotonic_num and not _ORDERED_COL_RE.search(cat_col_name))
-            or bool(_SCATTER_HINT_RE.search(title_hint))
-        )
-    )
-
-    rejected: list[str] = []
-    if is_ordered_label or has_negative or n_ser >= 2 or n_cats > 4 or not sum_is_100:
-        rejected.append("pie")
-
-    # 判断显式请求是否安全（若是饼图但违反约束则硬性改选！）
-    overridden_from = None
-    if req in ("bar", "bar_h", "line", "scatter", "stacked_bar", "stacked_bar_h"):
-        selected = req
-        reason = f"沿用显式指定的安全图表类型 {req}"
-    elif req == "pie" and "pie" not in rejected:
-        selected = "pie"
-        reason = "单组非负且和≈100%、类别<=4，允许使用饼图"
-    else:
-        if req == "pie":
-            overridden_from = "pie"
-        if is_dual_continuous:
-            selected = "scatter"
-            reason = "双连续数值变量（非单调序列或显式相关分布），自动选用散点图 scatter"
-        elif is_ordered_label:
-            selected = "line"
-            reason = "有序时间/梯度维度，自动选用折线图 line 并拒绝饼图"
-        elif sum_is_100 and n_ser >= 2:
-            selected = "stacked_bar_h" if prefer_horiz else "stacked_bar"
-            reason = f"多组非负占比且列和≈100%，选用 {selected} 替代饼图便于跨组对比"
-        else:
-            selected = "bar_h" if prefer_horiz else "bar"
-            reason = (
-                f"类别与数值对比（{'多类别/长标签' if prefer_horiz else '少量类别'}），自动选用 {selected}"
-            )
-        if overridden_from == "pie":
-            reason = "已拒绝不合规饼图请求（时间序列/负值/多组/非占比和≈100%）：" + reason
-
-    return {
-        "kind": selected,
-        "reason": reason,
-        "rejected_types": rejected,
-        "auto_overridden_from": overridden_from,
-        "has_negative": has_negative,
-        "is_ordered": is_ordered_label,
-        "sum_is_100": sum_is_100,
-    }
 
 
 def _load_chart_data(spec: dict[str, Any], base_dir: Path | None) -> tuple[list[str], list[dict[str, Any]], str]:
@@ -613,40 +512,17 @@ def _build_chart_xml(
             '<c:catAx><c:axId val="111"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="222"/><c:crosses val="autoZero"/></c:catAx>'
             '<c:valAx><c:axId val="222"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="111"/><c:crosses val="autoZero"/></c:valAx>'
         )
-    elif chart_kind == "scatter":
-        xy_xml: list[str] = []
-        x_vals = _try_parse_numeric_axis(categories) or [float(i + 1) for i in range(len(categories))]
-        for idx, ser in enumerate(series_list):
-            color = PALETTE[idx % len(PALETTE)]
-            x_pts = "".join(f'<c:pt idx="{i}"><c:v>{xv}</c:v></c:pt>' for i, xv in enumerate(x_vals))
-            y_pts = "".join(f'<c:pt idx="{i}"><c:v>{yv}</c:v></c:pt>' for i, yv in enumerate(ser["values"]))
-            xy_xml.append(
-                f'<c:ser><c:idx val="{idx}"/><c:order val="{idx}"/>'
-                f'<c:tx><c:v>{xml_escape(str(ser["name"]))}</c:v></c:tx>'
-                f'<c:spPr><a:ln w="0"><a:noFill/></a:ln></c:spPr>'
-                f'<c:marker><c:symbol val="circle"/><c:size val="6"/><c:spPr><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></c:spPr></c:marker>'
-                f'<c:xVal><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="{len(x_vals)}"/>{x_pts}</c:numLit></c:xVal>'
-                f'<c:yVal><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="{len(ser["values"])}"/>{y_pts}</c:numLit></c:yVal>'
-                f'</c:ser>'
-            )
-        body = f'<c:scatterChart><c:scatterStyle val="marker"/>{"".join(xy_xml)}<c:axId val="111"/><c:axId val="222"/></c:scatterChart>'
-        axes = (
-            '<c:valAx><c:axId val="111"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="222"/><c:crosses val="autoZero"/></c:valAx>'
-            '<c:valAx><c:axId val="222"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="111"/><c:crosses val="autoZero"/></c:valAx>'
-        )
     elif chart_kind == "pie":
         body = f'<c:pieChart>{"".join(ser_xml[:1])}</c:pieChart>'
         axes = ""
     else:
-        bar_dir = "bar" if chart_kind in ("bar_h", "stacked_bar_h") else "col"
-        grouping = "stacked" if chart_kind in ("stacked_bar", "stacked_bar_h") else "clustered"
         body = (
-            f'<c:barChart><c:barDir val="{bar_dir}"/><c:grouping val="{grouping}"/>'
+            f'<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>'
             f'{"".join(ser_xml)}<c:axId val="111"/><c:axId val="222"/></c:barChart>'
         )
         axes = (
-            f'<c:catAx><c:axId val="111"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{"l" if bar_dir == "bar" else "b"}"/><c:crossAx val="222"/><c:crosses val="autoZero"/></c:catAx>'
-            f'<c:valAx><c:axId val="222"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{"b" if bar_dir == "bar" else "l"}"/><c:crossAx val="111"/><c:crosses val="autoZero"/></c:valAx>'
+            '<c:catAx><c:axId val="111"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="222"/><c:crosses val="autoZero"/></c:catAx>'
+            '<c:valAx><c:axId val="222"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="111"/><c:crosses val="autoZero"/></c:valAx>'
         )
     title_rpr = _rpr_xml(13, "1E293B", body_font, cjk_font, bold=True)
     return f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -873,16 +749,11 @@ def _generate_stdlib_pptx(
 
                 if policy == "redraw_from_data":
                     cats, series, src_label = _load_chart_data(chart_spec, base_dir)
-                    sel = select_chart_type(
-                        cats, series, cat_col_name=str(chart_spec.get("category_col") or ""),
-                        requested_kind=str(chart_spec.get("kind", "auto")),
-                        title_hint=str(chart_spec.get("title", "")),
-                    )
-                    c_kind = sel["kind"]
                     chart_counter += 1
                     c_path = f"ppt/charts/chart{chart_counter}.xml"
                     c_rid = f"rId{next_srid}"
                     next_srid += 1
+                    c_kind = str(chart_spec.get("kind", "bar"))
                     files_to_write[c_path] = _build_chart_xml(
                         str(chart_spec.get("title", caption or chart_id)), c_kind, cats, series, body_font=body_font, cjk_font=cjk_font
                     ).encode("utf-8")
@@ -900,10 +771,6 @@ def _generate_stdlib_pptx(
                         "slide_id": str(sld_id),
                         "chart_policy": "redraw_from_data",
                         "chart_part": c_path,
-                        "chart_kind_selected": c_kind,
-                        "chart_selection_reason": sel["reason"],
-                        "rejected_chart_types": sel["rejected_types"],
-                        "auto_overridden_from": sel["auto_overridden_from"],
                         "source_data": src_label,
                         "source_ref": ref_label,
                         "series_count": len(series),
@@ -1139,12 +1006,17 @@ def _set_pptx_run_fonts(run: Any, latin_font: str, cjk_font: str) -> None:
             el = LET.SubElement(r_pr, f"{{{a_ns}}}{tag}")
         el.set("typeface", fam)
 
-    # 复用 deck_io._RPR_ORDER 保持单一真源
+    # 重排确保 solidFill 等在 latin/ea 之前
+    order_map = {
+        "ln": 1, "noFill": 2, "solidFill": 2, "gradFill": 2, "blipFill": 2, "pattFill": 2, "grpFill": 2,
+        "effectLst": 3, "effectDag": 3, "highlight": 4, "uLnTx": 5, "uLn": 5, "uFillTx": 6, "uFill": 6,
+        "latin": 7, "ea": 8, "cs": 9, "sym": 10, "hlinkClick": 11, "hlinkMouseOver": 12, "rtl": 13, "extLst": 14,
+    }
     children = list(r_pr)
     if len(children) > 1:
         ordered = sorted(
             enumerate(children),
-            key=lambda item: (_RPR_ORDER.get(item[1].tag.split("}")[-1], 99), item[0]),
+            key=lambda item: (order_map.get(item[1].tag.split("}")[-1], 99), item[0]),
         )
         for c in children:
             r_pr.remove(c)
@@ -1207,7 +1079,7 @@ def _generate_python_pptx(
 ) -> tuple[list[dict[str, Any]], str]:
     """使用 python-pptx 生成可编辑学术风 16:9 .pptx（原生工作簿图表 + 表格 + 原图等比嵌入 + 模板继承 + 双字体）。"""
     from pptx import Presentation
-    from pptx.chart.data import CategoryChartData, XyChartData
+    from pptx.chart.data import CategoryChartData
     from pptx.dml.color import RGBColor
     from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
     from pptx.enum.shapes import MSO_SHAPE
@@ -1375,36 +1247,20 @@ def _generate_python_pptx(
 
                 if policy == "redraw_from_data":
                     cats, series, src_label = _load_chart_data(chart_spec, base_dir)
-                    sel = select_chart_type(
-                        cats, series, cat_col_name=str(chart_spec.get("category_col") or ""),
-                        requested_kind=str(chart_spec.get("kind", "auto")),
-                        title_hint=str(chart_spec.get("title", "")),
-                    )
-                    c_kind = sel["kind"]
-                    if c_kind == "scatter":
-                        cdata: Any = XyChartData()
-                        x_vals = _try_parse_numeric_axis(cats) or [float(i + 1) for i in range(len(cats))]
-                        for s in series:
-                            xy_s = cdata.add_series(s["name"])
-                            for xv, yv in zip(x_vals, s["values"]):
-                                xy_s.add_data_point(xv, yv)
-                        ctype = XL_CHART_TYPE.XY_SCATTER
-                    elif c_kind == "pie":
-                        cdata = CategoryChartData()
-                        cdata.categories = cats
+                    cdata = CategoryChartData()
+                    cdata.categories = cats
+                    c_kind = str(chart_spec.get("kind", "bar")).lower()
+                    if c_kind == "pie":
                         cdata.add_series(series[0]["name"], series[0]["values"])
                         ctype = XL_CHART_TYPE.PIE
-                    else:
-                        cdata = CategoryChartData()
-                        cdata.categories = cats
+                    elif c_kind == "line":
                         for s in series:
                             cdata.add_series(s["name"], s["values"])
-                        ctype = {
-                            "line": XL_CHART_TYPE.LINE_MARKERS,
-                            "stacked_bar": XL_CHART_TYPE.COLUMN_STACKED,
-                            "stacked_bar_h": XL_CHART_TYPE.BAR_STACKED,
-                            "bar_h": XL_CHART_TYPE.BAR_CLUSTERED,
-                        }.get(c_kind, XL_CHART_TYPE.COLUMN_CLUSTERED)
+                        ctype = XL_CHART_TYPE.LINE_MARKERS
+                    else:
+                        for s in series:
+                            cdata.add_series(s["name"], s["values"])
+                        ctype = XL_CHART_TYPE.COLUMN_CLUSTERED
 
                     add_rect(slide, f"ChartFrame_{chart_id}", x_area - 45720, y_area - 45720, cx_area + 91440, cy_area + 91440, card_bg, card_border)
                     gframe = slide.shapes.add_chart(
@@ -1427,11 +1283,12 @@ def _generate_python_pptx(
                     chart.legend.include_in_layout = False
                     # 配色同步学术色盲友好色板
                     for si, ser_obj in enumerate(chart.series):
-                        if c_kind not in ("pie", "scatter"):
+                        if c_kind != "pie":
                             clr = RGBColor.from_string(PALETTE[si % len(PALETTE)])
                             ser_obj.format.fill.solid()
                             ser_obj.format.fill.fore_color.rgb = clr
                             ser_obj.format.line.color.rgb = clr
+                    # 真实定位 ppt/charts/chartN.xml 部件名（修复 v1 缺失 chart_part Bug）
                     c_part_name = None
                     try:
                         c_part_name = str(chart.part.partname).lstrip("/")
@@ -1443,10 +1300,6 @@ def _generate_python_pptx(
                         "slide_id": str(slide.slide_id),
                         "chart_policy": "redraw_from_data",
                         "chart_part": c_part_name,
-                        "chart_kind_selected": c_kind,
-                        "chart_selection_reason": sel["reason"],
-                        "rejected_chart_types": sel["rejected_types"],
-                        "auto_overridden_from": sel["auto_overridden_from"],
                         "source_data": src_label,
                         "source_ref": ref_label,
                         "series_count": len(series),

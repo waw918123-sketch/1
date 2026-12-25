@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import List, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -21,9 +21,7 @@ from adapt_deck import adapt_deck, extract_content_from_pptx, load_content_json,
 from audit_consistency import audit_deck, render_deviation_markdown  # noqa: E402
 from inspect_template import inspect_template  # noqa: E402
 from layout_solver import (  # noqa: E402
-    MaxRectsSolver,
     delta_e_lab,
-    match_roles_to_layouts,
     optimize_contrast_color,
     rects_overlap,
     solve_global_font_ladder,
@@ -40,7 +38,6 @@ from template_common import (  # noqa: E402
     init_result_skeleton,
     read_json,
     sha256_file,
-    template_parts_hashes,
     update_result_json,
     wcag_contrast,
     write_json,
@@ -87,292 +84,117 @@ def _ph_sp(sp_id: int, name: str, ph_type: str, ph_idx: str | None, x: int, y: i
     )
 
 
+_XML_HDR = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+_OXML_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+_PML_CT = "application/vnd.openxmlformats-officedocument.presentationml."
+_GRP_HDR = ('<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>')
+
+
+def _rels_xml(items: List[tuple[str, str, str]]) -> str:
+    body = "".join(f'<Relationship Id="{i}" Type="{t}" Target="{g}"/>' for i, t, g in items)
+    return f'{_XML_HDR}<Relationships xmlns="{NS["rel"]}">{body}</Relationships>'
+
+
+def _theme_xml(name: str, dk1: str, dk2: str, lt2: str, acc: List[str], ea: str) -> str:
+    slots = "".join(f'<a:accent{i}><a:srgbClr val="{c}"/></a:accent{i}>' for i, c in enumerate(acc, 1))
+    return (f'{_XML_HDR}<a:theme xmlns:a="{NS["a"]}" name="{name}"><a:themeElements><a:clrScheme name="{name}">'
+            f'<a:dk1><a:srgbClr val="{dk1}"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+            f'<a:dk2><a:srgbClr val="{dk2}"/></a:dk2><a:lt2><a:srgbClr val="{lt2}"/></a:lt2>{slots}'
+            '<a:hlink><a:srgbClr val="1D4ED8"/></a:hlink><a:folHlink><a:srgbClr val="4338CA"/></a:folHlink></a:clrScheme>'
+            f'<a:fontScheme name="{name}Fonts"><a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="{ea}"/><a:cs typeface=""/></a:majorFont>'
+            f'<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="{ea}"/><a:cs typeface=""/></a:minorFont></a:fontScheme>'
+            '<a:fmtScheme name="Basic"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
+            '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
+            '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+            '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>'
+            '</a:themeElements></a:theme>')
+
+
+def _layout_xml(name: str, ltype: str, phs_xml: str, bg_slot: str = "bg1") -> str:
+    return (f'{_XML_HDR}<p:sldLayout xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}" type="{ltype}">'
+            f'<p:cSld name="{name}"><p:bg><p:bgPr><a:solidFill><a:schemeClr val="{bg_slot}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
+            f'<p:spTree>{_GRP_HDR}{phs_xml}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>')
+
+
+def _pack_min_pptx(tpl_path: Path, cx: int, cy: int, theme: str, master_body: str, tx_styles: str, layouts: List[str]) -> None:
+    ov = [("/ppt/presentation.xml", f"{_PML_CT}presentation.main+xml"),
+          ("/ppt/slideMasters/slideMaster1.xml", f"{_PML_CT}slideMaster+xml"),
+          ("/ppt/theme/theme1.xml", "application/vnd.openxmlformats-officedocument.theme+xml"),
+          ("/ppt/presProps.xml", f"{_PML_CT}presProps+xml")] + [
+        (f"/ppt/slideLayouts/slideLayout{i}.xml", f"{_PML_CT}slideLayout+xml") for i in range(1, len(layouts) + 1)
+    ]
+    ct = (f'{_XML_HDR}<Types xmlns="{NS["ct"]}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>' + "".join(f'<Override PartName="{p}" ContentType="{t}"/>' for p, t in ov) + '</Types>')
+    lid_xml = "".join(f'<p:sldLayoutId id="{2147483648 + i}" r:id="rId{i}"/>' for i in range(1, len(layouts) + 1))
+    m_rels = _rels_xml([(f"rId{i}", f"{_OXML_R}slideLayout", f"../slideLayouts/slideLayout{i}.xml") for i in range(1, len(layouts) + 1)]
+                       + [(f"rId{len(layouts) + 1}", f"{_OXML_R}theme", "../theme/theme1.xml")])
+    l_rels = _rels_xml([("rId1", f"{_OXML_R}slideMaster", "../slideMasters/slideMaster1.xml")])
+    master = (f'{_XML_HDR}<p:sldMaster xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
+              f'<p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
+              f'<p:spTree>{_GRP_HDR}{master_body}</p:spTree></p:cSld>'
+              '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" '
+              'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+              f'<p:sldLayoutIdLst>{lid_xml}</p:sldLayoutIdLst>{tx_styles}</p:sldMaster>')
+    files = {
+        "[Content_Types].xml": ct,
+        "_rels/.rels": _rels_xml([("rId1", f"{_OXML_R}officeDocument", "ppt/presentation.xml")]),
+        "ppt/presentation.xml": (f'{_XML_HDR}<p:presentation xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
+                                 '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
+                                 f'<p:sldIdLst/><p:sldSz cx="{cx}" cy="{cy}" type="screen16x9"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>'),
+        "ppt/_rels/presentation.xml.rels": _rels_xml([("rId1", f"{_OXML_R}slideMaster", "slideMasters/slideMaster1.xml"),
+                                                      ("rId2", f"{_OXML_R}theme", "theme/theme1.xml"),
+                                                      ("rId3", f"{_OXML_R}presProps", "presProps.xml")]),
+        "ppt/presProps.xml": f'{_XML_HDR}<p:presentationPr xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}"/>',
+        "ppt/theme/theme1.xml": theme,
+        "ppt/slideMasters/slideMaster1.xml": master,
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels": m_rels,
+    }
+    for i, lx in enumerate(layouts, 1):
+        files[f"ppt/slideLayouts/slideLayout{i}.xml"], files[f"ppt/slideLayouts/_rels/slideLayout{i}.xml.rels"] = lx, l_rels
+    with zipfile.ZipFile(tpl_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for nm, txt in files.items():
+            zf.writestr(nm, txt.encode("utf-8"))
+
+
+def _rect_sp(sp_id: int, name: str, x: int, y: int, cx: int, cy: int, slot: str) -> str:
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="{sp_id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            f'<p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+            f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="{slot}"/></a:solidFill></p:spPr></p:sp>')
+
+
 def _build_synthetic_template(tpl_path: Path) -> None:
     """合成真实 16:9 学术模板：1 母版 + 3 版式（Cover/Content/TwoContent）+ 深蓝主题。"""
-    cx, cy = 12192000, 6858000  # 13.333 x 7.5 in
-    mx = int(0.6 * EMU_PER_INCH)
-    cw = cx - 2 * mx
-
-    content_types = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
-        '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
-        '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
-        '<Override PartName="/ppt/slideLayouts/slideLayout2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
-        '<Override PartName="/ppt/slideLayouts/slideLayout3.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
-        '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
-        '<Override PartName="/ppt/presProps.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"/>'
-        '</Types>'
-    )
-    root_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
-        '</Relationships>'
-    )
-    presentation = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<p:presentation xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
-        '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
-        '<p:sldIdLst/>'
-        f'<p:sldSz cx="{cx}" cy="{cy}" type="screen16x9"/>'
-        '<p:notesSz cx="6858000" cy="9144000"/>'
-        '</p:presentation>'
-    )
-    pres_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>'
-        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps" Target="presProps.xml"/>'
-        '</Relationships>'
-    )
-    pres_props = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<p:presentationPr xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}"/>'
-    )
-    theme1 = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<a:theme xmlns:a="{NS["a"]}" name="AcademicNavy">'
-        '<a:themeElements>'
-        '<a:clrScheme name="AcademicNavy">'
-        '<a:dk1><a:srgbClr val="1E293B"/></a:dk1>'
-        '<a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
-        '<a:dk2><a:srgbClr val="0B2545"/></a:dk2>'
-        '<a:lt2><a:srgbClr val="F1F5F9"/></a:lt2>'
-        '<a:accent1><a:srgbClr val="134074"/></a:accent1>'
-        '<a:accent2><a:srgbClr val="1D4E89"/></a:accent2>'
-        '<a:accent3><a:srgbClr val="C59B27"/></a:accent3>'
-        '<a:accent4><a:srgbClr val="2A9D8F"/></a:accent4>'
-        '<a:accent5><a:srgbClr val="475569"/></a:accent5>'
-        '<a:accent6><a:srgbClr val="64748B"/></a:accent6>'
-        '<a:hlink><a:srgbClr val="1D4ED8"/></a:hlink>'
-        '<a:folHlink><a:srgbClr val="4338CA"/></a:folHlink>'
-        '</a:clrScheme>'
-        '<a:fontScheme name="AcademicFonts">'
-        '<a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:majorFont>'
-        '<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:minorFont>'
-        '</a:fontScheme>'
-        '<a:fmtScheme name="Basic"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
-        '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
-        '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
-        '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>'
-        '</a:themeElements></a:theme>'
-    )
-    master = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<p:sldMaster xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
-        '<p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
-        '<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
-        f'<p:sp><p:nvSpPr><p:cNvPr id="2" name="TopBar"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
-        f'<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="91440"/></a:xfrm>'
-        f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="dk2"/></a:solidFill></p:spPr></p:sp>'
-        f'{_ph_sp(3, "Footer Placeholder", "ftr", "10", mx, cy - 493776, int(cw * 0.78), 329184, 950)}'
-        f'{_ph_sp(4, "Slide Number Placeholder", "sldNum", "11", cx - mx - 1097280, cy - 493776, 1097280, 329184, 950)}'
-        '</p:spTree></p:cSld>'
-        '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" '
-        'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
-        '<p:sldLayoutIdLst>'
-        '<p:sldLayoutId id="2147483649" r:id="rId1"/>'
-        '<p:sldLayoutId id="2147483650" r:id="rId2"/>'
-        '<p:sldLayoutId id="2147483651" r:id="rId3"/>'
-        '</p:sldLayoutIdLst>'
-        '<p:txStyles>'
-        '<p:titleStyle><a:lvl1pPr><a:defRPr sz="2400"><a:solidFill><a:schemeClr val="dk2"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle>'
-        '<p:bodyStyle><a:lvl1pPr><a:defRPr sz="1500"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:bodyStyle>'
-        '<p:otherStyle><a:lvl1pPr><a:defRPr sz="1000"><a:solidFill><a:schemeClr val="tx2"/></a:solidFill></a:defRPr></a:lvl1pPr></p:otherStyle>'
-        '</p:txStyles></p:sldMaster>'
-    )
-    master_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout2.xml"/>'
-        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout3.xml"/>'
-        '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
-        '</Relationships>'
-    )
-
-    def _layout_xml(name: str, ltype: str, phs_xml: str, bg_slot: str = "bg1") -> str:
-        return (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            f'<p:sldLayout xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}" type="{ltype}">'
-            f'<p:cSld name="{name}"><p:bg><p:bgPr><a:solidFill><a:schemeClr val="{bg_slot}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
-            '<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-            '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
-            f'{phs_xml}</p:spTree></p:cSld>'
-            '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>'
-        )
-
-    l_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
-        '</Relationships>'
-    )
-    # Cover（深蓝背景，测试自动反色高对比文字！）
-    l1 = _layout_xml(
-        "Cover", "title",
-        _ph_sp(2, "Cover Title", "ctrTitle", "0", mx, int(1.9 * EMU_PER_INCH), cw, int(1.8 * EMU_PER_INCH), 3600)
-        + _ph_sp(3, "Cover Subtitle", "subTitle", "1", mx, int(4.0 * EMU_PER_INCH), cw, int(1.2 * EMU_PER_INCH), 1900),
-        bg_slot="dk2",
-    )
-    # Content（白底 + 标题/正文/页脚/页码）
-    l2 = _layout_xml(
-        "Content", "obj",
-        _ph_sp(2, "Title", "title", "0", mx, int(0.42 * EMU_PER_INCH), cw, int(0.85 * EMU_PER_INCH), 2400)
-        + _ph_sp(3, "Body", "body", "1", mx, int(1.48 * EMU_PER_INCH), cw, int(4.80 * EMU_PER_INCH), 1500)
-        + _ph_sp(4, "Footer", "ftr", "10", mx, cy - 493776, int(cw * 0.78), 329184, 950)
-        + _ph_sp(5, "SlideNumber", "sldNum", "11", cx - mx - 1097280, cy - 493776, 1097280, 329184, 950),
-    )
-    # TwoContent（左文本 + 右图表容器 + 页脚/页码）
-    gap = int(0.35 * EMU_PER_INCH)
-    left_w = int(cw * 0.46)
-    right_w = cw - left_w - gap
-    l3 = _layout_xml(
-        "TwoContent", "twoObj",
-        _ph_sp(2, "Title", "title", "0", mx, int(0.42 * EMU_PER_INCH), cw, int(0.85 * EMU_PER_INCH), 2400)
-        + _ph_sp(3, "Left Body", "body", "10", mx, int(1.48 * EMU_PER_INCH), left_w, int(4.80 * EMU_PER_INCH), 1400)
-        + _ph_sp(4, "Right Visual", "pic", "11", mx + left_w + gap, int(1.48 * EMU_PER_INCH), right_w, int(4.80 * EMU_PER_INCH), 1200)
-        + _ph_sp(5, "Footer", "ftr", "12", mx, cy - 493776, int(cw * 0.78), 329184, 950)
-        + _ph_sp(6, "SlideNumber", "sldNum", "13", cx - mx - 1097280, cy - 493776, 1097280, 329184, 950),
-    )
-
-    with zipfile.ZipFile(tpl_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
-        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
-        zf.writestr("ppt/presentation.xml", presentation.encode("utf-8"))
-        zf.writestr("ppt/_rels/presentation.xml.rels", pres_rels.encode("utf-8"))
-        zf.writestr("ppt/presProps.xml", pres_props.encode("utf-8"))
-        zf.writestr("ppt/theme/theme1.xml", theme1.encode("utf-8"))
-        zf.writestr("ppt/slideMasters/slideMaster1.xml", master.encode("utf-8"))
-        zf.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", master_rels.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/slideLayout1.xml", l1.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", l_rels.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/slideLayout2.xml", l2.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/_rels/slideLayout2.xml.rels", l_rels.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/slideLayout3.xml", l3.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/_rels/slideLayout3.xml.rels", l_rels.encode("utf-8"))
+    cx, cy, mx = 12192000, 6858000, int(0.6 * EMU_PER_INCH)
+    cw, gap = cx - 2 * mx, int(0.35 * EMU_PER_INCH)
+    left_w, right_w = int(cw * 0.46), cw - int(cw * 0.46) - gap
+    theme = _theme_xml("AcademicNavy", "1E293B", "0B2545", "F1F5F9", ["134074", "1D4E89", "C59B27", "2A9D8F", "475569", "64748B"], "Microsoft YaHei")
+    m_body = (_rect_sp(2, "TopBar", 0, 0, cx, 91440, "dk2")
+              + _ph_sp(3, "Footer Placeholder", "ftr", "10", mx, cy - 493776, int(cw * 0.78), 329184, 950)
+              + _ph_sp(4, "Slide Number Placeholder", "sldNum", "11", cx - mx - 1097280, cy - 493776, 1097280, 329184, 950))
+    tx_st = ('<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="2400"><a:solidFill><a:schemeClr val="dk2"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle>'
+             '<p:bodyStyle><a:lvl1pPr><a:defRPr sz="1500"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:bodyStyle>'
+             '<p:otherStyle><a:lvl1pPr><a:defRPr sz="1000"><a:solidFill><a:schemeClr val="tx2"/></a:solidFill></a:defRPr></a:lvl1pPr></p:otherStyle></p:txStyles>')
+    l1 = _layout_xml("Cover", "title", _ph_sp(2, "Cover Title", "ctrTitle", "0", mx, int(1.9 * EMU_PER_INCH), cw, int(1.8 * EMU_PER_INCH), 3600)
+                     + _ph_sp(3, "Cover Subtitle", "subTitle", "1", mx, int(4.0 * EMU_PER_INCH), cw, int(1.2 * EMU_PER_INCH), 1900), "dk2")
+    l2 = _layout_xml("Content", "obj", _ph_sp(2, "Title", "title", "0", mx, int(0.42 * EMU_PER_INCH), cw, int(0.85 * EMU_PER_INCH), 2400)
+                     + _ph_sp(3, "Body", "body", "1", mx, int(1.48 * EMU_PER_INCH), cw, int(4.80 * EMU_PER_INCH), 1500)
+                     + _ph_sp(4, "Footer", "ftr", "10", mx, cy - 493776, int(cw * 0.78), 329184, 950)
+                     + _ph_sp(5, "SlideNumber", "sldNum", "11", cx - mx - 1097280, cy - 493776, 1097280, 329184, 950))
+    l3 = _layout_xml("TwoContent", "twoObj", _ph_sp(2, "Title", "title", "0", mx, int(0.42 * EMU_PER_INCH), cw, int(0.85 * EMU_PER_INCH), 2400)
+                     + _ph_sp(3, "Left Body", "body", "10", mx, int(1.48 * EMU_PER_INCH), left_w, int(4.80 * EMU_PER_INCH), 1400)
+                     + _ph_sp(4, "Right Visual", "pic", "11", mx + left_w + gap, int(1.48 * EMU_PER_INCH), right_w, int(4.80 * EMU_PER_INCH), 1200)
+                     + _ph_sp(5, "Footer", "ftr", "12", mx, cy - 493776, int(cw * 0.78), 329184, 950)
+                     + _ph_sp(6, "SlideNumber", "sldNum", "13", cx - mx - 1097280, cy - 493776, 1097280, 329184, 950))
+    _pack_min_pptx(tpl_path, cx, cy, theme, m_body, tx_st, [l1, l2, l3])
 
 
 def _build_blank_logo_template(tpl_path: Path, empty_ea: bool = True) -> None:
-    """合成仅含 Blank 版式且带大页眉横条与左上 Logo 的模板（测试降级避让与空 ea 自动探测）。"""
-    cx, cy = 12192000, 6858000
-    content_types = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
-        '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
-        '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
-        '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
-        '<Override PartName="/ppt/presProps.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"/>'
-        '</Types>'
-    )
-    root_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
-        '</Relationships>'
-    )
-    presentation = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<p:presentation xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
-        '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
-        '<p:sldIdLst/>'
-        f'<p:sldSz cx="{cx}" cy="{cy}" type="screen16x9"/>'
-        '<p:notesSz cx="6858000" cy="9144000"/>'
-        '</p:presentation>'
-    )
-    pres_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>'
-        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps" Target="presProps.xml"/>'
-        '</Relationships>'
-    )
-    ea_val = "" if empty_ea else "Microsoft YaHei"
-    theme1 = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<a:theme xmlns:a="{NS["a"]}" name="BlankBrand">'
-        '<a:themeElements>'
-        '<a:clrScheme name="BlankBrand">'
-        '<a:dk1><a:srgbClr val="111827"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
-        '<a:dk2><a:srgbClr val="1E3A8A"/></a:dk2><a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>'
-        '<a:accent1><a:srgbClr val="2563EB"/></a:accent1><a:accent2><a:srgbClr val="0F766E"/></a:accent2>'
-        '<a:accent3><a:srgbClr val="D97706"/></a:accent3><a:accent4><a:srgbClr val="475569"/></a:accent4>'
-        '<a:accent5><a:srgbClr val="64748B"/></a:accent5><a:accent6><a:srgbClr val="94A3B8"/></a:accent6>'
-        '<a:hlink><a:srgbClr val="1D4ED8"/></a:hlink><a:folHlink><a:srgbClr val="4338CA"/></a:folHlink>'
-        '</a:clrScheme>'
-        '<a:fontScheme name="Minimal">'
-        f'<a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="{ea_val}"/><a:cs typeface=""/></a:majorFont>'
-        f'<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="{ea_val}"/><a:cs typeface=""/></a:minorFont>'
-        '</a:fontScheme>'
-        '<a:fmtScheme name="Basic"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
-        '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
-        '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
-        '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>'
-        '</a:themeElements></a:theme>'
-    )
-    # 顶部 0.9 in 深色横条（非占位符固定保留区！）+ 底部 0.5 in 装饰带
-    header_h = int(0.9 * EMU_PER_INCH)
-    bot_h = int(0.5 * EMU_PER_INCH)
-    master = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<p:sldMaster xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}">'
-        '<p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
-        '<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
-        f'<p:sp><p:nvSpPr><p:cNvPr id="2" name="HeaderBanner"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
-        f'<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{header_h}"/></a:xfrm>'
-        f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="dk2"/></a:solidFill></p:spPr></p:sp>'
-        f'<p:sp><p:nvSpPr><p:cNvPr id="3" name="BottomStrip"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
-        f'<p:spPr><a:xfrm><a:off x="0" y="{cy - bot_h}"/><a:ext cx="{cx}" cy="{bot_h}"/></a:xfrm>'
-        f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="lt2"/></a:solidFill></p:spPr></p:sp>'
-        '</p:spTree></p:cSld>'
-        '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" '
-        'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
-        '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
-        '<p:txStyles/></p:sldMaster>'
-    )
-    master_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
-        '</Relationships>'
-    )
-    l1 = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<p:sldLayout xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}" type="blank">'
-        '<p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
-        '</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>'
-    )
-    l_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
-        '</Relationships>'
-    )
-    pres_props = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentationPr xmlns:a="{NS["a"]}" xmlns:r="{NS["r"]}" xmlns:p="{NS["p"]}"/>'
-    with zipfile.ZipFile(tpl_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
-        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
-        zf.writestr("ppt/presentation.xml", presentation.encode("utf-8"))
-        zf.writestr("ppt/_rels/presentation.xml.rels", pres_rels.encode("utf-8"))
-        zf.writestr("ppt/presProps.xml", pres_props.encode("utf-8"))
-        zf.writestr("ppt/theme/theme1.xml", theme1.encode("utf-8"))
-        zf.writestr("ppt/slideMasters/slideMaster1.xml", master.encode("utf-8"))
-        zf.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", master_rels.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/slideLayout1.xml", l1.encode("utf-8"))
-        zf.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", l_rels.encode("utf-8"))
+    """合成仅含 Blank 版式且带顶部 0.9 in 横条的模板（测试降级避让与空 ea 自动探测）。"""
+    cx, cy, hh, bh = 12192000, 6858000, int(0.9 * EMU_PER_INCH), int(0.5 * EMU_PER_INCH)
+    theme = _theme_xml("BlankBrand", "111827", "1E3A8A", "F8FAFC", ["2563EB", "0F766E", "D97706", "475569", "64748B", "94A3B8"], "" if empty_ea else "Microsoft YaHei")
+    m_body = _rect_sp(2, "HeaderBanner", 0, 0, cx, hh, "dk2") + _rect_sp(3, "BottomStrip", 0, cy - bh, cx, bh, "lt2")
+    _pack_min_pptx(tpl_path, cx, cy, theme, m_body, "<p:txStyles/>", [_layout_xml("Blank", "blank", "")])
 
 
 def _assert_rpr_schema_order(pptx_path: Path) -> None:
@@ -635,13 +457,37 @@ def run_self_test() -> int:
             return s.encode("utf-8")
         _assert_tamper_caught("image_stretch", _m_stretch, ["IMAGE_STRETCHED"])
 
-        # 3. 残留占位符提示词
-        _assert_tamper_caught(
-            "boilerplate",
+        # 3. 模板自带提示词残留：v4 降级为非阻断 WARNING，不拦截退出码 0
+        bp_pptx = work_dir / "warn_boilerplate.pptx"
+        _mutate_pptx(
+            out_pptx, bp_pptx,
             lambda n, d: d.decode("utf-8").replace("实验结果一：宽幅柱状图等比适配（Fig. 1）", "Click to add title").encode("utf-8")
             if n == "ppt/slides/slide4.xml" else d,
-            ["BOILERPLATE_LEAK"],
         )
+        bp_audit = audit_deck(bp_pptx, template_path=tpl, manifest=manifest)
+        assert any(f["code"] == "BOILERPLATE_LEAK" and f["severity"] == "warning" for f in bp_audit["findings"]), "提示词未记录为 WARNING"
+        assert verify_adaptation(bp_pptx, template_path=tpl, manifest_path=out_dir / "adaptation_manifest.json")["overall_status"] == "pass"
+        print("[PASS] Test D-boilerplate_warning: 提示词残留降级为 WARNING 且放行")
+
+        # 3b. 辅助短标签 8.5pt 不误杀为 FONT_TOO_SMALL ERROR
+        aux_pt_pptx = work_dir / "warn_aux_small_pt.pptx"
+        def _m_aux_tag(n: str, d: bytes) -> bytes:
+            if n != "ppt/slides/slide3.xml":
+                return d
+            tag_sp = (
+                '<p:sp><p:nvSpPr><p:cNvPr id="99" name="TextBox 99"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+                '<p:spPr><a:xfrm><a:off x="500000" y="5800000"/><a:ext cx="1600000" cy="260000"/></a:xfrm>'
+                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>'
+                '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="850">'
+                '<a:latin typeface="Calibri"/><a:ea typeface="Noto Sans CJK SC"/></a:rPr><a:t>[1] Ref</a:t></a:r></a:p></p:txBody></p:sp>'
+            )
+            return d.decode("utf-8").replace("</p:spTree>", tag_sp + "</p:spTree>", 1).encode("utf-8")
+        _mutate_pptx(out_pptx, aux_pt_pptx, _m_aux_tag)
+        aux_v = verify_adaptation(aux_pt_pptx, template_path=tpl, manifest_path=out_dir / "adaptation_manifest.json")
+        assert aux_v["overall_status"] == "pass", f"辅助小标签被误杀: {aux_v['errors']}"
+        aux_a = audit_deck(aux_pt_pptx, template_path=tpl, manifest=manifest)
+        assert any(f["code"] == "CAPTION_FONT_TOO_SMALL" and f["severity"] == "warning" for f in aux_a["findings"])
+        print("[PASS] Test D-aux_small_pt: 8.5pt 辅助短标签降为 WARNING 不误杀")
 
         # 4. 正文字号压到 7pt
         def _m_tiny_font(n: str, d: bytes) -> bytes:
@@ -675,12 +521,43 @@ def run_self_test() -> int:
         assert v_xml["overall_status"] == "fail" and not v_xml["checks"]["zip_xml_rels"]["ok"], "XML 损坏未被拦截！"
         print("[PASS] Test D-corrupt_xml: 成功拦截损坏 XML")
 
-        # 8. result.json 缺少 output_contract 键
+        # 8. result.json 缺少 output_contract 必交键 + 自定义 output_contract 形态兼容
         bad_res = work_dir / "bad_result.json"
         write_json(bad_res, {"case_id": "SYNTH-TEST-001", "status": "completed"})
         v_res = verify_adaptation(out_pptx, template_path=tpl, case_json_path=case_json, result_json_path=bad_res)
         assert v_res["overall_status"] == "fail" and not v_res["checks"]["result_contract"]["ok"], "契约缺键未被拦截！"
-        print("[PASS] Test D-missing_contract_key: 成功拦截契约缺键")
+        custom_case = work_dir / "custom_case.json"
+        write_json(custom_case, {
+            "case_id": "CUSTOM-001",
+            "output_contract": {"required_files": ["adapted_deck.pptx"], "description": "demo", "required_keys": ["deck", "summary"]},
+        })
+        custom_ok_res = work_dir / "custom_ok.json"
+        write_json(custom_ok_res, {"case_id": "CUSTOM-001", "status": "completed", "deck": "adapted_deck.pptx", "summary": {}})
+        custom_bad_res = work_dir / "custom_bad.json"
+        write_json(custom_bad_res, {"case_id": "CUSTOM-001", "status": "completed", "deck": "adapted_deck.pptx"})
+        assert verify_adaptation(out_pptx, template_path=tpl, case_json_path=custom_case, result_json_path=custom_ok_res)["overall_status"] == "pass"
+        assert verify_adaptation(out_pptx, template_path=tpl, case_json_path=custom_case, result_json_path=custom_bad_res)["overall_status"] == "fail"
+        print("[PASS] Test D-contract_keys: 缺键拦截且兼容自定义 required_keys/元描述 output_contract")
+
+        # 9. render_report 含疑似空白页预警降级为 WARNING，不阻断退出码 0
+        warn_ren = work_dir / "warn_render.json"
+        write_json(warn_ren, {"render_status": "rendered_with_blank_pages", "pil_qa": {"blank_pages": [2]}})
+        v_ren = verify_adaptation(out_pptx, template_path=tpl, render_report_path=warn_ren)
+        assert v_ren["overall_status"] == "pass" and v_ren["warning_count"] >= 1, f"渲染预警误阻断: {v_ren}"
+        print("[PASS] Test D-render_warning: 渲染疑似空白页预警不阻断")
+
+        # 10. 过渡页/无正文纯图页缺页脚页码降为 INFO
+        trans_pptx = work_dir / "trans_info.pptx"
+        _mutate_pptx(
+            out_pptx, trans_pptx,
+            lambda n, d: re.sub(r'<p:sp><p:nvSpPr><p:cNvPr id="\d+" name="(?:Footer|SlideNumber)".*?</p:sp>', "", d.decode("utf-8"), flags=re.S).encode("utf-8")
+            if n == "ppt/slides/slide2.xml" else d,
+        )
+        trans_man = dict(manifest)
+        trans_man["slides"] = [dict(s, role="section" if s["slide_num"] == 2 else s["role"]) for s in manifest["slides"]]
+        t_aud = audit_deck(trans_pptx, template_path=tpl, manifest=trans_man)
+        assert any(f["slide"] == 2 and f["code"] == "MISSING_PAGE_NUMBER" and f["severity"] == "info" for f in t_aud["findings"])
+        print("[PASS] Test D-transition_info: 过渡页缺页脚页码降为 INFO")
 
         # 非致命预警验证：标题轻微漂移 + 删页码 + 低对比灰字 → 记入 WARNING，不阻断 verify_adaptation 返回 pass
         def _m_warn_only(n: str, d: bytes) -> bytes:
@@ -920,7 +797,7 @@ def run_self_test() -> int:
         else:
             print("[SKIP] Test J: 当前解释器未安装 python-pptx，跳过 11 版式真实模板压测")
 
-        print("[ALL PASS] 全部可执行回归测试（含 4 大算法基准、自动入口、8 项致命篡改拦截）均通过！")
+        print("[ALL PASS] 全部可执行回归测试（含 4 大算法基准、自动入口、7 项致命拦截与非致命告警放行）均通过！")
     return 0
 
 

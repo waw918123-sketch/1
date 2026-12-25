@@ -26,22 +26,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from deck_diff import (
-    _detect_numeric_changes,
-    align_slides,
-    build_diff,
-    lcs_edit_script,
-    render_changelog_md,
-    render_diff_md,
-)
-from deck_edit import (
-    _extract_protected_entities,
-    apply_edits,
-    compress_bullet_knapsack,
-    rollback_version,
-    score_audience_adaptation,
-)
-from deck_generate import generate_deck, select_chart_type
+from deck_diff import build_diff, render_changelog_md, render_diff_md
+from deck_edit import apply_edits, rollback_version
+from deck_generate import generate_deck
 from deck_io import (
     NS,
     _RPR_ORDER,
@@ -49,12 +36,10 @@ from deck_io import (
     atomic_write_text,
     detect_cjk_and_latin_fonts,
     init_result_skeleton,
-    normalize_token_key,
     parse_pptx,
     probe_environment,
     safe_read_json,
     scan_input_dir,
-    scan_terminology_consistency,
     sha256_file,
 )
 from deck_render import compose_before_after_diff, compose_overview_grid, inspect_rendered_png, render_deck
@@ -659,148 +644,77 @@ def run_self_test() -> dict[str, Any]:
             blocked = "cite_original_only" in str(exc) or "source_data" in str(exc)
         record("neg_edit_rejects_bitmap_fabrication", blocked)
 
-        # 12. v3 定量算法消融与选型基准测试
-        # 12a. 实体保真背包压缩 vs 朴素首部截断（同字数预算，含“中段高冗余套话”严格同预算对比）
-        bench_bullets = [
-            ("在本文提出的设定下，我们首先进行了多轮探索实验并记录完整日志，准确率达到 87.3%，显著高于基线 81.2%，见 Fig. 2。", 40),
-            ("值得注意的是，在本文提出的轻量化设定下，准确率达到 87.3%，显著高于基线 81.2%，且满足 p < 0.01，见 Fig. 2。", 46),
-            ("实验表明，在体外 in vitro 条件下药物浓度约 10 μM 时活性下降，仅限本批次样本，详见 Table 2。", 54),
-            ("It is worth noting that we ran extensive routine logging across servers, latency drops from 19.4 ms to 12.5 ms with significant gain, Ref. [1].", 88),
-            ("进一步说明在低噪声条件下误差稳定在 1.2×10⁻⁵ 并满足 q ≤ 0.05，参考 Eq. (1) 推导过程。", 52),
-        ]
-        k_hit = n_hit = ent_tot = budget_met_cnt = 0
-        k_ent_vals = []
-        for text_b, bud in bench_bullets:
-            ents = _extract_protected_entities(text_b)
-            ent_tot += len(ents)
-            k_res = compress_bullet_knapsack(text_b, bud, doc_corpus=[x[0] for x in bench_bullets])
-            if k_res["budget_met"]:
-                budget_met_cnt += 1
-            naive_txt = text_b[:bud]
-            knorm, nnorm = normalize_token_key(k_res["text"]), normalize_token_key(naive_txt)
-            k_hit += sum(1 for _, k, _ in ents if k in knorm)
-            n_hit += sum(1 for _, k, _ in ents if k in nnorm)
-            k_ent_vals.append(k_res["info_entropy_retained"])
-        k_rate = k_hit / max(ent_tot, 1)
-        n_rate = n_hit / max(ent_tot, 1)
-        record(
-            "bench_knapsack_vs_naive_truncation",
-            k_rate == 1.0 and k_rate > n_rate and budget_met_cnt == len(bench_bullets),
-            f"entities={ent_tot}, budget_met={budget_met_cnt}/{len(bench_bullets)}, knapsack_retention={k_rate*100:.1f}%, naive_trunc_retention={n_rate*100:.1f}%, avg_entropy={sum(k_ent_vals)/len(k_ent_vals):.3f}",
-        )
-
-        # 12b. 重排 + 改写 + 增删混合场景下的 SimHash/Jaccard + 匈牙利对齐准确率 100% + LCS 最小编辑脚本
-        def _mk_sl(idx: int, sid: str, title: str, text: str) -> dict[str, Any]:
-            return {"index": idx, "slide_id": sid, "title": title, "text": text, "notes_text": "", "raw_sha256": f"raw_{sid}"}
-        b_slides = [
-            _mk_sl(1, "b1", "研究背景与核心问题", "大语言模型推理显存开销大，急需轻量化加速方案。"),
-            _mk_sl(2, "b2", "方法框架与剪枝设计", "两阶段结构化剪枝将显存降至 4.2 GB，保持精度。"),
-            _mk_sl(3, "b3", "核心消融实验结果", "准确率达到 87.3%，基线 81.2%，延迟 12.5 ms。"),
-            _mk_sl(4, "b4", "即将删除的旧版附录", "旧实验记录 2022 初步测试数据已废弃。"),
-        ]
-        a_slides = [
-            _mk_sl(1, "a1", "方法框架与剪枝设计", "两阶段结构化剪枝将显存降至 4.2 GB，保持精度。"),  # moved (b2 -> a1)
-            _mk_sl(2, "a2", "研究背景与核心问题", "大语言模型推理显存开销大，急需轻量化加速方案。"),  # moved (b1 -> a2)
-            _mk_sl(3, "a3", "核心消融实验结果", "准确率达到 87.3%，基线 81.2%，延迟 12.5 ms，补充 Fig. 2 说明。"),  # modified (b3 -> a3)
-            _mk_sl(4, "a4", "全新交叉验证展望", "未来将开展跨机构临床部署与安全审计。"),  # added
-        ]
-        al_pairs = align_slides(b_slides, a_slides, use_slide_id=False)
-        got_map = {
-            (p["before"]["slide_id"] if p["before"] else None, p["after"]["slide_id"] if p["after"] else None)
-            for p in al_pairs
-        }
-        expected_map = {("b2", "a1"), ("b1", "a2"), ("b3", "a3"), (None, "a4"), ("b4", None)}
-        ses = lcs_edit_script(["A", "B", "C", "D"], ["A", "X", "C", "D", "E"])
-        record(
-            "bench_simhash_lcs_alignment_mixed",
-            got_map == expected_map and ses["edit_distance"] == 3,
-            f"exact_align={len(got_map & expected_map)}/{len(expected_map)}, lcs_edit_dist={ses['edit_distance']}",
-        )
-
-        # 12c. 语义级科学数值漂移检测（p<0.01→p<0.05、μM→mM、0.05→0.5、符号翻转、限定词删除 + 等价单位换算零误报）
-        d_pval = _detect_numeric_changes(["p<0.01"], ["p<0.05"])
-        d_unit = _detect_numeric_changes(["10μM"], ["10mM"])
-        d_mag = _detect_numeric_changes(["0.05"], ["0.5"])
-        d_sign = _detect_numeric_changes(["+3.2%"], ["-3.2%"])
-        d_qual = _detect_numeric_changes([], [], before_text="体外 in vitro 结果显著", after_text="结果很好")
-        d_equiv = _detect_numeric_changes(["1000μM"], ["1mM"])
-        # 再经 verify_edits.py 端到端硬拦截 p<0.01->p<0.05 与 μM->mM
-        neg_pval = root / "neg_pval.pptx"
-        _tamper_zip_replace(work_pptx, neg_pval, "ppt/slides/slide2.xml", lambda b: b.replace(b"p &lt; 0.01", b"p &lt; 0.05"))
-        r_pval = verify_deck(deck_pptx=neg_pval, before_pptx=base_pptx)
-        drift_ok = (
-            any(x["kind"] == "pvalue_threshold_shift" for x in d_pval["drifts"])
-            and any(x["kind"] == "unit_scale_shift" for x in d_unit["drifts"])
-            and any(x["kind"] == "magnitude_shift" for x in d_mag["drifts"])
-            and any(x["kind"] == "sign_flip" for x in d_sign["drifts"])
-            and {"in vitro", "显著"}.issubset(set(d_qual["qualifier_dropped"]))
-            and len(d_equiv["drifts"]) == 0
-            and (not r_pval["passed"])
-            and any(not c["passed"] and c["check"] == "no_semantic_numeric_or_qualifier_drift" for c in r_pval["checks"])
-        )
-        record(
-            "bench_semantic_numeric_drift_detection",
-            drift_ok,
-            f"pval={d_pval['drifts'][0]['kind']}, unit={d_unit['drifts'][0]['kind']}, mag={d_mag['drifts'][0]['kind']}, sign={d_sign['drifts'][0]['kind']}, equiv_drifts={len(d_equiv['drifts'])}, verify_blocked={not r_pval['passed']}",
-        )
-
-        # 12d. 自动图表选型矩阵（拒绝饼图展示时间序列/负值/多组占比）+ 散点图端到端生成校验
-        s_cat = select_chart_type(["A", "B", "C"], [{"name": "Acc", "values": [70.0, 81.2, 87.3]}], "Method", "auto")
-        s_time = select_chart_type(["2021", "2022", "2023", "2024"], [{"name": "Score", "values": [60.0, 68.0, 75.0, 83.0]}], "Year", "pie")
-        s_neg = select_chart_type(["G1", "G2", "G3"], [{"name": "Delta", "values": [-12.3, 5.1, 8.2]}], "Group", "pie")
-        s_stack = select_chart_type(["M1", "M2"], [{"name": "PartA", "values": [60.0, 45.0]}, {"name": "PartB", "values": [40.0, 55.0]}], "Model", "pie")
-        s_xy = select_chart_type(["12.5", "3.1", "8.7", "21.0"], [{"name": "Error", "values": [0.4, 0.9, 0.6, 0.2]}], "Latency", "auto", title_hint="Latency vs Error scatter")
-        # 端到端生成散点图并校验完整性与 point_count > 0
-        sc_outline = root / "scatter_outline.json"
-        atomic_write_json(sc_outline, {
-            "deck_title": "散点图验证",
-            "slides": [{
-                "role": "results",
-                "title": "延迟与误差相关性",
-                "bullets": ["双连续变量自动选型散点图。"],
-                "chart": {
-                    "chart_id": "sc_1", "chart_policy": "redraw_from_data", "kind": "auto",
-                    "title": "Latency vs Error scatter",
-                    "data": {"categories": ["12.5", "3.1", "8.7", "21.0"], "series": [{"name": "Error", "values": [0.4, 0.9, 0.6, 0.2]}]},
-                    "caption": "Fig. S1：散点分布。",
-                },
-            }],
+        # 12. v4 非致命告警不阻断退出码 0 + 定制 output_contract 元说明键 + Fig.3 归一化校验
+        warn_dir = root / "warn_case"
+        warn_dir.mkdir()
+        warn_case = warn_dir / "case.json"
+        atomic_write_json(warn_case, {
+            "case_id": "WARN-META-004",
+            "output_contract": {
+                "description": "定制元说明键，不应被误判为必交字段",
+                "format": "json",
+                "notes": "仅说明用途",
+                "editable_deck": "required",
+            },
         })
-        sc_pptx = root / "scatter_test.pptx"
-        generate_deck(sc_outline, sc_pptx, manifest_dir=root / "sc_meta")
-        sc_parsed = parse_pptx(sc_pptx)
-        sc_pts = sc_parsed["slides"][0]["charts"][0]["point_count"] if sc_parsed["slides"][0]["charts"] else 0
-        chart_sel_ok = (
-            s_cat["kind"] == "bar"
-            and s_time["kind"] == "line" and "pie" in s_time["rejected_types"] and s_time["auto_overridden_from"] == "pie"
-            and "pie" in s_neg["rejected_types"] and s_neg["auto_overridden_from"] == "pie"
-            and s_stack["kind"] == "stacked_bar" and "pie" in s_stack["rejected_types"]
-            and s_xy["kind"] == "scatter" and sc_pts == 4
+        warn_res = warn_dir / "result.json"
+        atomic_write_json(warn_res, {
+            "case_id": "WARN-META-004",
+            "status": "partial",
+            "sources": ["deck.pptx"],
+            "uncertainty": ["无 LibreOffice"],
+            "change_records": [],
+            "editable_deck": "deck.pptx",
+        })
+        warn_rr = warn_dir / "render_report.json"
+        atomic_write_json(warn_rr, {
+            "render_status": "unavailable_fallback_svg",
+            "layout_warnings": [{"slide_index": 2, "shape": "Body", "type": "text_overflow_estimated"}],
+            "fonts_missing_risk": [],
+        })
+        # Fig. 3 -> Fig.3 应视作等价引用，不触发假阳性 citation_integrity 阻断
+        cit_norm_pptx = warn_dir / "cit_norm.pptx"
+        _tamper_zip_replace(work_pptx, cit_norm_pptx, "ppt/slides/slide4.xml", lambda b: b.replace(b"Fig. 3", b"Fig.3"))
+        r_warn = verify_deck(
+            deck_pptx=cit_norm_pptx,
+            before_pptx=base_pptx,
+            chart_manifest_path=warn_dir / "missing_cm.json",
+            source_anchors_path=None,
+            case_json_path=warn_case,
+            result_json_path=warn_res,
+            render_report_path=warn_rr,
         )
-        record(
-            "bench_chart_auto_selection_matrix",
-            chart_sel_ok,
-            f"cat={s_cat['kind']}, time={s_time['kind']}(rej_pie={s_time['auto_overridden_from']}), neg={s_neg['kind']}, stack={s_stack['kind']}, xy={s_xy['kind']}(pts={sc_pts})",
+        cli_warn = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT_DIR / "verify_edits.py"),
+                "--deck", str(cit_norm_pptx),
+                "--before", str(base_pptx),
+                "--chart-manifest", str(warn_dir / "missing_cm.json"),
+                "--case-json", str(warn_case),
+                "--result-json", str(warn_res),
+                "--render-report", str(warn_rr),
+                "--out", str(warn_dir / "vr.json"),
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
         )
-
-        # 12e. 多受众自适应评分与全册跨页术语变体扫描
-        base_note = "准确率 87.3%，显著高于基线 81.2%，详见 Table 1。"
-        rev_note = "[受众定位：评审专家] 聚焦基线对照、消融样本量、统计显著性与适用边界局限。\n" + base_note
-        pub_note = "[受众定位：公众/跨学科] 好比把复杂流程简化一半，意味着现实应用更省力。\n" + base_note
-        rev_s = score_audience_adaptation(rev_note, "reviewer", baseline_text=base_note)
-        rev_cross = score_audience_adaptation(pub_note, "reviewer", baseline_text=base_note)
-        term_deck = {"slides": [
-            {"index": 1, "slide_id": "1", "text": "LLM 在医疗问答中的表现", "notes_text": ""},
-            {"index": 2, "slide_id": "2", "text": "大语言模型部署延迟 12.5 ms", "notes_text": ""},
-        ]}
-        tm = scan_terminology_consistency(term_deck)
-        llm_hit = next((f for f in tm["findings"] if f["concept"] == "LLM"), None)
+        # 若真缺必交键 editable_deck，仍必须硬拦截返回退出码 1
+        bad_meta_res = warn_dir / "bad_meta_result.json"
+        atomic_write_json(bad_meta_res, {
+            "case_id": "WARN-META-004",
+            "status": "partial",
+            "sources": [],
+            "uncertainty": [],
+            "change_records": [],
+        })
+        r_miss_req = verify_deck(deck_pptx=work_pptx, case_json_path=warn_case, result_json_path=bad_meta_res)
+        w_set = set(r_warn.get("warnings", []))
+        expected_w = {"render_report_status", "source_anchors_provided", "chart_manifest_optional_fields", "output_contract_meta_keys"}
         record(
-            "bench_audience_scoring_and_terminology",
-            rev_s["numeric_fidelity"] == 1.0 and rev_s["qualifier_fidelity"] == 1.0
-            and rev_s["total_score"] > rev_cross["total_score"]
-            and llm_hit is not None and llm_hit["undefined_before_use"],
-            f"rev_score={rev_s['total_score']} vs mismatch={rev_cross['total_score']}, llm_undefined={llm_hit['undefined_before_use'] if llm_hit else False}",
+            "verifier_warnings_do_not_block_exit_zero",
+            r_warn["passed"] and cli_warn.returncode == 0
+            and expected_w.issubset(w_set)
+            and (not r_miss_req["passed"]) and any(not c["passed"] and c["check"] == "result_json_contract" for c in r_miss_req["checks"]),
+            f"cli_rc={cli_warn.returncode}, warnings={sorted(w_set)}, miss_req_blocked={not r_miss_req['passed']}",
         )
 
         # 13. CLI 子进程端到端 smoke 检查（run_case.py 与 verify_edits.py）

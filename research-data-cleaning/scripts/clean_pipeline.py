@@ -51,11 +51,8 @@ from inspect_inputs import (  # noqa: E402
     US_THOUSANDS_RE,
     decode_bytes_with_report,
     detect_header_offset,
-    extract_case_id,
-    extract_contract_obj,
     extract_contract_keys,
     inspect_directory,
-    repair_cell_mojibake,
     sha256_file,
     sniff_delimiter,
 )
@@ -103,50 +100,22 @@ DEFAULT_STANDARD_UNIT_RULES: dict[str, Any] = {
     "L->mL": "1000",
     "mL->L": "0.001",
     "uL->mL": "0.001",
-    "mM->uM": "1000",
-    "uM->mM": "0.001",
-    "uM->nM": "1000",
-    "nM->uM": "0.001",
-    "mM->nM": "1000000",
-    "nM->mM": "0.000001",
-    "mol/L->mM": "1000",
     "C->K": {"scale": "1", "offset": "273.15"},
     "°C->K": {"scale": "1", "offset": "273.15"},
-    "℃->K": {"scale": "1", "offset": "273.15"},
     "K->C": {"scale": "1", "offset": "-273.15"},
     "K->°C": {"scale": "1", "offset": "-273.15"},
     "pH->H+": {"nonlinear": True, "note": "pH 为对数尺度，拒绝盲做仿射转换"},
     "dB->ratio": {"nonlinear": True, "note": "dB 为对数尺度，拒绝盲做仿射转换"},
 }
 
-_UNIT_ALIAS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"^(?:℃|°C|degC|deg\.?C)$", re.IGNORECASE), "C"),
-    (re.compile(r"^([a-zA-Z]+)mol/L$"), r"\1M"),
-    (re.compile(r"^([a-zA-Z]+)/l$"), r"\1/L"),
-    (re.compile(r"^([a-zA-Z]+)/ml$"), r"\1/mL"),
-    (re.compile(r"^([a-zA-Z]+)l$"), r"\1L"),
-]
-
 
 def norm_unit_str(unit: str) -> str:
-    """规范化科研单位常见别名（保留大小写语义与模糊单位 ppm/ppb 拒绝猜基准）。"""
+    """仅规范化希腊微符号、温度度符与空白，保留大小写语义（如 mL vs ml、mg vs Mg）。"""
     u = unit.strip()
     u = u.replace("\u00b5", "u").replace("\u03bc", "u").replace("μ", "u").replace("µ", "u")
-    u = u.replace("℃", "C").replace("°C", "C").replace("⁻", "-").replace("¹", "1").replace("²", "2").replace("³", "3")
-    u = u.replace("·", " ").replace("•", " ")
     u = CONTROL_CHAR_RE.sub("", u)
-    u = INVISIBLE_CHARS_RE.sub(" ", u)
-    # 常见指数写法：mg l-1 / mg L^-1 / mg per L -> mg/L
-    u = re.sub(r"\s+per\s+", "/", u, flags=re.IGNORECASE)
-    u = re.sub(r"\s*([a-zA-Z]+)\s+([a-zA-Z]+)\s*\^?\s*-\s*1$", r"\1/\2", u)
-    u = re.sub(r"\s+", "", u)
-    # 统一常用摩尔浓度与体积大小写别名（不改变 Mg vs mg、M vs m）
-    u = re.sub(r"^([umUnnp]?)(?:mol/L|mol/l)$", lambda m: ("u" if m.group(1) in ("u", "U") else m.group(1)) + "M", u)
-    u = re.sub(r"^([kKmunp]?g)/([mMuU]?)[lL]$", lambda m: f"{m.group(1)}/{m.group(2).lower()}L", u)
-    if re.match(r"^(?:degC|deg\.?C)$", u, re.IGNORECASE):
-        u = "C"
-    # 不猜测 ppm / ppb（可能为质量比或体积比）
-    return u
+    u = INVISIBLE_CHARS_RE.sub("", u)
+    return re.sub(r"\s+", "", u)
 
 
 def _parse_affine_spec(val: Any) -> AffineRule:
@@ -717,56 +686,20 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
             extra_num_sentinels = ccfg.get("sentinel_numeric_override")
 
             col_stats[col]["total_rows_seen"] += 1
-            work_val = raw_val
-            moji_repairs: list[str] = []
-            if glob_cfg.get("repair_cell_mojibake", True):
-                work_val, moji_repairs = repair_cell_mojibake(raw_val)
-                if moji_repairs:
-                    post_decode_cell_repairs["mojibake_repaired_cells"] += 1
-                    col_stats[col]["mojibake_repaired"] += 1
-                    change_log.append({
-                        "source_line_1based": src_line,
-                        "column": col,
-                        "action": "mojibake_repaired",
-                        "reason": ",".join(moji_repairs),
-                        "old_value": raw_val,
-                        "new_value": work_val,
-                    })
-            if CONTROL_CHAR_RE.search(work_val):
+            if CONTROL_CHAR_RE.search(raw_val):
                 post_decode_cell_repairs["control_chars_cells"] += 1
-            if INVISIBLE_CHARS_RE.search(work_val):
+            if INVISIBLE_CHARS_RE.search(raw_val):
                 post_decode_cell_repairs["invisible_or_nbsp_cells"] += 1
-            if any("\uff01" <= ch <= "\uff5e" for ch in work_val):
+            if any("\uff01" <= ch <= "\uff5e" for ch in raw_val):
                 post_decode_cell_repairs["fullwidth_cells"] += 1
-
-            # 仅对数值/日期/布尔列、空值或显式声明 missing_codes 的文本列执行缺失/哨兵归空，
-            # 防止把普通备注文本列里的“低于检出限”字样误判为数值缺失。
-            is_typed_non_text = ctype in ("decimal", "float", "integer", "number", "date", "boolean")
-            explicit_str_missing = {
-                unicodedata.normalize("NFKC", str(x)).strip().lower()
-                for x in (ccfg.get("missing_codes") or [])
-            }
-            if is_typed_non_text:
-                miss_cat, _ = classify_sentinel(work_val, sentinel_lookup, extra_num_sentinels)
-            elif work_val == "":
-                miss_cat = "empty"
-            elif work_val.strip() == "":
-                miss_cat = "whitespace_only"
-            elif explicit_str_missing and unicodedata.normalize("NFKC", work_val).strip().lower() in explicit_str_missing:
-                miss_cat = "missing"
-            else:
-                miss_cat = None
-
+            miss_cat, _ = classify_sentinel(raw_val, sentinel_lookup, extra_num_sentinels)
             # 数值哨兵带内嵌单位（如 "-999 mg/L"）仍按哨兵分类，绝不影响 "0 mg/L"
             if miss_cat is None and ctype in ("decimal", "float", "integer", "number"):
-                m_su = EMBEDDED_NUM_UNIT_RE.match(normalize_text(work_val, True, True, False, True, True))
+                m_su = EMBEDDED_NUM_UNIT_RE.match(normalize_text(raw_val, True, True, False, True, True))
                 if m_su:
                     cand_cat, _ = classify_sentinel(m_su.group(1), sentinel_lookup, extra_num_sentinels)
                     if cand_cat == "sentinel_numeric":
                         miss_cat = "sentinel_numeric"
-            # 后续清洗使用乱码修复后的 work_val，但 __raw 始终保留未触碰的 raw_val
-            raw_val_orig = raw_val
-            raw_val = work_val
 
             if miss_cat is not None:
                 # 缺失 / 未检出 / 低于检出限 / 哨兵值：绝不填补，统一输出空值并保留语义标签
@@ -775,17 +708,17 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
                 col_stats[col][f"missing_cat:{miss_cat}"] += 1
                 if miss_cat == "sentinel_numeric":
                     col_stats[col]["sentinel_converted_to_null"] += 1
-                if raw_val_orig != "" or miss_cat != "empty":
+                if raw_val != "" or miss_cat != "empty":
                     change_log.append({
                         "source_line_1based": src_line,
                         "column": col,
                         "action": "classify_missing_no_impute",
                         "reason": miss_cat,
-                        "old_value": raw_val_orig,
+                        "old_value": raw_val,
                         "new_value": "",
                     })
                 if preserve_raw:
-                    out_row[f"{col}{raw_suffix}"] = raw_val_orig
+                    out_row[f"{col}{raw_suffix}"] = raw_val
                     out_row[f"{col}{status_suffix}"] = status
                 continue
 
@@ -865,7 +798,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
                         "new_unit": target_unit if (expr_kind and status.startswith("affine_converted")) else src_unit,
                     })
                     if preserve_raw:
-                        out_row[f"{col}{raw_suffix}"] = raw_val_orig
+                        out_row[f"{col}{raw_suffix}"] = raw_val
                         out_row[f"{col}{status_suffix}"] = status
                     continue
 
@@ -976,7 +909,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
 
                 out_row[col] = out_val_str
                 if preserve_raw:
-                    out_row[f"{col}{raw_suffix}"] = raw_val_orig
+                    out_row[f"{col}{raw_suffix}"] = raw_val
                     out_row[f"{col}{status_suffix}"] = status
 
             elif ctype == "date":
@@ -999,7 +932,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
                         "new_value": dp["value"],
                     })
                 if preserve_raw:
-                    out_row[f"{col}{raw_suffix}"] = raw_val_orig
+                    out_row[f"{col}{raw_suffix}"] = raw_val
                     out_row[f"{col}{status_suffix}"] = status
 
             elif ctype == "boolean":
@@ -1022,7 +955,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
                         "new_value": val_b,
                     })
                 if preserve_raw:
-                    out_row[f"{col}{raw_suffix}"] = raw_val_orig
+                    out_row[f"{col}{raw_suffix}"] = raw_val
                     out_row[f"{col}{status_suffix}"] = status
 
             else:
@@ -1086,7 +1019,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
 
                 out_row[col] = s_val
                 if preserve_raw:
-                    out_row[f"{col}{raw_suffix}"] = raw_val_orig
+                    out_row[f"{col}{raw_suffix}"] = raw_val
                     out_row[f"{col}{status_suffix}"] = status
 
         # 单位列同步更新为目标标准单位（保留 __raw 与变更记录），避免已换算行因单位写法不同误触发主键冲突
@@ -1399,7 +1332,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
     quality_report = {
         "schema_version": "research-data-cleaning/quality_report/v1",
         "case_id": rules.get("case_id"),
-        "input_file": input_path.name,
+        "input_file": str(input_path),
         "input_sha256": input_sha256,
         "detected_encoding": used_encoding,
         "post_decode_audit": post_decode_audit,
@@ -1435,7 +1368,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
         f"# 数据质量报告（{quality_report['case_id']}）",
         "",
         "## 1. 输入与行守恒核对",
-        f"- 输入文件：`{input_path.name}`",
+        f"- 输入文件：`{input_path}`",
         f"- 输入 SHA256：`{input_sha256}`",
         f"- 解码方式：`{used_encoding}`，分隔符：`{repr(delimiter)}`",
         f"- 跳过表前说明行：{len(preamble_rows)}",
@@ -1481,11 +1414,11 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
         "executed_at_utc": datetime.now(timezone.utc).isoformat(),
         "python_version": sys.version.split()[0],
         "seed": rules.get("seed", 0),
-        "input_file": input_path.name,
+        "input_file": str(input_path),
         "input_sha256": input_sha256,
-        "rules_file": rules_path.name,
+        "rules_file": str(rules_path),
         "rules_sha256": sha256_file(rules_path),
-        "replay_command": f"python3 {Path(__file__).name} --rules {rules_applied_path.name} --input {input_path.name} --out-dir ./output",
+        "replay_command": f"python {Path(__file__).name} --rules {rules_applied_path.name} --input {input_path} --out-dir {out_dir}",
         "output_files": output_files,
         "row_conservation_ok": row_conservation_ok,
         "warnings": warnings,
@@ -1510,15 +1443,11 @@ def draft_rules_from_input(input_dir: Path, inspection: dict[str, Any], out_dir:
     if not tables:
         raise FileNotFoundError(f"输入目录未发现可自动清洗的 CSV/TSV/TXT 表格: {input_dir}")
     primary_file = tables[0]
+    table_path = input_dir / primary_file["relative_path"]
     t_ins = primary_file["inspection"]
 
-    # 合并字典（兼容 dictionary / data_dictionary / schema / fields 及目录内 *dict*.json）
-    dict_obj: dict[str, Any] = (
-        case_obj.get("dictionary")
-        or case_obj.get("data_dictionary")
-        or case_obj.get("schema")
-        or ({ "fields": case_obj["fields"] } if isinstance(case_obj.get("fields"), (dict, list)) else {})
-    )
+    # 合并字典（优先 case.json 内嵌 dictionary/data_dictionary，其次目录中 *dict*.json）
+    dict_obj: dict[str, Any] = case_obj.get("dictionary") or case_obj.get("data_dictionary") or {}
     if not dict_obj:
         for f in inspection.get("files", []):
             if "dict" in f["relative_path"].lower() and f["extension"] == ".json":
@@ -1536,7 +1465,6 @@ def draft_rules_from_input(input_dir: Path, inspection: dict[str, Any], out_dir:
         fields = [{"name": k, **v} if isinstance(v, dict) else {"name": k} for k, v in fields.items()]
 
     raw_headers = [h.strip().lstrip("\ufeff") for h in t_ins.get("headers_raw", [])]
-    col_profile_by_name = {c["trimmed_header"]: c for c in t_ins.get("columns", [])}
     for fld in fields:
         if not isinstance(fld, dict) or not fld.get("name"):
             continue
@@ -1544,17 +1472,9 @@ def draft_rules_from_input(input_dir: Path, inspection: dict[str, Any], out_dir:
         for alias in fld.get("raw_aliases") or []:
             if alias in raw_headers:
                 header_map[alias] = cname
-        dtype = str(fld.get("data_type") or fld.get("type") or "").lower()
-        has_num_clue = (
-            dtype in ("float", "number", "numeric", "decimal", "int", "integer")
-            or fld.get("physical_min") is not None
-            or fld.get("physical_max") is not None
-            or fld.get("unit") is not None
-            or fld.get("target_unit") is not None
-            or fld.get("unit_column") is not None
-        )
+        dtype = str(fld.get("data_type") or fld.get("type") or "string").lower()
         cc: dict[str, Any] = {
-            "type": "decimal" if has_num_clue else ("date" if "date" in dtype else ("boolean" if "bool" in dtype else "string")),
+            "type": "decimal" if dtype in ("float", "number", "numeric", "decimal", "int", "integer") else ("date" if "date" in dtype else ("boolean" if "bool" in dtype else "string")),
         }
         if cc["type"] == "decimal":
             cc.update({
@@ -1574,48 +1494,32 @@ def draft_rules_from_input(input_dir: Path, inspection: dict[str, Any], out_dir:
                 cc["physical_max"] = fld["physical_max"]
         if fld.get("allowed_values") is not None:
             cc["allowed_values"] = fld["allowed_values"]
-        if fld.get("missing_codes") is not None:
-            cc["missing_codes"] = fld["missing_codes"]
         if fld.get("semantic_role") == "primary_key" and cname not in pk_cols:
             pk_cols.append(cname)
         columns_cfg[cname] = cc
 
-    # 对字典未覆盖的列做高缺失 <LOD 数值线索升级（即使 ≥50% 为 <LOD/ND/缺失，只要含任一数值/零值/删失不等式线索即升为 decimal）
-    numeric_evidence_kinds = (
-        "numeric_clean", "numeric_dirty", "numeric_with_unit", "true_zero",
-        "true_zero_with_unit", "uncertainty_expr", "interval_expr", "range_expr",
-        "mean_sd_expr", "censored_bound",
-    )
-    for cname, cprof in col_profile_by_name.items():
-        if cname in columns_cfg:
-            continue
-        vk = cprof.get("value_kinds", {})
-        if any(k.startswith("date:") for k in vk):
-            columns_cfg[cname] = {"type": "date", "ambiguous_slash_order": "error", "output_format": "%Y-%m-%d"}
-        elif sum(vk.get(k, 0) for k in numeric_evidence_kinds) > 0:
-            columns_cfg[cname] = {
-                "type": "decimal",
-                "decimal_format": "auto",
-                "parse_aggregate_expressions": True,
-                "unit_conversion_strict": True,
-                "outlier_action": "flag",
-            }
-        # 若纯文本列仅含“低于检出限”字样而无任何数值/字典/单位线索，保持 string（不误判为数值缺失）
+    # 对字典未覆盖但探查明显为数值/日期的列做保守推断（不强制猜单位）
+    if not columns_cfg:
+        for c in t_ins.get("columns", []):
+            cname = c["trimmed_header"]
+            vk = c.get("value_kinds", {})
+            if any(k.startswith("date:") for k in vk):
+                columns_cfg[cname] = {"type": "date", "ambiguous_slash_order": "error", "output_format": "%Y-%m-%d"}
+            elif sum(vk.get(k, 0) for k in ("numeric_clean", "numeric_dirty", "numeric_with_unit", "true_zero", "true_zero_with_unit", "uncertainty_expr", "interval_expr", "range_expr")) > 0:
+                columns_cfg[cname] = {"type": "decimal", "decimal_format": "auto", "parse_aggregate_expressions": True, "unit_conversion_strict": True, "outlier_action": "flag"}
 
     # 合并 case.json / 工单显式单位规则（保留默认 SI 规则）
-    workorder = case_obj.get("cleaning_workorder") or case_obj.get("workorder") or {}
     unit_rules = dict(DEFAULT_STANDARD_UNIT_RULES)
-    extra_units = case_obj.get("unit_conversions") or (workorder.get("unit_conversions") if isinstance(workorder, dict) else {}) or {}
+    extra_units = case_obj.get("unit_conversions") or (case_obj.get("cleaning_workorder") or {}).get("unit_conversions") or {}
     if isinstance(extra_units, dict):
         unit_rules.update(extra_units)
 
     return {
         "schema_version": "research-data-cleaning/rules/v1",
-        "case_id": extract_case_id(case_obj) or "auto_case",
-        "_review_notice": "本规则由 --auto 生成草案，请 Agent 务必对照 task.md / workorder / 数据字典逐条复核主键维度、单位规则与异常处置后再确认终稿。",
+        "case_id": case_obj.get("case_id") or "auto_case",
         "seed": 0,
         "input": {
-            "path": primary_file["relative_path"],
+            "path": str(table_path),
             "encoding": "auto",
             "delimiter": "auto",
             "header_row_1based": "auto",
@@ -1625,7 +1529,7 @@ def draft_rules_from_input(input_dir: Path, inspection: dict[str, Any], out_dir:
             "ragged_row_policy": "quarantine",
         },
         "output": {
-            "dir": "output",
+            "dir": str(out_dir),
             "table_filename": "cleaned_table.csv",
             "quarantine_filename": "quarantine_rows.csv",
             "preserve_raw_columns": True,
@@ -1634,7 +1538,6 @@ def draft_rules_from_input(input_dir: Path, inspection: dict[str, Any], out_dir:
         "global_cleaning": {
             "strip_whitespace": True,
             "strip_invisible_chars": True,
-            "repair_cell_mojibake": True,
             "never_impute_missing": True,
         },
         "columns": columns_cfg,
@@ -1669,67 +1572,46 @@ def run_auto_pipeline(input_dir: Path, work_dir: Path, out_dir: Path) -> int:
     rules_path = work_dir / "rules.json"
     rules_path.write_text(json.dumps(rules, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    res = run_cleaning(rules_path, out_dir_override=out_dir, input_override=input_dir / rules["input"]["path"])
+    res = run_cleaning(rules_path, out_dir_override=out_dir)
     qr = res["quality_report"]
     ra = qr["row_accounting"]
 
-    # 组装严格保留原始 case_id 与全部 output_contract / required_outputs / output_fields 键的 result.json
+    # 组装严格保留原始 case_id 与全部 output_contract 键的 result.json
     meta = inspection.get("case_metadata") or {}
     req_keys = extract_contract_keys(meta.get("output_contract"))
-    auto_values: dict[str, Any] = {
+    result_obj: dict[str, Any] = {k: None for k in req_keys}
+    status = "completed" if (ra["quarantined_and_dedup_rows"] == 0 and not qr["warnings"]) else "completed_with_quarantines"
+    uncertainty = list(qr["warnings"])
+    if ra["dedup_conflict_quarantined_rows"] > 0:
+        uncertainty.append(f"存在主键冲突隔离行 {ra['dedup_conflict_quarantined_rows']} 条，详见 quarantine_rows.csv 与 quality_report.json")
+    if ra["ragged_rows_seen"] > 0:
+        uncertainty.append(f"存在列数错位隔离行 {ra['ragged_rows_seen']} 条")
+    result_obj.update({
         "case_id": meta.get("case_id") or qr.get("case_id"),
-        "status": "completed" if (ra["quarantined_and_dedup_rows"] == 0 and not qr["warnings"]) else "completed_with_quarantines",
+        "status": status,
         "sources": [{"path": f["relative_path"], "sha256": f["sha256"], "size_bytes": f["size_bytes"]} for f in inspection.get("files", [])],
-        "uncertainty": list(qr["warnings"]),
+        "uncertainty": uncertainty,
         "cleaned_table_path": "cleaned_table.csv",
         "quality_report_path": "quality_report.json",
         "quarantine_path": "quarantine_rows.csv",
         "change_records": {"event_count": qr["change_log_event_count"], "path": "change_log.jsonl"},
         "row_accounting": ra,
-    }
-    if ra["dedup_conflict_quarantined_rows"] > 0:
-        auto_values["uncertainty"].append(f"存在主键冲突隔离行 {ra['dedup_conflict_quarantined_rows']} 条，详见 quarantine_rows.csv 与 quality_report.json")
-    if ra["ragged_rows_seen"] > 0:
-        auto_values["uncertainty"].append(f"存在列数错位隔离行 {ra['ragged_rows_seen']} 条")
-
-    contract_coverage: dict[str, str] = {}
-    result_obj: dict[str, Any] = {}
-    for k in req_keys:
-        if k in auto_values:
-            result_obj[k] = auto_values[k]
-            contract_coverage[k] = "present" if k in ("case_id", "status", "sources") else "auto_filled"
-        else:
-            result_obj[k] = None
-            contract_coverage[k] = "unresolved"
-    result_obj.update(auto_values)
-    result_obj["contract_coverage"] = contract_coverage
-
-    unresolved_keys = [k for k, st in contract_coverage.items() if st == "unresolved"]
-    if unresolved_keys:
-        result_obj["status"] = "partial"
-        result_obj["uncertainty"].append(f"尚有未解析契约字段需结合工单回填: {unresolved_keys}")
-
+    })
     result_path = out_dir / "result.json"
     result_path.write_text(json.dumps(result_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # 独立一致性对账（传入真实 input_dir 校验 SHA256，但不把绝对路径写入报告）
+    # 独立一致性对账
     from verify_consistency import verify_run  # noqa: E402
     case_json = input_dir / "case.json"
-    ver = verify_run(
-        out_dir,
-        case_json=case_json if case_json.exists() else None,
-        result_json=result_path,
-        input_file=input_dir / rules["input"]["path"],
-    )
+    ver = verify_run(out_dir, case_json=case_json if case_json.exists() else None, result_json=result_path)
     ver_path = out_dir / "verification_report.json"
     ver_path.write_text(json.dumps(ver, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(
-        f"[auto] case_id={result_obj['case_id']} status={result_obj['status']} kept={ra['kept_cleaned_rows']} "
+        f"[auto] case_id={result_obj['case_id']} status={status} kept={ra['kept_cleaned_rows']} "
         f"quarantined={ra['quarantined_and_dedup_rows']} blank={ra['fully_blank_rows_dropped']} "
-        f"unresolved_contract={len(unresolved_keys)} verify={ver['overall_passed']} ({ver['passed_count']}/{ver['check_count']})"
+        f"verify={ver['overall_passed']} ({ver['passed_count']}/{ver['check_count']}, warns={ver.get('warning_count', 0)}) rules={rules_path}"
     )
-    print("[auto] REVIEW_NOTICE: 请务必对照 task.md / workorder / 数据字典逐条复核 rules.json 草案与未解析字段后再确认终稿！")
     return 0 if (ra["row_conservation_ok"] and ver["overall_passed"]) else 1
 
 

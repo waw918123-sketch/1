@@ -1,0 +1,27 @@
+{
+  "case_id": "SYNTHETIC_DEMO_ONLY_001",
+  "synthetic_example_notice": "合成示例，非正式测试案例（Illustrative synthetic demo only, not an official test case or answer）",
+  "status": "completed_with_warnings",
+  "sources": [
+    {
+      "path": "examples/minimal_demo/raw.csv",
+      "sha256": "7a49bfedcc5b4761f37f38dd6dd56f2c8ad32afef0da739319e5e2435c8f7309",
+      "size_bytes": 154
+    }
+  ],
+  "cleaned_table_path": "examples/minimal_demo/cleaned.csv",
+  "row_audit_path": "examples/minimal_demo/row_audit.csv",
+  "row_accounting": {
+    "total_input_data_rows": 7,
+    "kept_cleaned_rows": 6,
+    "dedup_removed_rows": 1,
+    "silent_drops": 0,
+    "row_conservation_ok": true
+  },
+  "uncertainty": [
+    "line 5 (S-03): conc=ND 置空保留 Semantic 标签 not_detected:ND，未插补",
+    "line 6 (S-04): conc=-999 mg/L 识别为带单位数值哨兵置空；ph=15.2 超出 [0, 14]，保留原值并标记 qc_out_of_range",
+    "line 7 (S-05): conc=<0.5 属删失界限，原样保留不剥离 '<'",
+    "line 8 (S-06): unit=ppm 无已知换算规则，拒绝盲乘并标记 UNKNOWN_NEEDS_CONFIRMATION:ppm->mg/L"
+  ]
+}

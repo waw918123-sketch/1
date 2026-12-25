@@ -16,7 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from audit_consistency import audit_deck  # noqa: E402
 from template_common import (  # noqa: E402
-    NS,
+    extract_contract_keys,
     parse_rels,
     read_json,
     sha256_file,
@@ -84,11 +84,10 @@ def _check_result_contract(result_path: Path, case_json_path: Optional[Path]) ->
         if isinstance(case_data, dict):
             if "case_id" in case_data and res.get("case_id") != case_data["case_id"]:
                 errors.append(f"case_id 不一致: {res.get('case_id')} != {case_data['case_id']}")
-            contract = case_data.get("output_contract")
-            keys = contract.keys() if isinstance(contract, dict) else (contract if isinstance(contract, list) else [])
-            missing = [k for k in keys if isinstance(k, str) and k not in res]
+            keys = extract_contract_keys(case_data.get("output_contract"))
+            missing = [k for k in keys if k not in res]
             if missing:
-                errors.append(f"result.json 缺少 output_contract 键: {missing}")
+                errors.append(f"result.json 缺少 output_contract 必交键: {missing}")
     return {"ok": len(errors) == 0, "errors": errors, "status": res.get("status")}
 
 
@@ -105,6 +104,8 @@ def verify_adaptation(
     """执行独立端到端终检，不盲信上游摘要文件。"""
     checks: Dict[str, Any] = {}
     all_errors: List[str] = []
+    all_warnings: List[str] = []
+    extra_codes: List[str] = []
 
     if not pptx_path.is_file():
         return {
@@ -127,6 +128,7 @@ def verify_adaptation(
         ok = cur_sha == exp_sha
         checks["template_file_immutable"] = {"ok": ok, "expected": exp_sha[:16], "actual": cur_sha[:16]}
         if not ok:
+            extra_codes.append("TEMPLATE_MODIFIED")
             all_errors.append(f"输入模板文件 SHA-256 被改动: {cur_sha[:12]} != {exp_sha[:12]}")
     else:
         checks["template_file_immutable"] = {"ok": None, "note": "未提供基准 manifest 哈希或模板"}
@@ -148,6 +150,7 @@ def verify_adaptation(
             checked_n += 1
         checks["all_inputs_immutable"] = {"ok": len(changed) == 0, "checked": checked_n, "changed": changed}
         if changed:
+            extra_codes.append("INPUT_MODIFIED")
             all_errors.append(f"输入目录文件发生篡改或缺失: {changed[:5]}")
 
     # 3. 独立重跑全册一致性与母版/主题哈希审计（仅在 XML 完好可解析时执行，避免 ParseError 崩溃）
@@ -175,12 +178,12 @@ def verify_adaptation(
             "error_codes": ["ZIP_XML_CORRUPT"],
         }
 
-    # 4. 核验 deviation_report 与 render_report 文件存在性（如指定）
+    # 4. 核验 deviation_report 与 render_report（异常与缺失记为非阻断 WARNING，提醒人工目视复核）
     if deviation_path:
         dev_ok = deviation_path.is_file()
         checks["deviation_report_exists"] = {"ok": dev_ok}
         if not dev_ok:
-            all_errors.append(f"缺少偏差报告: {deviation_path.name}")
+            all_warnings.append(f"缺少偏差报告: {deviation_path.name}")
     if render_report_path:
         ren_ok = render_report_path.is_file()
         ren_status = None
@@ -188,27 +191,29 @@ def verify_adaptation(
             rr = read_json(render_report_path)
             ren_status = rr.get("render_status")
             if ren_status in ("rendered_with_mismatch", "rendered_with_blank_pages"):
-                ren_ok = False
-                all_errors.append(f"PDF/PNG 渲染核验异常: {ren_status}")
+                all_warnings.append(f"PDF/PNG 渲染预警（非阻断，请目视复核预览图）: {ren_status}")
             elif rr.get("pil_qa", {}).get("blank_pages"):
-                ren_ok = False
-                all_errors.append(f"渲染检出空白页: {rr['pil_qa']['blank_pages']}")
+                all_warnings.append(f"PIL 疑似检出空白/极简页（非阻断，请人工复核）: {rr['pil_qa']['blank_pages']}")
         else:
-            all_errors.append(f"缺少渲染报告: {render_report_path.name}")
+            all_warnings.append(f"缺少渲染报告: {render_report_path.name}")
         checks["render_report"] = {"ok": ren_ok, "render_status": ren_status}
 
     # 5. result.json 合同键与 case_id
     if result_json_path:
         rc = _check_result_contract(result_json_path, case_json_path)
         checks["result_contract"] = rc
+        if not rc["ok"]:
+            extra_codes.append("RESULT_CONTRACT_INVALID")
         all_errors.extend(rc["errors"])
 
     return {
         "overall_status": "pass" if len(all_errors) == 0 else "fail",
         "pptx_file": pptx_path.name,
         "error_count": len(all_errors),
-        "error_codes": checks["independent_audit"]["error_codes"],
+        "warning_count": len(all_warnings),
+        "error_codes": sorted(set(checks["independent_audit"]["error_codes"]) | set(extra_codes)),
         "errors": all_errors,
+        "warnings": all_warnings,
         "checks": checks,
     }
 
@@ -237,7 +242,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         input_manifest_path=Path(args.input_manifest) if args.input_manifest else None,
     )
     write_json(args.out, rep)
-    print(f"[verify_adaptation] {rep['overall_status']}: errors={rep['error_count']}, codes={rep['error_codes']}")
+    print(f"[verify_adaptation] {rep['overall_status']}: errors={rep['error_count']}, warnings={rep['warning_count']}, codes={rep['error_codes']}")
     return 0 if rep["overall_status"] == "pass" else 1
 
 

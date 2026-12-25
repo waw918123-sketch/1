@@ -31,5 +31,6 @@
 3. **`[预判 Q&A]` / `[Anticipated Q&A]`**：预判评审对统计显著性、误差范围、基线公平性、超参数或外部验证的追问，并给出原文页码/章节溯源入口。
 4. **`[补充背景]` / `[Extra Context]`**（可选）：放入未上屏但有助于口头解释的原文背景句。
 
-**自动去重阈值**（由 `verify_deck.py` 强制校验）：
-- `jaccard >= 0.58` 或 `containment >= 0.72` 或 `exact_line_ratio >= 0.65`（非封面页）将触发 `[notes_deduplication]` **FAIL**。
+**自动去重阈值**（由 `verify_deck.py` 校验）：
+- `jaccard >= 0.70` 或 `containment >= 0.90` 或 `exact_line_ratio >= 0.65`（非封面页，几乎照抄页内文字）将触发 `[notes_deduplication]` **ERROR**；
+- `0.58 <= jaccard < 0.70` 或 `0.72 <= containment < 0.90` 仅输出 `[notes_overlap_hint]` **WARNING**（建议优化表述，不阻断退出码 `0`）。

@@ -11,28 +11,15 @@ from typing import Any
 
 from series_common import (
     DEFAULT_STYLE_CORE,
-    _parse_style_attr as _svg_parse_style,
-    bhattacharyya_distance,
-    coeff_of_variation,
     color_distance,
     contrast_ratio,
-    cvd_min_delta_e,
     detect_renderers,
-    ensure_contrast_hex,
     find_cjk_font_path,
-    hex_to_oklab,
     hex_to_rgb,
     normalize_color,
-    oklab_delta_e,
-    oklab_kmeans_pp,
-    oklab_to_hex,
-    optimize_palette_cvd,
     relative_luminance,
+    rgb_saturation,
     rgb_to_hex,
-    shannon_entropy,
-    silhouette_score_weighted,
-    sliced_wasserstein_oklab,
-    srgb_to_oklab,
     utc_now_iso,
     write_json,
     write_text,
@@ -60,65 +47,8 @@ def _get_font(image_font_mod: Any, size: int, font_path: str | None = None) -> A
         return image_font_mod.load_default()
 
 
-def _assign_palette_roles(center_hexes: list[str], cluster_weights: list[float]) -> dict[str, str]:
-    """按占比、色度、亮度与 CIEDE2000 分离度把聚类中心映射到语义角色。"""
-    items = [
-        {
-            "hex": hx,
-            "w": w,
-            "lab": hex_to_oklab(hx),
-        }
-        for hx, w in zip(center_hexes, cluster_weights)
-    ]
-    items.sort(key=lambda d: (-d["w"], d["hex"]))
-    roles: dict[str, str] = {}
-    if not items:
-        return roles
-    used: list[dict[str, Any]] = []
-    # primary: 最高加权占比主色
-    roles["primary"] = items[0]["hex"]
-    used.append(items[0])
-    remaining = items[1:]
-
-    # secondary: 兼顾权重与和 primary 的 CVD 色差
-    if remaining:
-        best = max(remaining, key=lambda d: cvd_min_delta_e(d["hex"], used[0]["hex"]) * (0.65 + 0.35 * (d["w"] / (items[0]["w"] or 1.0))))
-        roles["secondary"] = best["hex"]
-        used.append(best)
-        remaining.remove(best)
-
-    # accent: 较高色度且与已选角色最小 CVD 色差最大
-    if remaining:
-        best = max(
-            remaining,
-            key=lambda d: min(cvd_min_delta_e(d["hex"], u["hex"]) for u in used) + 60.0 * math.hypot(d["lab"][1], d["lab"][2]),
-        )
-        roles["accent"] = best["hex"]
-        used.append(best)
-        remaining.remove(best)
-
-    # highlight: 剩余中亮度较高且与已有色区分明显者
-    if remaining:
-        best = max(
-            remaining,
-            key=lambda d: d["lab"][0] * 40.0 + min(cvd_min_delta_e(d["hex"], u["hex"]) for u in used),
-        )
-        roles["highlight"] = best["hex"]
-        used.append(best)
-        remaining.remove(best)
-
-    # alert: 剩余中偏暖/高区分度者
-    if remaining:
-        best = max(
-            remaining,
-            key=lambda d: d["lab"][1] * 35.0 + min(cvd_min_delta_e(d["hex"], u["hex"]) for u in used),
-        )
-        roles["alert"] = best["hex"]
-    return roles
-
-
 def extract_palette_from_reference_images(image_paths: list[Path], base_palette: dict[str, str] | None = None) -> dict[str, Any]:
-    """在 Oklab 空间执行确定性 K-means++（k=4..6 轮廓系数与惯量拐点自动选 k），保障 WCAG >= 4.5 与 CVD 分离度。"""
+    """从参考图自动采样量化主色板（排除纯白/纯黑背景），兼容无 PIL 环境回退默认科研色板。"""
     fallback = copy.deepcopy(base_palette or DEFAULT_STYLE_CORE["palette"])
     valid_paths = [p for p in image_paths if p.is_file()]
     if not valid_paths:
@@ -155,7 +85,7 @@ def extract_palette_from_reference_images(image_paths: list[Path], base_palette:
                 else:
                     rgb = im.convert("RGB")
                 thumb = rgb.copy()
-                thumb.thumbnail((160, 160))
+                thumb.thumbnail((180, 180))
                 tw, th = thumb.size
                 corner_samples.extend(
                     [
@@ -165,7 +95,7 @@ def extract_palette_from_reference_images(image_paths: list[Path], base_palette:
                         thumb.getpixel((tw - 1, th - 1)),
                     ]
                 )
-                quant = thumb.quantize(colors=32)
+                quant = thumb.quantize(colors=24)
                 pal_raw = quant.getpalette() or []
                 for count, idx in (quant.getcolors(maxcolors=256) or []):
                     base_i = idx * 3
@@ -184,113 +114,62 @@ def extract_palette_from_reference_images(image_paths: list[Path], base_palette:
             "note": "参考图读取失败，已回退默认科研色板。",
         }
 
-    # 过滤近白、近黑与低色度中性背景噪点，得到带权 Oklab 样本集合
-    samples: list[tuple[float, float, float]] = []
-    weights: list[float] = []
-    for (r, g, b), cnt in color_counts.most_common(64):
-        L, a, b_ch = srgb_to_oklab(r, g, b)
-        chroma = math.hypot(a, b_ch)
-        if L > 0.96 or L < 0.10 or chroma < 0.045:
+    # 筛选显著非纯白/纯黑、有一定饱和度的候选彩色
+    chromatic: list[tuple[int, str, float]] = []
+    for (r, g, b), cnt in color_counts.most_common():
+        # 排除近纯白、近纯黑背景像素
+        if (r > 240 and g > 240 and b > 240) or (r < 20 and g < 20 and b < 20):
             continue
-        samples.append((L, a, b_ch))
-        weights.append(float(cnt))
+        sat = rgb_saturation(r, g, b)
+        hx = rgb_to_hex(r, g, b)
+        lum = relative_luminance(hx)
+        if sat >= 0.22 and 0.04 <= lum <= 0.82:
+            chromatic.append((cnt, hx, sat))
+
+    # 按出现频次聚簇去重（色差 >= 48 视为独立角色色）
+    picked: list[str] = []
+    for _, hx, _ in chromatic:
+        if all(color_distance(hx, existing) >= 48.0 for existing in picked):
+            picked.append(hx)
+        if len(picked) >= 5:
+            break
 
     palette = copy.deepcopy(fallback)
-    # 估算参考图背景亮度
+    role_order = ("primary", "secondary", "accent", "highlight", "alert")
+    for role, hx in zip(role_order, picked):
+        palette[role] = hx
+
+    # 若参考图背景为浅色且足够干净，采用纯白背景以保障打印可读性
     if corner_samples:
         avg_r = sum(c[0] for c in corner_samples) / len(corner_samples)
         avg_g = sum(c[1] for c in corner_samples) / len(corner_samples)
         avg_b = sum(c[2] for c in corner_samples) / len(corner_samples)
         bg_candidate = rgb_to_hex(int(round(avg_r)), int(round(avg_g)), int(round(avg_b)))
-        palette["background"] = "#ffffff" if (relative_luminance(bg_candidate) > 0.96 or relative_luminance(bg_candidate) < 0.88) else bg_candidate
+        if relative_luminance(bg_candidate) >= 0.88:
+            palette["background"] = "#ffffff" if relative_luminance(bg_candidate) > 0.96 else bg_candidate
+        else:
+            palette["background"] = "#ffffff"
 
-    if not samples:
-        palette["text_primary"] = ensure_contrast_hex(palette["text_primary"], palette["background"], 4.5)
-        palette["text_secondary"] = ensure_contrast_hex(palette["text_secondary"], palette["background"], 4.5)
+    # 确保主文本与背景对比度满足 WCAG AA (>= 4.5)
+    if contrast_ratio(palette["text_primary"], palette["background"]) < 4.5:
+        palette["text_primary"] = "#0f172a"
+
+    if not picked:
         return {
             "palette": palette,
             "source": "default_okabe_ito_scientific",
             "extracted": False,
             "sampled_files": used_files,
-            "note": "参考图未包含足够区分度的高色度前景像素，已保留默认色盲安全角色色。",
+            "note": "参考图未包含足够区分度的高饱和彩色，已保留默认色盲安全角色色。",
         }
-
-    # 在 k=4..6 范围自动选 k（结合加权轮廓系数与惯量下降拐点；样本少时自动收敛）
-    k_max = min(6, len(samples))
-    k_candidates = list(range(min(4, k_max), k_max + 1))
-    runs: list[dict[str, Any]] = []
-    for k in k_candidates:
-        centers, labels, inertia = oklab_kmeans_pp(samples, weights, k)
-        sil = silhouette_score_weighted(samples, weights, labels, k)
-        runs.append({"k": k, "centers": centers, "labels": labels, "inertia": inertia, "sil": sil})
-
-    # 若存在多个 k，综合轮廓系数与归一化惯量拐点得分
-    if len(runs) == 1:
-        best_run = runs[0]
-    else:
-        max_inertia = max(r["inertia"] for r in runs) or 1.0
-        for idx, r in enumerate(runs):
-            elbow = 0.0
-            if 0 < idx < len(runs) - 1:
-                elbow = ((runs[idx - 1]["inertia"] - r["inertia"]) - (r["inertia"] - runs[idx + 1]["inertia"])) / max_inertia
-            r["score"] = r["sil"] + 0.35 * max(0.0, elbow)
-        best_run = max(runs, key=lambda r: (r["score"], -r["k"]))
-
-    cluster_weights = [0.0] * len(best_run["centers"])
-    for lbl, w in zip(best_run["labels"], weights):
-        cluster_weights[lbl] += w
-    center_hexes: list[str] = []
-    kept_weights: list[float] = []
-    for c_lab, cw in zip(best_run["centers"], cluster_weights):
-        if cw <= 0:
-            continue
-        hx = oklab_to_hex(*c_lab)
-        if all(color_distance(hx, ex) >= 8.0 for ex in center_hexes):
-            center_hexes.append(hx)
-            kept_weights.append(cw)
-
-    assigned = _assign_palette_roles(center_hexes, kept_weights)
-    # 若仅提取出少量角色色，用默认色板补齐剩余角色后再做 CVD 分离优化
-    full_roles = {r: assigned.get(r, fallback[r]) for r in ("primary", "secondary", "accent", "highlight", "alert")}
-    optimized = optimize_palette_cvd(full_roles, target_min_de=12.0, bg_hex=palette["background"])
-    for r, hx in optimized.items():
-        if r in assigned or cvd_min_delta_e(hx, full_roles[r]) > 0.5:
-            palette[r] = hx
-        else:
-            palette[r] = fallback[r]
-
-    # 二分亮度调整保障 WCAG AA (>= 4.5:1)
-    palette["text_primary"] = ensure_contrast_hex(palette["text_primary"], palette["background"], 4.5)
-    palette["text_secondary"] = ensure_contrast_hex(palette["text_secondary"], palette["background"], 4.5)
-
-    role_order = ("primary", "secondary", "accent", "highlight", "alert")
-    min_cvd = min(
-        cvd_min_delta_e(palette[role_order[i]], palette[role_order[j]])
-        for i in range(len(role_order))
-        for j in range(i + 1, len(role_order))
-    )
-    diagnostics = {
-        "algorithm": "oklab_kmeans_pp_cvd_opt",
-        "k_selected": best_run["k"],
-        "extracted_role_count": len(assigned),
-        "silhouette_score": round(best_run["sil"], 4),
-        "inertia": round(best_run["inertia"], 5),
-        "min_cvd_delta_e": round(min_cvd, 2),
-        "text_bg_contrast": contrast_ratio(palette["text_primary"], palette["background"]),
-        "text_secondary_bg_contrast": contrast_ratio(palette["text_secondary"], palette["background"]),
-    }
 
     return {
         "palette": palette,
         "source": f"extracted_from_reference:{','.join(used_files)}",
         "extracted": True,
-        "extracted_roles": {role: palette[role] for role in role_order if role in assigned},
+        "extracted_roles": {role: palette[role] for role in role_order[: len(picked)]},
         "sampled_files": used_files,
-        "palette_diagnostics": diagnostics,
-        "note": (
-            f"Oklab K-means++ (k={best_run['k']}, sil={best_run['sil']:.3f}) 已提取 {len(assigned)} 个角色色，"
-            f"CVD 最小 ΔE2000={min_cvd:.1f}，正文对比度={diagnostics['text_bg_contrast']}:1。"
-        ),
+        "note": f"已从参考图采样并锁定 {len(picked)} 个高区分度角色色，保留 WCAG AA 对比度底线。",
     }
 
 
@@ -301,6 +180,17 @@ def _svg_parse_num(val: str | None, default: float = 0.0) -> float:
         return default
     m = re.search(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", str(val))
     return float(m.group(0)) if m else default
+
+
+def _svg_parse_style(style_str: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not style_str:
+        return out
+    for part in style_str.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
 
 
 def _svg_apply_transform(x: float, y: float, mat: tuple[float, float, float, float, float, float]) -> tuple[float, float]:
@@ -783,210 +673,6 @@ def generate_series_contact_sheet(
     return True
 
 
-def _avg_dist_map(dist_list: list[dict[str, float]]) -> dict[str, float]:
-    acc: dict[str, float] = {}
-    for d in dist_list:
-        for k, v in d.items():
-            acc[k] = acc.get(k, 0.0) + float(v)
-    tot = sum(acc.values()) or 1.0
-    return {k: v / tot for k, v in acc.items()}
-
-
-def compute_style_consistency_score(
-    figure_metrics: list[dict[str, Any]],
-    style_cfg: dict[str, Any],
-) -> dict[str, Any]:
-    """计算跨图 5 维可复算风格一致性评分 (0-100) 并精准定位最离群图稿与数值修复建议。"""
-    approved_pal = {normalize_color(v) for v in style_cfg.get("palette", {}).values() if normalize_color(v)}
-    if not figure_metrics:
-        return {
-            "score": 100.0,
-            "dimensions": {},
-            "outlier_diagnosis": None,
-            "per_figure_deviation": {},
-        }
-
-    # 提取每张图的 5 维特征
-    color_dists: list[dict[str, float]] = []
-    stroke_entropies: list[float] = []
-    font_means: list[float] = []
-    font_cvs: list[float] = []
-    whitespaces: list[float] = []
-    all_asset_areas: list[float] = []
-    fig_asset_means: list[float | None] = []
-    off_pal_counts: list[int] = []
-
-    for fm in figure_metrics:
-        cd = fm.get("color_distribution")
-        if not cd:
-            cols = [normalize_color(c) for c in fm.get("colors", []) if normalize_color(c)]
-            cd = {c: 1.0 / len(cols) for c in cols} if cols else {}
-        color_dists.append(cd)
-        off_pal_counts.append(len({normalize_color(c) for c in fm.get("colors", []) if normalize_color(c)} - approved_pal))
-
-        sw_counts = fm.get("stroke_width_counts")
-        if not sw_counts:
-            sws = fm.get("stroke_widths", [])
-            sw_counts = {f"{w:g}": 1 for w in sws}
-        stroke_entropies.append(shannon_entropy(sw_counts))
-
-        fvals = fm.get("font_size_values") or fm.get("font_sizes") or []
-        font_means.append(sum(fvals) / len(fvals) if fvals else 0.0)
-        font_cvs.append(coeff_of_variation([float(x) for x in fvals]))
-
-        whitespaces.append(float(fm.get("whitespace_ratio", 0.5)))
-
-        areas = [float(a) for a in (fm.get("embedded_asset_areas") or []) if a > 0]
-        all_asset_areas.extend(areas)
-        fig_asset_means.append((sum(areas) / len(areas)) if areas else None)
-
-    n = len(figure_metrics)
-    ref_color_dist = _avg_dist_map(color_dists)
-    sw_dists = [
-        fm.get("stroke_width_counts") or {f"{w:g}": 1 for w in fm.get("stroke_widths", [])}
-        for fm in figure_metrics
-    ]
-    sw_mean_ent = sum(stroke_entropies) / n
-    fs_mean_all = sum(font_means) / n
-    ws_mean_all = sum(whitespaces) / n
-    area_mean_all = (sum(all_asset_areas) / len(all_asset_areas)) if all_asset_areas else 0.0
-
-    # 1. 色板分布一致度（Sliced Wasserstein + Bhattacharyya + 色板外色惩罚）
-    pal_sw_dists = [sliced_wasserstein_oklab(cd, ref_color_dist) for cd in color_dists]
-    pal_bh_dists = [bhattacharyya_distance(cd, ref_color_dist) for cd in color_dists]
-    avg_sw = sum(pal_sw_dists) / n
-    avg_bh = sum(pal_bh_dists) / n
-    off_pal_penalty = min(40.0, sum(off_pal_counts) * 5.0)
-    score_palette = max(0.0, min(100.0, 100.0 - avg_sw * 260.0 - avg_bh * 22.0 - off_pal_penalty))
-
-    # 2. 描边宽度熵与集合离散度
-    ent_spread = max(stroke_entropies) - min(stroke_entropies) if n >= 2 else 0.0
-    union_sw = set().union(*(set(d.keys()) for d in sw_dists)) if sw_dists else set()
-    inter_sw = set.intersection(*(set(d.keys()) for d in sw_dists)) if (n >= 2 and all(sw_dists)) else union_sw
-    sw_jaccard = (len(inter_sw) / len(union_sw)) if union_sw else 1.0
-    score_stroke = max(0.0, min(100.0, 100.0 - ent_spread * 28.0 - (1.0 - sw_jaccard) * 45.0))
-
-    # 3. 字号变异系数（跨图均值 CV + 图内平均 CV 离散）
-    cross_fs_cv = coeff_of_variation([m for m in font_means if m > 0])
-    inner_cv_spread = (max(font_cvs) - min(font_cvs)) if n >= 2 else 0.0
-    score_font = max(0.0, min(100.0, 100.0 - cross_fs_cv * 180.0 - inner_cv_spread * 80.0))
-
-    # 4. 留白占比一致度
-    ws_spread = (max(whitespaces) - min(whitespaces)) if n >= 2 else 0.0
-    score_ws = max(0.0, min(100.0, 100.0 - ws_spread * 160.0))
-
-    # 5. 视觉资产面积归一化偏差
-    has_asset_areas = len(all_asset_areas) >= 2
-    area_cv = coeff_of_variation(all_asset_areas) if has_asset_areas else 0.0
-    score_area = max(0.0, min(100.0, 100.0 - area_cv * 95.0)) if has_asset_areas else 100.0
-
-    weights = {
-        "palette_distribution": 0.30,
-        "stroke_consistency": 0.20,
-        "font_size_cv": 0.20,
-        "whitespace_consistency": 0.15,
-        "asset_area_consistency": 0.15 if has_asset_areas else 0.0,
-    }
-    w_sum = sum(weights.values()) or 1.0
-    dim_scores = {
-        "palette_distribution": round(score_palette, 2),
-        "stroke_consistency": round(score_stroke, 2),
-        "font_size_cv": round(score_font, 2),
-        "whitespace_consistency": round(score_ws, 2),
-        "asset_area_consistency": round(score_area, 2),
-    }
-    total_score = round(sum(dim_scores[k] * (weights[k] / w_sum) for k in weights), 2)
-
-    # 逐图离群度与具体修复建议
-    per_fig_dev: dict[str, dict[str, Any]] = {}
-    worst_fid = None
-    worst_dev = -1.0
-    for idx, fm in enumerate(figure_metrics):
-        fid = str(fm["figure_id"])
-        dev_pal = pal_sw_dists[idx] * 260.0 + pal_bh_dists[idx] * 22.0 + off_pal_counts[idx] * 12.0
-        dev_stroke = abs(stroke_entropies[idx] - sw_mean_ent) * 35.0
-        dev_font = (abs(font_means[idx] - fs_mean_all) / max(1.0, fs_mean_all)) * 180.0
-        dev_ws = abs(whitespaces[idx] - ws_mean_all) * 160.0
-        fa = fig_asset_means[idx]
-        dev_area = ((abs(fa - area_mean_all) / max(1.0, area_mean_all)) * 95.0) if (fa is not None and area_mean_all > 0) else 0.0
-        comp = {
-            "palette_distribution": round(dev_pal, 2),
-            "stroke_consistency": round(dev_stroke, 2),
-            "font_size_cv": round(dev_font, 2),
-            "whitespace_consistency": round(dev_ws, 2),
-            "asset_area_consistency": round(dev_area, 2),
-        }
-        tot_dev = round(sum(comp.values()), 2)
-        dom_dim = max(comp.items(), key=lambda kv: kv[1])[0]
-        per_fig_dev[fid] = {
-            "total_deviation": tot_dev,
-            "dominant_drift_dimension": dom_dim,
-            "dimension_deviations": comp,
-            "palette_wasserstein": round(pal_sw_dists[idx], 4),
-            "palette_bhattacharyya": round(pal_bh_dists[idx], 4),
-            "stroke_entropy": round(stroke_entropies[idx], 4),
-            "font_size_mean": round(font_means[idx], 2),
-            "whitespace_ratio": round(whitespaces[idx], 4),
-        }
-        if tot_dev > worst_dev:
-            worst_dev = tot_dev
-            worst_fid = fid
-
-    outlier_diagnosis = None
-    if worst_fid is not None and n >= 2 and (worst_dev > 3.0 or total_score < 95.0):
-        wi = next(i for i, fm in enumerate(figure_metrics) if str(fm["figure_id"]) == worst_fid)
-        dinfo = per_fig_dev[worst_fid]
-        dom = dinfo["dominant_drift_dimension"]
-        suggestions: list[str] = []
-        if dinfo["dimension_deviations"]["palette_distribution"] > 5.0 or off_pal_counts[wi] > 0:
-            suggestions.append(
-                f"色板偏移 (Oklab W1={dinfo['palette_wasserstein']:.3f}, Bh={dinfo['palette_bhattacharyya']:.3f}, 色板外色={off_pal_counts[wi]})："
-                f"将非锁定色重映射至 style_config.palette 并按 prompts_pack.json 定向重绘 {worst_fid}。"
-            )
-        if dinfo["dimension_deviations"]["font_size_cv"] > 5.0:
-            suggestions.append(
-                f"字号漂移 (当前均值={dinfo['font_size_mean']:.1f}px vs 系列均值={fs_mean_all:.1f}px)："
-                f"统一吸附至字号阶梯 {sorted(set(style_cfg.get('typography', {}).get('font_sizes', {}).values()))}。"
-            )
-        if dinfo["dimension_deviations"]["stroke_consistency"] > 5.0:
-            suggestions.append(
-                f"描边熵偏移 (当前={dinfo['stroke_entropy']:.2f} vs 均值={sw_mean_ent:.2f})："
-                f"收束至锁定线宽阶梯 {sorted(set(style_cfg.get('strokes', {}).values()))}。"
-            )
-        if dinfo["dimension_deviations"]["whitespace_consistency"] > 5.0:
-            suggestions.append(
-                f"留白比例偏移 (当前={dinfo['whitespace_ratio']:.2f} vs 均值={ws_mean_all:.2f})："
-                f"调整边距或画布留白至接近系列均值。"
-            )
-        if dinfo["dimension_deviations"]["asset_area_consistency"] > 5.0 and fig_asset_means[wi] is not None:
-            suggestions.append(
-                f"素材视觉面积偏移 (当前={fig_asset_means[wi]:.0f}px² vs 均值={area_mean_all:.0f}px²)："
-                f"启用等视觉重量面积归一化缩放。"
-            )
-        outlier_diagnosis = {
-            "outlier_figure": worst_fid,
-            "total_deviation": worst_dev,
-            "dominant_drift_dimension": dom,
-            "repair_suggestions": suggestions or [f"轻微偏差，建议复核 {worst_fid} 的 {dom} 维度。"],
-        }
-
-    return {
-        "score": total_score,
-        "dimensions": dim_scores,
-        "metrics_summary": {
-            "palette_avg_wasserstein_oklab": round(avg_sw, 4),
-            "palette_avg_bhattacharyya": round(avg_bh, 4),
-            "stroke_entropy_spread": round(ent_spread, 4),
-            "stroke_jaccard": round(sw_jaccard, 4),
-            "font_size_cross_cv": round(cross_fs_cv, 4),
-            "whitespace_spread": round(ws_spread, 4),
-            "asset_area_cv": round(area_cv, 4) if has_asset_areas else None,
-        },
-        "outlier_diagnosis": outlier_diagnosis,
-        "per_figure_deviation": per_fig_dev,
-    }
-
-
 def build_style_audit(
     case_id: str,
     style_cfg: dict[str, Any],
@@ -996,7 +682,7 @@ def build_style_audit(
     uncertainty: list[str],
     extra_render_status: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """构建量化风格审计报告 style_audit.{json,md}（含 v3 跨图一致性评分与离群修复建议）。"""
+    """构建量化风格审计报告 style_audit.{json,md}。"""
     approved_pal = {normalize_color(v) for v in style_cfg.get("palette", {}).values() if normalize_color(v)}
     approved_font = " ".join(str(style_cfg.get("typography", {}).get("font_stack", "")).replace("'", "").replace('"', "").lower().split())
     min_fs = float(style_cfg.get("typography", {}).get("min_font_size", 9))
@@ -1046,7 +732,6 @@ def build_style_audit(
                 "stroke_widths": fm.get("stroke_widths", []),
                 "corner_radii": fm.get("corner_radii", []),
                 "marker_ids": marker_sets[fid],
-                "whitespace_ratio": fm.get("whitespace_ratio"),
                 "embedded_svg_assets": emb_svg,
                 "embedded_raster_assets": emb_raster,
                 "fallback_missing_assets": emb_fallback,
@@ -1055,21 +740,15 @@ def build_style_audit(
             }
         )
 
-    consistency = compute_style_consistency_score(figure_metrics, style_cfg)
     marker_unified = len({tuple(v) for v in marker_sets.values()}) <= 1 if marker_sets else True
     degradations = list(render_manifest.get("degradations", []))
     audit: dict[str, Any] = {
-        "schema_version": "3.0",
+        "schema_version": "2.0",
         "generated_at": utc_now_iso(),
         "case_id": case_id,
         "rules_sha256": style_cfg["rules_sha256"],
         "palette_source": style_cfg.get("palette_source", "default_okabe_ito_scientific"),
-        "palette_diagnostics": style_cfg.get("palette_diagnostics"),
         "figure_count": len(per_figure),
-        "style_consistency_score": consistency["score"],
-        "consistency_dimensions": consistency["dimensions"],
-        "consistency_metrics": consistency["metrics_summary"],
-        "outlier_diagnosis": consistency["outlier_diagnosis"],
         "off_palette_color_count": off_palette_total,
         "font_unified_all": len(font_mismatch_figs) == 0,
         "font_mismatch_figures": font_mismatch_figs,
@@ -1094,8 +773,6 @@ def build_style_audit(
         "",
         f"- 规则哈希 (`rules_sha256`): `{style_cfg['rules_sha256']}`",
         f"- 色板来源: `{audit['palette_source']}`",
-        f"- **跨图视觉风格一致性评分 (`style_consistency_score`)**: **`{consistency['score']} / 100`**",
-        f"- 分维得分: " + " | ".join(f"`{k}={v}`" for k, v in consistency["dimensions"].items()),
         f"- 图稿数量: `{audit['figure_count']}`（PNG 预览 `{audit['render_status']['png_count']}` 张，后端 `{', '.join(audit['render_status']['backends_used'])}`）",
         f"- 色板外颜色总数: `{off_palette_total}`",
         f"- 字体全系列统一: `{audit['font_unified_all']}`（最小字号 `{min_font_seen}` / 阈值 `{min_fs}`）",
@@ -1103,17 +780,11 @@ def build_style_audit(
     ]
     if raster_audit:
         lines.append(f"- 位图亮度跨度: `{raster_audit.get('luminance_spread')}`（采样后端 `{raster_audit.get('sampling_backend')}`）")
-    od = consistency.get("outlier_diagnosis")
-    if od:
-        lines.extend(["", "## 最离群图稿诊断与修复建议", "", f"- 最离群图稿: **`{od['outlier_figure']}`**（主偏移维度: `{od['dominant_drift_dimension']}`, 偏差分: `{od['total_deviation']}`）"])
-        for sg in od.get("repair_suggestions", []):
-            lines.append(f"- {sg}")
-    lines.extend(["", "## 逐图核查汇总", "", "| 图号 | 方向 | 尺寸 | 模式 | 节点/连线 | 留白率 | 色板外色 | 真实嵌入素材 (SVG/位图) | 渲染后端 |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"])
+    lines.extend(["", "## 逐图核查汇总", "", "| 图号 | 方向 | 尺寸 | 模式 | 节点/连线 | 色板外色 | 真实嵌入素材 (SVG/位图) | 渲染后端 |", "| --- | --- | --- | --- | --- | --- | --- | --- |"])
     for f in per_figure:
-        ws_s = f"{f['whitespace_ratio']:.2f}" if f.get("whitespace_ratio") is not None else "-"
         lines.append(
             f"| `{f['figure_id']}` | `{f['orientation']}` | `{int(f['width'] or 0)}x{int(f['height'] or 0)}` | `{f['rewrite_mode']}` "
-            f"| `{f['node_count']}/{f['edge_count']}` | `{ws_s}` | `{len(f['off_palette_colors'])}` "
+            f"| `{f['node_count']}/{f['edge_count']}` | `{len(f['off_palette_colors'])}` "
             f"| `{f['embedded_svg_assets']}/{f['embedded_raster_assets']}` (缺:{f['fallback_missing_assets']}) | `{f['png_backend'] or 'svg_only'}` |"
         )
     if degradations:

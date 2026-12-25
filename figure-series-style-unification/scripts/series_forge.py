@@ -138,16 +138,19 @@ def _build_and_save_visual_audits(
                 }
             )
 
-    # 若未产生 SVG/PNG 预览，但输入目录存在已有位图，将已有位图纳入审计与联系表
-    if not audit_png_paths and inventory.get("existing_rasters"):
-        for rrel in inventory["existing_rasters"]:
+    # 若未产生 SVG/PNG 预览，但输入目录存在已有位图（含 source_file 位图），纳入审计与联系表
+    input_rasters: list[str] = list(inventory.get("existing_rasters") or [])
+    for fig in expected_figs:
+        sf = str(fig.get("source_file") or "").strip()
+        if sf and Path(sf).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and sf not in input_rasters:
+            input_rasters.append(sf)
+    if not audit_png_paths and input_rasters:
+        for rrel in input_rasters:
             rp = input_dir / rrel
             if rp.is_file():
                 audit_png_paths.append(rp)
-                if not fig_cards:
-                    pass
         if not fig_cards:
-            for rrel in inventory["existing_rasters"]:
+            for rrel in input_rasters:
                 rp = input_dir / rrel
                 if rp.is_file():
                     fig_cards.append(
@@ -323,10 +326,16 @@ def run_forge(args: argparse.Namespace) -> int:
             fid = fig["figure_id"]
             svg_rel = _resolve_fig_svg_rel(fig, cpaths)
             svg_path = out_dir / svg_rel
-            svg_path.parent.mkdir(parents=True, exist_ok=True)
             png_path = svg_path.with_suffix(".png")
             src_rel = str(fig.get("source_file") or "").strip()
             src_path = (input_dir / src_rel) if src_rel else None
+
+            # 纯位图或仅含文字说明（无结构化 nodes 且源图非 SVG）时不产出空占位 SVG
+            if not (src_path is not None and src_path.is_file() and src_path.suffix.lower() == ".svg") and not fig.get("nodes"):
+                degradations.append(f"{fid}: 无结构化 nodes 且源图非 SVG，跳过空占位 SVG 生成；请使用生图工具按 prompts_pack.md 统一输出位图。")
+                continue
+
+            svg_path.parent.mkdir(parents=True, exist_ok=True)
 
             # 在 extend/replace 下优先原样字节复制未受影响的非目标图稿，保证零漂移
             copied_locked = False
@@ -429,7 +438,12 @@ def run_forge(args: argparse.Namespace) -> int:
 
     # 6. 更新 candidate result.json（非 audit 模式）并执行独立核验
     if mode != "audit":
-        fig_rels = [_resolve_fig_svg_rel(f, cpaths) for f in inventory.get("figures", [])]
+        expected_fig_list = list(inventory.get("figures", []))
+        fig_rels = [
+            _resolve_fig_svg_rel(f, cpaths)
+            for f in expected_fig_list
+            if (out_dir / _resolve_fig_svg_rel(f, cpaths)).is_file()
+        ]
         gen_files: list[str] = [
             cpaths["style_config"],
             cpaths["asset_mapping"],
@@ -451,7 +465,7 @@ def run_forge(args: argparse.Namespace) -> int:
             if r.get("png_file"):
                 gen_files.append(f"{cpaths['figures_dir'].rstrip('/')}/{r['png_file']}")
 
-        candidate_status = "completed" if inventory.get("figures") else "partial"
+        candidate_status = "completed" if (fig_rels and len(fig_rels) == len(expected_fig_list)) else "partial"
         res = init_result_contract(
             case_data or {"case_id": inventory["case_id"], "output_contract": inventory.get("output_contract", {})},
             status=candidate_status,
@@ -459,7 +473,7 @@ def run_forge(args: argparse.Namespace) -> int:
                 f"已完成 {len(fig_rels)} 张系列图的风格统一（mode={mode}, palette_source={style_cfg.get('palette_source')}, "
                 f"png_previews={style_audit['render_status']['png_count']}）。"
                 if fig_rels
-                else "未检测到结构化图稿/SVG，已完成色板、配置与已有图像审计；请使用生图工具按提示词继续出图。"
+                else "未检测到结构化 nodes/SVG 图稿，已完成色板、映射、提示词包与已有位图审计；请使用生图工具按提示词继续出图。"
             ),
             uncertainty=uncertainty,
         )
@@ -473,8 +487,6 @@ def run_forge(args: argparse.Namespace) -> int:
                 "verification_report": cpaths["verification_report"],
                 "rules_sha256": style_cfg["rules_sha256"],
                 "palette_source": style_cfg.get("palette_source"),
-                "style_consistency_score": style_audit.get("style_consistency_score"),
-                "outlier_diagnosis": style_audit.get("outlier_diagnosis"),
                 "render_status": style_audit["render_status"],
                 "degradations": degradations,
                 "generated_files": _dedupe_strs(gen_files),
@@ -511,12 +523,10 @@ def run_forge(args: argparse.Namespace) -> int:
         res["uncertainty"] = _dedupe_strs(list(res.get("uncertainty", [])) + [f"verify_series 未通过: {report['failed_checks']}"])
         write_json(result_path, res)
 
-    od = style_audit.get("outlier_diagnosis") or {}
     status_tag = "PASS" if report["overall_passed"] else "FAIL"
     print(
         f"[series_forge] {status_tag} mode={mode} figures={style_audit['figure_count']} "
-        f"png={style_audit['render_status']['png_count']} score={style_audit.get('style_consistency_score')} "
-        f"outlier={od.get('outlier_figure')} palette={style_cfg.get('palette_source')} "
+        f"png={style_audit['render_status']['png_count']} palette={style_cfg.get('palette_source')} "
         f"swatch={swatch_path is not None} contact_sheet={contact_path is not None} "
         f"failed={report['failed_checks']}"
     )

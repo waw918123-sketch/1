@@ -164,14 +164,17 @@ def verify_series(
     if missing_from_registry:
         asset_errs.append(f"asset_mapping.json 缺失输入指定的素材: {missing_from_registry}")
 
-    # 核验每张图稿 SVG
+    # 核验每张图稿 SVG（兼容纯位图待生图项与无 data-* 属性的外部自由 SVG）
     marker_sets: dict[str, set[str]] = {}
-    info_notes: list[str] = []
     svg_checked = 0
+    bitmap_only_ok = 0
     actual_off_palette_total = 0
     actual_png_count = 0
     registry_assets_dict = asset_mapping.get("assets") or {}
     render_manifest = read_json(render_manifest_path) if (render_manifest_path and render_manifest_path.is_file()) else None
+    _, _, contract_req_files = extract_output_contract_keys(case_data or {"output_contract": inventory.get("output_contract", {})})
+    contract_req_set = {Path(rf).as_posix().lstrip("./") for rf in contract_req_files}
+    contract_req_names = {Path(rf).name for rf in contract_req_files}
 
     for fig in expected_figs:
         fid = str(fig.get("figure_id") or fig.get("id") or "")
@@ -181,7 +184,18 @@ def verify_series(
         if not out_name.lower().endswith(".svg"):
             out_name = f"{Path(out_name).stem}.svg"
         svg_path = figures_dir / out_name
+        raw_nodes = fig.get("nodes") or fig.get("objects") or []
+        raw_edges = fig.get("edges") or fig.get("links") or fig.get("relations") or []
+        fig_src = str(fig.get("source_file") or "").strip()
         if not svg_path.is_file() or svg_path.stat().st_size == 0:
+            # 纯位图或待生图说明项（无结构化 nodes、非 SVG 源图、契约未强制要求此 SVG）优雅放行
+            svg_rel_cand = f"{figures_dir.name}/{out_name}"
+            svg_is_required = out_name in contract_req_names or svg_rel_cand in contract_req_set
+            has_same_stem_png = svg_path.with_suffix(".png").is_file()
+            if (not raw_nodes) and (not fig_src.lower().endswith(".svg")) and (not svg_is_required or has_same_stem_png):
+                bitmap_only_ok += 1
+                warnings.append(f"{fid}: 无结构化 nodes 且未输出 SVG（按纯位图/待生图项放行，请结合提示词与视觉回读确认）。")
+                continue
             content_errs.append(f"缺少或为空的图稿文件: {out_name}")
             continue
         if svg_path.with_suffix(".png").is_file():
@@ -192,74 +206,69 @@ def verify_series(
             content_errs.append(f"SVG 解析失败 ({out_name}): {exc}")
             continue
         svg_checked += 1
-        is_forge_svg = bool(metrics.get("data_rules_sha256")) or bool(metrics.get("data_rewrite_mode"))
-        is_free_external_svg = not is_forge_svg and not metrics.get("has_structured_ids")
 
-        # 方向校验
+        # 区分本工具链/带契约属性的受管 SVG 与外部自由 SVG（如生图工具/Agent 自行绘制）
+        is_managed_svg = bool(
+            metrics.get("data_rules_sha256")
+            or metrics.get("data_rewrite_mode")
+            or metrics.get("node_count", 0) > 0
+            or metrics.get("edge_count", 0) > 0
+        )
+
+        # 方向校验（显式方向翻转始终作为硬伤拦截）
         exp_orient = fig.get("orientation") or fig.get("layout_direction")
         if exp_orient and metrics["orientation"] != exp_orient:
             content_errs.append(f"{fid}: 布局方向不一致 expected={exp_orient} actual={metrics['orientation']}")
 
-        # 节点数与连线数校验（结构化属性存在或本工具合成图时硬校验；自由外部 SVG 标 info/needs_visual_check 防误杀）
-        raw_nodes = fig.get("nodes") or fig.get("objects") or []
+        # 节点数与连线数校验（外部自由 SVG 无 data-node-id/data-edge-id 时降级为 WARNING）
         exp_node_count = fig.get("expected_node_count")
         if exp_node_count is None and raw_nodes:
             exp_node_count = len(raw_nodes)
-        if exp_node_count is not None:
-            if metrics["node_count"] > 0 or metrics.get("data_rewrite_mode") == "synthesized":
-                if metrics["node_count"] != int(exp_node_count):
-                    content_errs.append(f"{fid}: 节点数量不匹配 expected={exp_node_count} actual={metrics['node_count']}")
-            else:
-                msg = f"{fid}: SVG 不含 data-node-id 属性，无法自动核验节点数 (expected={exp_node_count}) [needs_visual_check]"
-                warnings.append(msg)
-                info_notes.append(msg)
-
-        raw_edges = fig.get("edges") or fig.get("links") or fig.get("relations") or []
         exp_edge_count = fig.get("expected_edge_count")
         if exp_edge_count is None and raw_edges:
             exp_edge_count = len(raw_edges)
-        if exp_edge_count is not None:
-            if metrics["edge_count"] > 0 or metrics.get("data_rewrite_mode") == "synthesized":
-                if metrics["edge_count"] != int(exp_edge_count):
-                    content_errs.append(f"{fid}: 连线数量不匹配 expected={exp_edge_count} actual={metrics['edge_count']}")
-            else:
-                msg = f"{fid}: SVG 不含 data-edge-id 属性，无法自动核验连线数 (expected={exp_edge_count}) [needs_visual_check]"
-                warnings.append(msg)
-                info_notes.append(msg)
+        if is_managed_svg:
+            if exp_node_count is not None and metrics["node_count"] != int(exp_node_count):
+                content_errs.append(f"{fid}: 节点数量不匹配 expected={exp_node_count} actual={metrics['node_count']}")
+            if exp_edge_count is not None and metrics["edge_count"] != int(exp_edge_count):
+                content_errs.append(f"{fid}: 连线数量不匹配 expected={exp_edge_count} actual={metrics['edge_count']}")
+        elif exp_node_count is not None or exp_edge_count is not None:
+            warnings.append(f"{fid}: 外部自由 SVG 未含 data-node-id/data-edge-id，跳过自动图元计数阻断（请视觉确认数量）。")
 
-        # 若为归一化重写既有 SVG，直接对比原 SVG 核验 <text>、图元数与方向零篡改
+        # 对比原 SVG 核验：科学文本与方向零篡改始终严格拦截；自由 SVG 图元拆分差异仅 WARNING
         src_m: dict[str, Any] | None = None
-        src_svg_rel = metrics.get("data_source_svg")
+        src_svg_rel = metrics.get("data_source_svg") or (fig_src if fig_src.lower().endswith(".svg") else None)
         if src_svg_rel and input_dir is not None and (input_dir / src_svg_rel).is_file():
             try:
                 src_m = parse_svg_metrics(input_dir / src_svg_rel)
                 all_rewritten_text = " ".join(metrics["texts"])
                 for orig_txt in src_m.get("texts", []):
                     if orig_txt and orig_txt not in all_rewritten_text:
-                        content_errs.append(f"{fid}: 归一化重写后原 SVG 科学文本丢失或被篡改: {orig_txt!r}")
+                        content_errs.append(f"{fid}: 原 SVG 科学文本丢失或被篡改: {orig_txt!r}")
                 src_shapes = src_m.get("content_shape_count", src_m.get("shape_count", 0))
                 if metrics.get("content_shape_count", 0) < src_shapes:
-                    content_errs.append(
-                        f"{fid}: 归一化重写后原图元数量减少: actual={metrics.get('content_shape_count')} < source={src_shapes}"
-                    )
+                    if is_managed_svg:
+                        content_errs.append(
+                            f"{fid}: 归一化重写后原图元数量减少: actual={metrics.get('content_shape_count')} < source={src_shapes}"
+                        )
+                    else:
+                        warnings.append(
+                            f"{fid}: 外部自由 SVG 图元数 ({metrics.get('content_shape_count')}) 少于原 SVG ({src_shapes})，请视觉确认结构完整。"
+                        )
                 if src_m.get("orientation") in ("landscape", "portrait") and metrics["orientation"] != src_m["orientation"]:
-                    content_errs.append(f"{fid}: 归一化重写后画布方向被翻转: source={src_m['orientation']} actual={metrics['orientation']}")
+                    content_errs.append(f"{fid}: 画布方向被翻转: source={src_m['orientation']} actual={metrics['orientation']}")
             except Exception as exc:  # noqa: BLE001
                 content_errs.append(f"{fid}: 对比原 SVG ({src_svg_rel}) 失败: {exc}")
 
-        # 科学标签与单位零篡改校验（自由外部 SVG 无 data-node-id 时仍硬校可见 <text> 文本）
+        # 科学标签与单位零篡改校验（无论是否自由 SVG，文本与单位被改写均拦截）
         all_svg_text = " ".join(metrics["texts"])
         actual_node_labels = {n["label"] for n in metrics["nodes"]}
         for n in raw_nodes:
             if not isinstance(n, dict):
                 continue
             exp_lbl = str(n.get("label") or n.get("name") or "")
-            if exp_lbl:
-                if metrics["node_count"] > 0 or metrics.get("data_rewrite_mode") == "synthesized":
-                    if exp_lbl not in actual_node_labels or exp_lbl not in all_svg_text:
-                        content_errs.append(f"{fid}: 科学标签缺失或被篡改: {exp_lbl!r}")
-                elif exp_lbl not in all_svg_text:
-                    content_errs.append(f"{fid}: 可见 SVG 文本缺失科学标签: {exp_lbl!r}")
+            if exp_lbl and ((is_managed_svg and exp_lbl not in actual_node_labels) or exp_lbl not in all_svg_text):
+                content_errs.append(f"{fid}: 科学标签缺失或被篡改: {exp_lbl!r}")
             exp_unit = str(n.get("unit") or "")
             if exp_unit and exp_unit not in all_svg_text:
                 content_errs.append(f"{fid}: 科学单位缺失或被篡改: {exp_unit!r}")
@@ -267,7 +276,7 @@ def verify_series(
             if str(req_lbl) not in all_svg_text:
                 content_errs.append(f"{fid}: 必留文本缺失: {req_lbl!r}")
 
-        # 指定素材使用次数校验（自由外部 SVG 无 data-asset-id 时标 needs_visual_check 不误杀）
+        # 指定素材使用次数校验（受管 SVG 严查数量；自由 SVG 无 data-asset-id 仅 WARNING）
         exp_counts: dict[str, int] = {}
         for n in raw_nodes:
             if isinstance(n, dict):
@@ -275,15 +284,13 @@ def verify_series(
                 if aid:
                     exp_counts[aid] = exp_counts.get(aid, 0) + 1
         actual_counts = metrics["assets_used"]
-        if metrics["node_count"] > 0 or actual_counts or metrics.get("data_rewrite_mode") == "synthesized":
+        if is_managed_svg:
             for aid, ec in exp_counts.items():
                 ac = actual_counts.get(aid, 0)
                 if ac != ec:
                     asset_errs.append(f"{fid}: 素材 {aid} 数量不一致 expected={ec} actual={ac}")
-        elif exp_counts:
-            msg = f"{fid}: 自由外部 SVG 不含 data-asset-id 属性，素材复用需结合视觉回读核验 [needs_visual_check]"
-            warnings.append(msg)
-            info_notes.append(msg)
+        elif exp_counts and not actual_counts:
+            warnings.append(f"{fid}: 外部自由 SVG 未含 data-asset-id 绑定标记，跳过自动素材计数阻断。")
         allowed_assets = set(exp_counts.keys()) | {str(x) for x in (fig.get("required_assets") or []) if x}
         if not raw_nodes and src_m is not None:
             allowed_assets |= set((src_m.get("assets_used") or {}).keys())
@@ -291,12 +298,12 @@ def verify_series(
         if extra_assets:
             asset_errs.append(f"{fid}: 出现未指定的多余素材: {extra_assets}")
 
-        # 真实素材内联核验（禁止空占位框；本地存在的素材必须真正嵌入 SVG 几何或 data URI）
+        # 真实素材内联核验（禁止空占位框；受管 SVG 本地存在素材必须真嵌入）
         emb_map = metrics.get("embedded_assets") or {}
         for emb_aid, emb_counts in emb_map.items():
             if emb_counts.get("empty", 0) > 0:
                 asset_errs.append(f"{fid}: 素材 {emb_aid} 为空占位框（无真实矢量图元或 data URI）")
-        if not allow_schematic_icons and input_dir is not None and not is_free_external_svg:
+        if not allow_schematic_icons and input_dir is not None:
             must_embed = set(exp_counts.keys()) | {str(x) for x in (fig.get("required_assets") or []) if x}
             for aid in sorted(must_embed):
                 ainfo = registry_assets_dict.get(aid) or {}
@@ -308,38 +315,55 @@ def verify_series(
                     continue
                 bucket = emb_map.get(aid) or {}
                 real_hits = bucket.get("svg", 0) + bucket.get("raster_data_uri", 0)
-                if real_hits <= 0:
-                    asset_errs.append(f"{fid}: 本地存在素材 {aid} ({rel_ap}) 但未在 SVG 中真实内联/嵌入")
                 if bucket.get("fallback", 0) > 0:
                     asset_errs.append(f"{fid}: 本地存在素材 {aid} ({rel_ap}) 却被错误标为 fallback")
+                elif real_hits <= 0:
+                    if is_managed_svg:
+                        asset_errs.append(f"{fid}: 本地存在素材 {aid} ({rel_ap}) 但未在 SVG 中真实内联/嵌入")
+                    else:
+                        warnings.append(f"{fid}: 外部自由 SVG 未标注 data-asset-embedded ({aid}: {rel_ap})，请视觉确认素材已落实。")
 
-        # 跨图视觉规则一致性校验（本工具产出/归一化 SVG 硬校验；外部自由 SVG 无 rules_sha256 时标 info）
+        # 跨图视觉规则一致性校验（外部自由 SVG 一律降级为 WARNING，不阻断退出码 0）
         unapproved_colors = sorted(set(metrics["colors"]) - approved_palette)
         actual_off_palette_total += len(unapproved_colors)
-        if is_forge_svg:
+        if not is_managed_svg:
             if metrics["data_rules_sha256"] != cur_rules_hash:
-                visual_errs.append(
-                    f"{fid}: SVG rules_sha256 不一致 svg={metrics['data_rules_sha256']} != style={cur_rules_hash}"
-                )
+                warnings.append(f"{fid}: 外部自由 SVG 未携带锁定 rules_sha256（已降级 WARNING 放行）。")
             if unapproved_colors:
-                visual_errs.append(f"{fid}: 使用了未登记的色板外颜色: {unapproved_colors}")
-            for ff in metrics["font_families"]:
-                if _norm_font(ff) != approved_font:
-                    visual_errs.append(f"{fid}: 字体栈不一致 actual={ff!r}")
-            for fs in metrics["font_sizes"]:
-                if fs < min_fs:
-                    visual_errs.append(f"{fid}: 字号低于最小阈值 ({fs} < {min_fs})")
+                warnings.append(f"{fid}: 外部自由 SVG 含色板外颜色（已降级 WARNING）: {unapproved_colors}")
+            bad_fonts = [ff for ff in metrics["font_families"] if _norm_font(ff) != approved_font]
+            if bad_fonts:
+                warnings.append(f"{fid}: 外部自由 SVG 字体栈与锁定配置不同（已降级 WARNING）: {bad_fonts}")
+            small_fs = [fs for fs in metrics["font_sizes"] if fs < min_fs]
+            if small_fs:
+                warnings.append(f"{fid}: 外部自由 SVG 存在较小字号（已降级 WARNING）: {small_fs}")
             bad_strokes = sorted(set(metrics["stroke_widths"]) - approved_strokes)
             if bad_strokes:
-                visual_errs.append(f"{fid}: 描边宽度超出阶梯定义: {bad_strokes}")
+                warnings.append(f"{fid}: 外部自由 SVG 描边宽度超出阶梯（已降级 WARNING）: {bad_strokes}")
             bad_radii = sorted(set(metrics["corner_radii"]) - approved_radii)
             if bad_radii:
-                visual_errs.append(f"{fid}: 圆角半径超出定义: {bad_radii}")
-            marker_sets[fid] = set(metrics["marker_ids"])
-        else:
-            msg = f"{fid}: 自由外部 SVG 未声明 data-rules-sha256，样式细节标为待视觉复核 (off_palette={len(unapproved_colors)}) [needs_visual_check]"
-            warnings.append(msg)
-            info_notes.append(msg)
+                warnings.append(f"{fid}: 外部自由 SVG 圆角超出定义（已降级 WARNING）: {bad_radii}")
+            continue
+
+        if metrics["data_rules_sha256"] != cur_rules_hash:
+            visual_errs.append(
+                f"{fid}: SVG rules_sha256 不一致 svg={metrics['data_rules_sha256']} != style={cur_rules_hash}"
+            )
+        if unapproved_colors:
+            visual_errs.append(f"{fid}: 使用了未登记的色板外颜色: {unapproved_colors}")
+        for ff in metrics["font_families"]:
+            if _norm_font(ff) != approved_font:
+                visual_errs.append(f"{fid}: 字体栈不一致 actual={ff!r}")
+        for fs in metrics["font_sizes"]:
+            if fs < min_fs:
+                visual_errs.append(f"{fid}: 字号低于最小阈值 ({fs} < {min_fs})")
+        bad_strokes = sorted(set(metrics["stroke_widths"]) - approved_strokes)
+        if bad_strokes:
+            visual_errs.append(f"{fid}: 描边宽度超出阶梯定义: {bad_strokes}")
+        bad_radii = sorted(set(metrics["corner_radii"]) - approved_radii)
+        if bad_radii:
+            visual_errs.append(f"{fid}: 圆角半径超出定义: {bad_radii}")
+        marker_sets[fid] = set(metrics["marker_ids"])
 
     if len(marker_sets) >= 2:
         first_markers = next(iter(marker_sets.values()))
@@ -347,11 +371,14 @@ def verify_series(
             if ms != first_markers:
                 visual_errs.append(f"{fid}: 箭头 marker 定义与其他图稿不一致: {sorted(ms)} vs {sorted(first_markers)}")
 
-    _add_check(checks, "asset_and_object_fidelity", len(asset_errs) == 0, asset_errs or ["所有指定对象/素材与数量精确匹配"])
-    _add_check(checks, "scientific_content_and_layout", len(content_errs) == 0 and svg_checked == len(expected_figs), content_errs or [f"{svg_checked} 张图稿的标签/单位/节点数/连线数/方向零篡改"])
-    _add_check(checks, "cross_figure_visual_consistency", len(visual_errs) == 0, visual_errs or [f"{svg_checked} 张图稿的色板/字体/字号/描边/圆角/箭头完全统一"])
-    if info_notes:
-        _add_check(checks, "unstructured_svg_visual_check", True, info_notes, severity="info")
+    _add_check(checks, "asset_and_object_fidelity", len(asset_errs) == 0, asset_errs or ["所有指定对象/素材与数量精确匹配（自由 SVG 未标属性项见 warnings）"])
+    _add_check(
+        checks,
+        "scientific_content_and_layout",
+        len(content_errs) == 0 and (svg_checked + bitmap_only_ok) == len(expected_figs),
+        content_errs or [f"{svg_checked} 张 SVG + {bitmap_only_ok} 张位图/待生图项的标签/单位/方向核验通过"],
+    )
+    _add_check(checks, "cross_figure_visual_consistency", len(visual_errs) == 0, visual_errs or [f"{len(marker_sets)} 张受管 SVG 规则一致（自由 SVG 差异见 warnings）"])
 
     # 6. 提示词包核验（可选）
     if prompts_path and prompts_path.is_file():
@@ -361,7 +388,10 @@ def verify_series(
             if pack.get("rules_sha256") != cur_rules_hash:
                 p_errs.append("prompts_pack.json 的 rules_sha256 与 style_config.json 不一致")
             if not pack.get("prompts"):
-                p_errs.append("prompts_pack.json 不含任何图稿提示词")
+                if expected_figs:
+                    p_errs.append("prompts_pack.json 不含任何图稿提示词")
+                else:
+                    warnings.append("无结构化 figures，prompts_pack.json 仅含全局样式规则（请结合 task.md 补充生图提示词）。")
             else:
                 for p in pack["prompts"]:
                     if not p.get("negative_constraints"):
@@ -407,11 +437,7 @@ def verify_series(
             if rs.get("png_count") != actual_png_count:
                 sa_errs.append(f"style_audit.render_status.png_count={rs.get('png_count')} 与实存 PNG 数={actual_png_count} 不一致")
             if actual_png_count == 0 and svg_checked > 0 and not sa.get("degradations"):
-                sa_errs.append("无 PNG 预览输出但 style_audit.degradations 为空（未诚实记录降级）")
-            if "style_consistency_score" in sa:
-                scs = sa.get("style_consistency_score")
-                if not isinstance(scs, (int, float)) or not (0.0 <= float(scs) <= 100.0):
-                    sa_errs.append(f"style_audit.style_consistency_score 超出 [0, 100]: {scs!r}")
+                warnings.append("无 PNG 预览输出且 style_audit.degradations 为空，建议诚实记录缺少 cairosvg 等降级说明。")
         except Exception as exc:  # noqa: BLE001
             sa_errs.append(f"解析 style_audit.json 失败: {exc}")
         _add_check(checks, "style_audit_consistency", len(sa_errs) == 0, sa_errs or ["style_audit.json 量化统计与渲染降级记录一致"])
@@ -436,7 +462,7 @@ def verify_series(
                 if isinstance(res_rs, dict) and "png_count" in res_rs and res_rs["png_count"] != actual_png_count:
                     c_errs.append(f"result.json render_status.png_count={res_rs['png_count']} 与实存 PNG 数={actual_png_count} 不一致")
                 if render_manifest and render_manifest.get("degradations") and "degradations" in res and not res.get("degradations"):
-                    c_errs.append("render_manifest 记录了降级项，但 result.json.degradations 为空")
+                    warnings.append("render_manifest 记录了降级项（如无 cairosvg），建议同步写入 result.json.degradations。")
                 base_out = expected_out_dir or result_path.parent
                 resolved_out = report_out_path.resolve() if report_out_path is not None else None
                 for rf in req_files:

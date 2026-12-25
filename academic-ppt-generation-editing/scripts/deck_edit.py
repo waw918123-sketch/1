@@ -18,13 +18,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import shutil
 import sys
 import zipfile
-from collections import Counter
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -43,9 +41,6 @@ from deck_io import (
     ensure_run_fonts,
     extract_citations,
     extract_numeric_tokens,
-    extract_qualifiers,
-    has_cjk,
-    normalize_token_key,
     parse_pptx,
     read_image_dimensions,
     resolve_part_target,
@@ -67,34 +62,26 @@ for _pfx, _uri in (
 ):
     ET.register_namespace(_pfx, _uri)
 
-AUDIENCE_PROFILES: dict[str, dict[str, Any]] = {
+AUDIENCE_PROFILES: dict[str, dict[str, str]] = {
     "advisor": {
         "label": "导师",
         "focus": "聚焦研究进展、关键卡点、阶段结论与下一步实验计划",
-        "prompt": "汇报重点：说明相比上一阶段推进了哪些可核验结论、瓶颈/风险与待导师拍板选项及下一步计划。",
-        "target_sent_len": (10.0, 38.0),
-        "cues": ("进度", "推进", "阶段", "卡点", "瓶颈", "风险", "选项", "拍板", "决定", "下一步", "计划", "progress", "blocker", "decision", "next step", "milestone"),
+        "prompt": "汇报重点：说明相比上一阶段推进了哪些可核验结论、当前存在何种不确定性及需导师拍板的选择。",
     },
     "reviewer": {
         "label": "评审专家",
-        "focus": "聚焦证据链完备性、对照基线公平性、统计显著性、消融与适用边界",
-        "prompt": "答辩重点：回应样本量、对照条件、消融实验、统计检验、外推限制与潜在质疑，确保定量结论均可回查原文。",
-        "target_sent_len": (12.0, 48.0),
-        "cues": ("基线", "对照", "消融", "样本", "统计", "显著", "置信", "误差", "局限", "边界", "假设", "来源", "质疑", "baseline", "control", "ablation", "sample", "statistic", "limit", "assumption"),
+        "focus": "聚焦证据链完备性、对照基线公平性、统计显著性、适用边界与潜在质疑",
+        "prompt": "答辩重点：提前回应样本量、对照条件、外推限制与图表来源，确保每个定量结论均可回查原文。",
     },
     "peer": {
         "label": "同行",
-        "focus": "聚焦方法创新细节、复杂度、超参设置与可复现条件",
-        "prompt": "交流重点：突出关键方法机制、时间/显存复杂度、超参配置与可复现实验条件，明确与已有工作的边界。",
-        "target_sent_len": (12.0, 46.0),
-        "cues": ("方法", "机制", "架构", "算法", "复杂度", "超参", "参数", "轮次", "切分", "复现", "种子", "显存", "延迟", "消融", "complexity", "hyperparam", "reproduc", "latency", "memory", "epoch"),
+        "focus": "聚焦方法创新细节、实验设计差异、可复现参数与领域对比",
+        "prompt": "交流重点：突出关键参数/机制差异及可复跑口径，主动列出与现有工作的边界。",
     },
     "public": {
         "label": "公众/跨学科",
-        "focus": "聚焦核心问题直觉、通俗类比与现实意义，严禁夸大或扭曲科学结论",
-        "prompt": "讲解重点：先用直觉比喻解释关键概念，再交代真实数量级结果与现实价值，不丢限定词也不夸大结论。",
-        "target_sent_len": (8.0, 32.0),
-        "cues": ("相当于", "类比", "比喻", "直觉", "好比", "意味着", "通俗", "现实", "日常", "应用", "价值", "意义", "analogy", "like", "means", "intuition", "real-world", "impact"),
+        "focus": "聚焦核心问题直觉、主要发现意义与避免过度专业缩写",
+        "prompt": "讲解重点：先解释术语直觉，再呈现关键数量级结果与现实意义，保持数字精确不夸大。",
     },
 }
 
@@ -140,27 +127,13 @@ def _default_ns_xml_bytes(root: ET.Element, default_ns: str) -> bytes:
     return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + "".join(parts)).encode("utf-8")
 
 
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef" for ch in text)
+
+
 def _apply_run_fonts(r_pr: ET.Element, override: bool = False) -> None:
     fi = detect_cjk_and_latin_fonts()
     ensure_run_fonts(r_pr, latin_font=fi["latin_font"], cjk_font=fi["cjk_font"], override=override)
-
-
-def _blank_notes_xml(latin_font: str, cjk_font: str) -> bytes:
-    lat_esc = latin_font.replace('"', "&quot;")
-    cjk_esc = cjk_font.replace('"', "&quot;")
-    return (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
-        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-        '<p:cSld><p:spTree>'
-        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
-        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="NotesPlaceholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
-        '<p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="5943600" cy="8229600"/></a:xfrm></p:spPr>'
-        f'<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="1200"><a:latin typeface="{lat_esc}"/><a:ea typeface="{cjk_esc}"/></a:rPr><a:t></a:t></a:r></a:p></p:txBody></p:sp>'
-        '</p:spTree></p:cSld></p:notes>'
-    ).encode("utf-8")
 
 
 def _next_rid(rels_root: ET.Element) -> str:
@@ -265,7 +238,7 @@ def _set_paragraph_text_preserve_style(p_el: ET.Element, new_text: str) -> None:
         if r_pr is None:
             r_pr = ET.Element(f"{{{NS['a']}}}rPr", {"lang": "zh-CN"})
             first_r.insert(0, r_pr)
-        if has_cjk(new_text) or r_pr.find(f"{{{NS['a']}}}ea") is None:
+        if _has_cjk(new_text) or r_pr.find(f"{{{NS['a']}}}ea") is None:
             _apply_run_fonts(r_pr)
         t_el = first_r.find(f"{{{NS['a']}}}t")
         if t_el is None:
@@ -281,282 +254,44 @@ def _set_paragraph_text_preserve_style(p_el: ET.Element, new_text: str) -> None:
         t_el.text = new_text
 
 
-_FILLER_PATTERNS = (
-    r"值得注意的是[，,]?\s*",
-    r"我们可以(?:清楚地)?看到[，,]?\s*",
-    r"实验(?:结果)?进一步表明[，,]?\s*",
-    r"结果表明[，,]?\s*",
-    r"实验表明[，,]?\s*",
-    r"需要指出的是[，,]?\s*",
-    r"由此可见[，,]?\s*",
-    r"综上所述[，,]?\s*",
-    r"在本文提出的(?:方法|框架|设定|模型)下[，,]?\s*",
-    r"进一步说明[，,]?\s*",
-    r"非常明显地",
-    r"明显地",
-    r"大幅度地?",
-    r"有效地",
-    r"(?i)\bit\s+is\s+worth\s+noting\s+that\s+",
-    r"(?i)\bas\s+can\s+be\s+seen(?:\s+from\s+the\s+figure)?,?\s*",
-    r"(?i)\b(?:our\s+experimental\s+results\s+further\s+demonstrate|these\s+results\s+indicate)\s+that\s+",
-    r"(?i)\b(?:furthermore|moreover|interestingly|remarkably|notably),?\s*",
-)
-_TERM_RE = re.compile(r"[A-Za-z0-9_.\-%μ°]+|[\u4e00-\u9fff]{2}")
-_STOPWORDS = frozenset({"the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "been", "into", "under", "我们", "可以", "同时", "进行", "情况", "条件", "结果", "相关"})
-_PREDICATE_HINT_RE = re.compile(r"达到|下降|提升|高于|低于|优于|消除|控制|保持|验证|支持|对比|降低|增加|实现|获得|减少|提升至|outperform|reduc|improv|achiev|control|eliminat|validat|compar|exceed|decreas|increas", re.IGNORECASE)
-_META_CLAUSE_RE = re.compile(r"后续第\s*\d+\s*页|见下文|详见|本页用于|please\s+note", re.IGNORECASE)
+def _smart_compress_line(line: str, max_chars: int) -> str:
+    """压缩单条要点文本，硬性保护全部科学数字/单位与图表引用不被删除或取整（保留原文空格）。"""
+    if len(line) <= max_chars:
+        return line
+    # 记录规范化 token -> 原文精确片段，修复带空格单位（如 "12.5 ms"）被误判丢失重复回补的问题
+    raw_anchors = extract_numeric_tokens(line) + extract_citations(line)
+    anchor_norm_pairs: list[tuple[str, str]] = []
+    seen_norm: set[str] = set()
+    for a in raw_anchors:
+        na = re.sub(r"\s+", "", a)
+        if na and na not in seen_norm:
+            seen_norm.add(na)
+            pat = r"\s*".join(re.escape(ch) for ch in na)
+            m = re.search(pat, line, re.IGNORECASE)
+            anchor_norm_pairs.append((na, m.group(0) if m else a))
 
-
-def _extract_protected_entities(text: str) -> list[tuple[str, str, str]]:
-    """提取 ∞ 权重硬保护实体列表：[(category, norm_key, exact_surface), ...]。"""
-    out: list[tuple[str, str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for cat, items in (
-        ("numeric", extract_numeric_tokens(text)),
-        ("citation", extract_citations(text)),
-        ("qualifier", extract_qualifiers(text)),
-    ):
-        for raw in items:
-            key = normalize_token_key(raw)
-            if not key or (cat, key) in seen:
-                continue
-            seen.add((cat, key))
-            pat = r"\s*".join(re.escape(ch) for ch in re.sub(r"\s+", "", raw))
-            m = re.search(pat, text, re.IGNORECASE)
-            out.append((cat, key, m.group(0) if m else raw))
-    return out
-
-
-def _split_clauses_safe(text: str) -> list[str]:
-    """括号安全、数字小数逗号安全的子句切分器，避免拆碎 `p < 0.01` 或 `（87.3%）`。"""
-    clauses: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    for idx, ch in enumerate(text):
-        if ch in "(（[【":
-            depth += 1
-        elif ch in ")）]】" and depth > 0:
-            depth -= 1
-        if depth == 0 and ch in "；;，,。":
-            if ch == "," and 0 < idx < len(text) - 1 and text[idx - 1].isdigit() and text[idx + 1].isdigit():
-                buf.append(ch)
-                continue
-            seg = "".join(buf).strip()
-            if seg:
-                clauses.append(seg)
-            buf = []
+    compressed = line
+    for filler in ("结果表明，", "实验表明，", "我们可以看到", "值得注意的是，", "进一步说明", "在本文提出的", "非常显著地", "明显地", "大幅度", "有效地"):
+        compressed = compressed.replace(filler, "")
+    compressed = re.sub(r"\s+", " ", compressed).strip()
+    if len(compressed) <= max_chars:
+        return compressed
+    clauses = re.split(r"[；;，,。]", compressed)
+    kept: list[str] = []
+    for cl in clauses:
+        cl = cl.strip()
+        if not cl:
             continue
-        buf.append(ch)
-    tail = "".join(buf).strip()
-    if tail:
-        clauses.append(tail)
-    return clauses
-
-
-def _tokenize_entropy(text: str) -> list[str]:
-    return [t.lower() for t in _TERM_RE.findall(text) if t.lower() not in _STOPWORDS and len(t) >= 2]
-
-
-def _compute_idf_weights(corpus: list[str]) -> dict[str, float]:
-    n = max(len(corpus), 1)
-    df: Counter[str] = Counter()
-    for doc in corpus:
-        df.update(set(_tokenize_entropy(doc)))
-    return {tok: math.log((n + 1.0) / (cnt + 1.0)) + 1.0 for tok, cnt in df.items()}
-
-
-def compress_bullet_knapsack(
-    line: str,
-    max_chars: int,
-    doc_corpus: list[str] | None = None,
-) -> dict[str, Any]:
-    """信息熵 + 科学实体 ∞ 保护的 0-1 背包要点压缩算法（保留原词序与主谓宾连贯性）。"""
-    marker = ""
-    raw_body = line.strip()
-    mm = re.match(r"^([•\-*]\s+)(.*)$", raw_body)
-    if mm:
-        marker, raw_body = mm.group(1), mm.group(2).strip()
-    inner_budget = max(8, max_chars - len(marker))
-
-    entities = _extract_protected_entities(raw_body)
-    corpus = doc_corpus if doc_corpus else [raw_body]
-    idf = _compute_idf_weights(corpus)
-
-    # 先清理纯冗余修辞套话（不删任何科学限定词）
-    cleaned = raw_body
-    for pat in _FILLER_PATTERNS:
-        cleaned = re.sub(pat, "", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ；;，,")
-    # 防止套话误删到任何实体（极端回退）
-    cleaned_norm = normalize_token_key(cleaned)
-    if any(key not in cleaned_norm for _, key, _ in entities):
-        cleaned = raw_body
-
-    clauses = _split_clauses_safe(cleaned)
-    if not clauses:
-        return {
-            "text": line, "budget_met": len(line) <= max_chars, "budget_relaxed_for_entities": False,
-            "entity_retention_rate": 1.0, "numeric_retention_rate": 1.0,
-            "citation_retention_rate": 1.0, "qualifier_retention_rate": 1.0,
-            "compression_ratio": 1.0, "info_entropy_retained": 1.0,
-        }
-
-    # 若单子句已达预算以内直接返回
-    sep = "；" if has_cjk(cleaned) else "; "
-    if len(cleaned) <= inner_budget:
-        res_text = marker + cleaned
-        return {
-            "text": res_text, "budget_met": len(res_text) <= max_chars, "budget_relaxed_for_entities": False,
-            "entity_retention_rate": 1.0, "numeric_retention_rate": 1.0,
-            "citation_retention_rate": 1.0, "qualifier_retention_rate": 1.0,
-            "compression_ratio": round(len(res_text) / max(len(line), 1), 4),
-            "info_entropy_retained": 1.0,
-        }
-
-    # 计算每个子句的实体覆盖集、长度成本与 TF-IDF 信息熵价值
-    clause_infos: list[dict[str, Any]] = []
-    total_entropy = 0.0
-    for ci, cl in enumerate(clauses):
-        cl_norm = normalize_token_key(cl)
-        cov = {ei for ei, (_, key, _) in enumerate(entities) if key in cl_norm}
-        toks = _tokenize_entropy(cl)
-        val = sum(idf.get(t, 1.0) for t in set(toks))
-        if _PREDICATE_HINT_RE.search(cl):
-            val += 2.2
-        if _META_CLAUSE_RE.search(cl):
-            val *= 0.25
-        if ci == 0 and _PREDICATE_HINT_RE.search(cl):
-            val += 0.8
-        total_entropy += max(val, 0.0)
-        clause_infos.append({"idx": ci, "text": cl, "cost": len(cl) + (len(sep) if ci > 0 else 0), "raw_cost": len(cl), "cov": cov, "value": max(val, 0.1)})
-
-    # 第 1 步：必选集覆盖（保证所有 ∞ 实体 100% 留存，同实体优先选短且信息密度高的子句）
-    uncovered = set(range(len(entities)))
-    must_indices: set[int] = set()
-    while uncovered:
-        best_ci = max(
-            range(len(clauses)),
-            key=lambda ci: (
-                len(clause_infos[ci]["cov"] & uncovered) / max(clause_infos[ci]["raw_cost"], 1) if ci not in must_indices else -1.0,
-                clause_infos[ci]["value"] / max(clause_infos[ci]["raw_cost"], 1),
-            ),
-        )
-        gain = clause_infos[best_ci]["cov"] & uncovered
-        if not gain:
-            break
-        must_indices.add(best_ci)
-        uncovered -= gain
-
-    # 若没有任何子句被必选且存在核心谓词子句，则保留信息密度最高的 1 条作为语义骨架
-    if not must_indices:
-        best_core = max(range(len(clauses)), key=lambda ci: clause_infos[ci]["value"] / max(clause_infos[ci]["raw_cost"], 1))
-        must_indices.add(best_core)
-
-    used_cost = sum(clause_infos[i]["raw_cost"] for i in must_indices) + len(sep) * max(len(must_indices) - 1, 0)
-    rem_budget = max(0, inner_budget - used_cost)
-
-    # 第 2 步：对可选子句求解精确 0-1 背包 DP（最大化剩余预算内的 TF-IDF 信息熵）
-    opt_items = [ci for ci in range(len(clauses)) if ci not in must_indices]
-    dp_cap = min(rem_budget, 300)
-    dp = [0] * (dp_cap + 1)
-    keep_mat: list[list[bool]] = [[False] * (dp_cap + 1) for _ in range(len(opt_items))]
-    for k, ci in enumerate(opt_items):
-        w = clause_infos[ci]["raw_cost"] + len(sep)
-        v = int(round(clause_infos[ci]["value"] * 100))
-        if w > dp_cap:
-            continue
-        for b in range(dp_cap, w - 1, -1):
-            if dp[b - w] + v > dp[b]:
-                dp[b] = dp[b - w] + v
-                keep_mat[k][b] = True
-
-    selected = set(must_indices)
-    cur_b = dp_cap
-    for k in range(len(opt_items) - 1, -1, -1):
-        ci = opt_items[k]
-        w = clause_infos[ci]["raw_cost"] + len(sep)
-        if cur_b >= w and keep_mat[k][cur_b]:
-            selected.add(ci)
-            cur_b -= w
-
-    # 按原文顺序拼接以维持主谓宾语义连贯
-    ordered_clauses = [clause_infos[i]["text"] for i in sorted(selected)]
-    result_body = sep.join(ordered_clauses)
-
-    # 极端兜底：仅当实有实体未被任何子句命中时补齐原片段（正常路径永不触发）
-    res_norm = normalize_token_key(result_body)
-    missing_raw = [raw for _, key, raw in entities if key not in res_norm]
-    if missing_raw:
-        result_body += " (" + ", ".join(missing_raw) + ")"
-
-    res_text = marker + result_body
-    # 实测各类实体保留率
-    final_norm = normalize_token_key(result_body)
-    def _rate(cat: str) -> float:
-        sub = [k for c, k, _ in entities if c == cat]
-        return 1.0 if not sub else round(sum(1 for k in sub if k in final_norm) / len(sub), 4)
-
-    all_ent_keys = [k for _, k, _ in entities]
-    ent_rate = 1.0 if not all_ent_keys else round(sum(1 for k in all_ent_keys if k in final_norm) / len(all_ent_keys), 4)
-    kept_ent = sum(clause_infos[i]["value"] for i in selected)
-    return {
-        "text": res_text,
-        "budget_met": len(res_text) <= max_chars,
-        "budget_relaxed_for_entities": len(res_text) > max_chars and bool(must_indices),
-        "entity_retention_rate": ent_rate,
-        "numeric_retention_rate": _rate("numeric"),
-        "citation_retention_rate": _rate("citation"),
-        "qualifier_retention_rate": _rate("qualifier"),
-        "compression_ratio": round(len(res_text) / max(len(line), 1), 4),
-        "info_entropy_retained": round(kept_ent / max(total_entropy, 1e-6), 4),
-    }
-
-
-def _smart_compress_line(line: str, max_chars: int, doc_corpus: list[str] | None = None) -> str:
-    """压缩单条要点文本（兼容旧签名，内部调用 0-1 背包实体保真压缩）。"""
-    return compress_bullet_knapsack(line, max_chars, doc_corpus=doc_corpus)["text"]
-
-
-def score_audience_adaptation(text: str, audience: str, baseline_text: str | None = None) -> dict[str, Any]:
-    """量化评估备注/讲稿对目标受众的适配度（句长、信息密度、受众线索、数字与限定词保真=100%）。"""
-    aud_key = AUDIENCE_ALIAS.get(audience.strip().lower(), "reviewer")
-    prof = AUDIENCE_PROFILES[aud_key]
-    sents = [s.strip() for s in re.split(r"[。！？；;\n]+", text or "") if s.strip()]
-    avg_len = round(sum(len(s) for s in sents) / max(len(sents), 1), 2)
-    low_t, high_t = prof["target_sent_len"]
-    len_score = 1.0 if low_t <= avg_len <= high_t else max(0.3, 1.0 - min(abs(avg_len - low_t), abs(avg_len - high_t)) / 40.0)
-
-    low_txt = (text or "").lower()
-    cue_hits = [c for c in prof["cues"] if c.lower() in low_txt]
-    cue_score = min(1.0, len(cue_hits) / 3.0)
-
-    toks = _tokenize_entropy(text or "")
-    info_density = round(len(set(toks)) / max(len(toks), 1), 3) if toks else 0.0
-
-    # 数字与限定词保真率（相较于原备注 baseline_text）
-    num_fid = 1.0
-    qual_fid = 1.0
-    if baseline_text:
-        b_nums = [normalize_token_key(t) for t in extract_numeric_tokens(baseline_text)]
-        a_norm = normalize_token_key(text or "")
-        if b_nums:
-            num_fid = round(sum(1 for t in b_nums if t in a_norm) / len(b_nums), 4)
-        b_quals = [normalize_token_key(q) for q in extract_qualifiers(baseline_text)]
-        if b_quals:
-            qual_fid = round(sum(1 for q in b_quals if q in a_norm) / len(b_quals), 4)
-
-    total_score = round((0.25 * len_score + 0.30 * cue_score + 0.15 * min(1.0, info_density * 1.2) + 0.15 * num_fid + 0.15 * qual_fid) * 100, 1)
-    return {
-        "audience": aud_key,
-        "label": prof["label"],
-        "total_score": total_score,
-        "avg_sentence_len": avg_len,
-        "info_density": info_density,
-        "cue_hits": cue_hits,
-        "numeric_fidelity": num_fid,
-        "qualifier_fidelity": qual_fid,
-        "constraints_met": bool(num_fid == 1.0 and qual_fid == 1.0 and cue_score >= 0.66),
-    }
+        cl_norm = re.sub(r"\s+", "", cl)
+        has_anchor = any(na in cl_norm for na, _ in anchor_norm_pairs)
+        if has_anchor or not kept:
+            kept.append(cl)
+    result = "；".join(kept)
+    res_norm = re.sub(r"\s+", "", result)
+    missing = [raw for na, raw in anchor_norm_pairs if na not in res_norm]
+    if missing:
+        result = result + " (" + ", ".join(missing) + ")"
+    return result
 
 
 def _ensure_notes_part(
@@ -578,10 +313,24 @@ def _ensure_notes_part(
         rels_root = ET.Element(f"{{{rel_ns}}}Relationships")
 
     fi = detect_cjk_and_latin_fonts()
+    lat_esc = fi["latin_font"].replace('"', "&quot;")
+    cjk_esc = fi["cjk_font"].replace('"', "&quot;")
     num = _next_part_num(set(files.keys()), "ppt/notesSlides/notesSlide", ".xml")
     n_part = f"ppt/notesSlides/notesSlide{num}.xml"
     n_rels_path = f"ppt/notesSlides/_rels/notesSlide{num}.xml.rels"
-    n_xml = _blank_notes_xml(fi["latin_font"], fi["cjk_font"])
+    n_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        '<p:cSld><p:spTree>'
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="NotesPlaceholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="5943600" cy="8229600"/></a:xfrm></p:spPr>'
+        f'<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="1200"><a:latin typeface="{lat_esc}"/><a:ea typeface="{cjk_esc}"/></a:rPr><a:t></a:t></a:r></a:p></p:txBody></p:sp>'
+        '</p:spTree></p:cSld></p:notes>'
+    ).encode("utf-8")
     files[n_part] = n_xml
     files[n_rels_path] = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -825,14 +574,24 @@ def _apply_ops_to_zip(
 
             s_root = ET.fromstring(files[entry["part"]])
             body_sp = None
+            fallback_sp: list[tuple[int, ET.Element]] = []
             for sp in s_root.findall(f".//{{{NS['p']}}}sp"):
                 c_nv = sp.find(f"{{{NS['p']}}}nvSpPr/{{{NS['p']}}}cNvPr")
+                sp_name = c_nv.attrib.get("name", "").lower() if c_nv is not None else ""
                 ph = sp.find(f"{{{NS['p']}}}nvSpPr/{{{NS['p']}}}nvPr/{{{NS['p']}}}ph")
-                if (ph is not None and ph.attrib.get("type") == "body") or (
-                    c_nv is not None and c_nv.attrib.get("name", "").lower() == "body"
-                ):
+                ph_type = ph.attrib.get("type", "") if ph is not None else ""
+                if ph_type == "body" or sp_name == "body":
                     body_sp = sp
                     break
+                if ph_type in ("title", "ctrTitle", "ftr", "sldNum", "dt") or sp_name.startswith(("title", "footer", "header", "chartcaption_")):
+                    continue
+                tx_c = sp.find(f"{{{NS['p']}}}txBody")
+                if tx_c is not None:
+                    tlen = sum(len(_paragraph_text(p)) for p in tx_c.findall(f"{{{NS['a']}}}p"))
+                    if tlen > 0:
+                        fallback_sp.append((tlen + (10000 if ph_type == "obj" else 0), sp))
+            if body_sp is None and fallback_sp:
+                body_sp = max(fallback_sp, key=lambda x: x[0])[1]
             if body_sp is None:
                 raise ValueError(f"第 {entry['index']} 页未找到正文 Body 文本框")
             tx = body_sp.find(f"{{{NS['p']}}}txBody")
@@ -840,31 +599,20 @@ def _apply_ops_to_zip(
             paras = tx.findall(f"{{{NS['a']}}}p")
             before_texts = [_paragraph_text(p) for p in paras if _paragraph_text(p).strip()]
             before_nums = extract_numeric_tokens("\n".join(before_texts))
-            comp_results = [compress_bullet_knapsack(t, max_chars, doc_corpus=before_texts) for t in before_texts]
-            compressed = [r["text"] for r in comp_results]
+            compressed = [_smart_compress_line(t, max_chars) for t in before_texts]
 
-            # 合并超额条目时优先按「实体数 + 信息熵」挑选高价值要点，其余实体完整并入末条
+            # 合并超额条目时优先保留全部含数字/引用的要点信息
             if len(compressed) > max_bullets:
-                idf_all = _compute_idf_weights(before_texts)
-                scores = []
-                for idx_b, bt in enumerate(before_texts):
-                    ent_n = len(_extract_protected_entities(bt))
-                    ent_w = sum(idf_all.get(t, 1.0) for t in set(_tokenize_entropy(bt)))
-                    meta_pen = 0.2 if _META_CLAUSE_RE.search(bt) else 1.0
-                    scores.append((ent_n * 100.0 + ent_w * meta_pen, idx_b))
-                top_keep = sorted(i for _, i in sorted(scores, reverse=True)[: max_bullets - 1])
-                drop_idxs = [i for i in range(len(compressed)) if i not in set(top_keep)]
-                kept = [compressed[i] for i in top_keep]
-                tail_primary = compressed[drop_idxs[0]]
-                tail_norm = normalize_token_key(tail_primary)
-                extra_raw: list[str] = []
-                for di in drop_idxs[1:]:
-                    for _, key, raw in _extract_protected_entities(before_texts[di]):
-                        if key not in tail_norm and key not in {normalize_token_key(x) for x in extra_raw}:
-                            extra_raw.append(raw)
-                if extra_raw:
-                    tail_primary += "；补充关键值: " + ", ".join(extra_raw)
-                kept.append(tail_primary)
+                kept = compressed[: max_bullets - 1]
+                tail_items = compressed[max_bullets - 1 :]
+                tail_anchors = []
+                for ti in tail_items:
+                    tail_anchors.extend(extract_numeric_tokens(ti) + extract_citations(ti))
+                merged_tail = tail_items[0]
+                extra_anchors = [a for a in dict.fromkeys(tail_anchors) if a not in merged_tail]
+                if extra_anchors:
+                    merged_tail += "；补充关键值: " + ", ".join(extra_anchors)
+                kept.append(merged_tail)
                 compressed = kept
 
             # 将压缩结果回写，保持首个段落 run 样式
@@ -882,7 +630,6 @@ def _apply_ops_to_zip(
                     t.text = new_txt
 
             after_nums = extract_numeric_tokens("\n".join(compressed))
-            avg_ent_ret = round(sum(r["entity_retention_rate"] for r in comp_results) / max(len(comp_results), 1), 4)
             files[entry["part"]] = _xml_bytes(s_root)
             touched_parts.add(entry["part"])
             op_summaries.append({
@@ -891,7 +638,6 @@ def _apply_ops_to_zip(
                 "slide_index": entry["index"],
                 "before_count": len(before_texts),
                 "after_count": len(compressed),
-                "entity_retention_rate": avg_ent_ret,
                 "numeric_tokens_before": before_nums,
                 "numeric_tokens_after": after_nums,
             })
@@ -938,8 +684,7 @@ def _apply_ops_to_zip(
             new_notes = "\n".join(parts)
             files[n_part] = _set_notes_text(n_bytes, new_notes)
             touched_parts.add(n_part)
-            aud_score = score_audience_adaptation(new_notes, aud_key, baseline_text="\n".join(cleaned_lines))
-            op_summaries.append({"op": op_type, "slide_id": entry["slide_id"], "slide_index": entry["index"], "audience": prof["label"], "audience_score": aud_score})
+            op_summaries.append({"op": op_type, "slide_id": entry["slide_id"], "slide_index": entry["index"], "audience": prof["label"]})
 
         elif op_type == "reorder_slides":
             order = [int(i) for i in op.get("order", [])]
@@ -1029,8 +774,20 @@ def _apply_ops_to_zip(
                 f'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide{n_num}.xml"/>'
                 "</Relationships>"
             ).encode("utf-8")
-            fi = detect_cjk_and_latin_fonts()
-            files[n_part] = _set_notes_text(_blank_notes_xml(fi["latin_font"], fi["cjk_font"]), str(op.get("notes", "")))
+            notes_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                '<p:cSld><p:spTree>'
+                '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+                '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="NotesPlaceholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
+                '<p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="5943600" cy="8229600"/></a:xfrm></p:spPr>'
+                '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="1200"/><a:t></a:t></a:r></a:p></p:txBody></p:sp>'
+                '</p:spTree></p:cSld></p:notes>'
+            ).encode("utf-8")
+            files[n_part] = _set_notes_text(notes_xml, str(op.get("notes", "")))
             files[n_rels_part] = (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'

@@ -14,31 +14,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from template_common import (  # noqa: E402
-    EMU_PER_INCH,
-    NS,
-    REL_TYPE_LAYOUT,
-    REL_TYPE_MASTER,
-    REL_TYPE_NOTES_MASTER,
-    REL_TYPE_THEME,
-    apply_clr_map_override,
-    check_font_availability,
-    discover_installed_fonts,
-    extract_bg_hex,
-    extract_placeholder_meta,
-    extract_shape_def_style,
-    get_xfrm_bbox,
-    init_result_skeleton,
-    list_slides_in_order,
-    parse_clr_map,
-    parse_master_tx_styles,
-    parse_rels,
-    parse_theme_info,
-    probe_environment,
-    read_xml_part,
-    select_font_pair,
-    sha256_bytes,
-    sha256_file,
-    write_json,
+    EMU_PER_INCH, NS, REL_TYPE_LAYOUT, REL_TYPE_NOTES_MASTER, REL_TYPE_THEME,
+    apply_clr_map_override, check_font_availability, discover_installed_fonts,
+    extract_bg_hex, extract_placeholder_meta, extract_shape_def_style, get_xfrm_bbox,
+    init_result_skeleton, list_slides_in_order, parse_clr_map, parse_master_tx_styles,
+    parse_rels, parse_theme_info, probe_environment, read_xml_part, select_font_pair,
+    sha256_bytes, sha256_file, write_json,
 )
 
 
@@ -91,26 +72,13 @@ def _extract_reserved_regions(sp_tree: Optional[Any], cx: int, cy: int, scope: s
             continue
         if _is_full_canvas_bg(meta["bbox"], cx, cy):
             continue
-        regions.append(
-            {
-                "kind": f"{scope}_shape",
-                "name": meta["name"],
-                "bbox": meta["bbox"],
-                "text": meta["text"],
-            }
-        )
+        regions.append({"kind": f"{scope}_shape", "name": meta["name"], "bbox": meta["bbox"], "text": meta["text"]})
     for pic in sp_tree.findall(f"{{{p_ns}}}pic"):
         c_nv = pic.find(f"./{{{p_ns}}}nvPicPr/{{{p_ns}}}cNvPr")
         bb = get_xfrm_bbox(pic)
         if not bb or _is_full_canvas_bg(bb, cx, cy):
             continue
-        regions.append(
-            {
-                "kind": f"{scope}_image_logo",
-                "name": c_nv.attrib.get("name", "") if c_nv is not None else "logo",
-                "bbox": bb,
-            }
-        )
+        regions.append({"kind": f"{scope}_image_logo", "name": c_nv.attrib.get("name", "") if c_nv is not None else "logo", "bbox": bb})
     return regions
 
 
@@ -214,30 +182,12 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
                     if meta["is_ph"]:
                         st_key = "title" if meta["ph_type"] in ("ctrTitle", "title") else ("body" if meta["ph_type"] in ("body", "obj", "subTitle") else "other")
                         base_st = tx_styles.get(st_key, {})
-                        m_phs.append(
-                            {
-                                "ph_type": meta["ph_type"],
-                                "ph_idx": meta["ph_idx"],
-                                "name": meta["name"],
-                                "bbox": meta["bbox"],
-                                "font_pt": style["font_pt"] or base_st.get("font_pt"),
-                                "color": style["color"] or base_st.get("color"),
-                            }
-                        )
+                        m_phs.append({"ph_type": meta["ph_type"], "ph_idx": meta["ph_idx"], "name": meta["name"],
+                                      "bbox": meta["bbox"], "font_pt": style["font_pt"] or base_st.get("font_pt"), "color": style["color"] or base_st.get("color")})
 
             layout_parts = [r["resolved"] for r in m_rels if r["type"] == REL_TYPE_LAYOUT and not r["external"]]
-            masters.append(
-                {
-                    "part": m_part,
-                    "theme_part": theme_part,
-                    "clr_map": clr_map,
-                    "bg_hex": m_bg,
-                    "tx_styles": tx_styles,
-                    "placeholders": m_phs,
-                    "reserved_regions": reserved_regions,
-                    "layout_parts": layout_parts,
-                }
-            )
+            masters.append({"part": m_part, "theme_part": theme_part, "clr_map": clr_map, "bg_hex": m_bg,
+                            "tx_styles": tx_styles, "placeholders": m_phs, "reserved_regions": reserved_regions, "layout_parts": layout_parts})
 
             # 解析版式并沿 master 继承 bbox/字号/颜色
             for l_part in layout_parts:
@@ -267,38 +217,14 @@ def inspect_template(template_path: Path) -> Dict[str, Any]:
                         base_st = tx_styles.get(st_key, {})
                         font_pt = style["font_pt"] or (inherited.get("font_pt") if inherited else None) or base_st.get("font_pt")
                         color = style["color"] or (inherited.get("color") if inherited else None) or base_st.get("color")
-                        l_phs.append(
-                            {
-                                "ph_type": meta["ph_type"],
-                                "ph_idx": meta["ph_idx"],
-                                "name": meta["name"],
-                                "bbox": bbox,
-                                "bbox_inherited_from_master": meta["bbox"] is None and bbox is not None,
-                                "font_pt": font_pt,
-                                "color": color,
-                                "latin": style["latin"],
-                                "ea": style["ea"],
-                            }
-                        )
-                # 补齐母版有但版式未显式覆盖的页脚/页码占位符信息（用于安全继承判断）
+                        l_phs.append({"ph_type": meta["ph_type"], "ph_idx": meta["ph_idx"], "name": meta["name"], "bbox": bbox,
+                                      "bbox_inherited_from_master": meta["bbox"] is None and bbox is not None,
+                                      "font_pt": font_pt, "color": color, "latin": style["latin"], "ea": style["ea"]})
                 existing_types = {p["ph_type"] for p in l_phs}
-                inherited_footer_slots = [
-                    mp for mp in m_phs if mp["ph_type"] in ("ftr", "sldNum", "dt") and mp["ph_type"] not in existing_types
-                ]
-                layouts.append(
-                    {
-                        "part": l_part,
-                        "master_part": m_part,
-                        "name": l_name,
-                        "type": l_type,
-                        "role": _classify_layout_role(l_name, l_type, l_phs),
-                        "bg_hex": l_bg,
-                        "clr_map": l_clr_map,
-                        "placeholders": l_phs,
-                        "inherited_footer_slots": inherited_footer_slots,
-                        "reserved_regions": l_reserved,
-                    }
-                )
+                inherited_footer_slots = [mp for mp in m_phs if mp["ph_type"] in ("ftr", "sldNum", "dt") and mp["ph_type"] not in existing_types]
+                layouts.append({"part": l_part, "master_part": m_part, "name": l_name, "type": l_type,
+                                "role": _classify_layout_role(l_name, l_type, l_phs), "bg_hex": l_bg, "clr_map": l_clr_map,
+                                "placeholders": l_phs, "inherited_footer_slots": inherited_footer_slots, "reserved_regions": l_reserved})
 
         existing_slides = list_slides_in_order(zf)
 

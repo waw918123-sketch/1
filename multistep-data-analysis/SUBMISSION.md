@@ -1,30 +1,40 @@
-# SUBMISSION — 科研多步骤数据分析 Skill v3（`agent-6aefb2fd`）
+# SUBMISSION — 科研多步骤数据分析 Skill（`agent-6aefb2fd` v4）
 
 ## 好任务
 
-科研多步骤数据分析涵盖多源导入（UTF-16/GBK 表格与多表 SQLite）、清洗与异常审计、假设检验与回归诊断、可视化预览与报告数字回填。任何一步口径失配（如把 `-999`/`ND` 当真值、把整数类别编码当连续变量乱算、靠裸词盲目触发无关检验或猜错回归目标、缺失残差正态性/异方差/VIF/敏感性对照、报告数字与计算结果漂移、失败后被迫从头重跑）都会严重削弱科研复核价值。
+真实科研数据分析很少是一步到位的单文件编程题，而是跨多环节的编排链条：**读取任务与字段语义 → 只读探查与数据对齐（CSV/TSV/TXT 与 SQLite）→ 清洗与异常审计 → 统计分析与前提校验 → 图表选型与可视化 → 同源报告回填与独立复算核验**。任意一步口径走偏（如把 `NA`/`ND`/`-999` 当真值、混淆缺失与真值 `0`、静默删行、不验前提就套用单一检验、SQLite 误写、或报告数字与源数据不一致），都会导致结果失真并迫使人工重算。
+
+本项目交付一套 **纯 Python 3 标准库实现（零第三方依赖）、全链路 `step_ledger.jsonl` 留痕、SQLite 强制只读安全隔离、前提校验驱动、报告同源回填并经独立反向复算核验** 的轻巧可复用 Skill。
 
 ## 好作品
 
-本项目在 v1/v2 基础上完成 **v3 深度重构**（纯 Python 3 标准库核心，全部文件为 UTF-8 纯文本，无二进制与符号链接）：
-
-1. **修正 `--auto` 反作用风险（`step_ingest.py` + `step_pipeline.py` + `SKILL.md`）**：
-   - 将 `--auto` 定位为“快速启动与草稿生成”，新增 `parse_task_constraints()`——**仅匹配特定语义短语后的真实列名**（如 `predicting Y from X`、`grouped by G`、`paired A vs B`），严禁裸词 `"group"`/`"categorical"` 误触发无关检验，严禁在 `task.md` 未指明时盲猜最后一个连续列为回归目标。
-   - 仅 SQLite 无 CSV 时自动选主表入链并保留全部表的 schema 盘点；`SKILL.md` 强制要求终稿前核对 `pipeline_spec.json` 与 `task.md` 一致。
-2. **补齐 P0 统计诊断与敏感性分析（`stat_math.py` + `step_pipeline.py` + `svg_charts.py`）**：
-   - OLS 回归新增系数 **95% CI**、**残差正态性（Shapiro；`n > 5000` 自动切偏度/峰度判据）**、**Breusch-Pagan 异方差检验**、**VIF 共线性检查**、**分类自变量 one-hot 编码**，并输出 **`ols_residuals.csv`** 与 **`figures/ols_diagnostics.{png,pdf,svg}`** 双子图。
-   - 存在 IQR 异常值时自动执行**剔除异常值前/后敏感性对照**（主分组比较 `p`/效应量与是否反转、OLS `R²`/`RMSE`/`ΔR²`）。
-   - 补齐**配对 t / Wilcoxon 符号秩检验**（含 Cohen's `dz` 与 rank-biserial 相关）与列联表卡方/Fisher（Cramér's `V`）。
-3. **证据闭环与断点续跑（`verify_pipeline.py` + `step_pipeline.py`）**：
-   - `analysis_report.md` 内嵌**数字溯源表（Numeric Provenance Table）**，显式将每个头条数字映射到 `stats_summary.json` / `cleaning_report.json` 的精确 JSON Path。
-   - `verify_pipeline.py` 增加硬对账：主结论中的 `p`、`p_bh`、`R²`、BP `p`、残差正态性 `p`、配对 `p`、卡方 `p` 必须真实出现在报告中且与源数据独立复算一致。
-   - 支持 `--from-stage <load|clean|sql|analyze|visualize|report>` 断点续跑，复用前置已落盘产物，避免失败推倒重来。
-4. **双/多后端图表导出**：按 `matplotlib`（300dpi PNG+PDF+SVG）→ `cairosvg` → `rsvg-convert` → `PIL`（PNG+PDF+SVG）→ `svg_only` 优雅降级并校验文件魔数。
-5. **可复核验证目录 `tests/`**：提供 `tests/run_benchmarks.py` 与 `tests/benchmark_report.md`（明确标注为本地离线合成/高仿真验证，不冒充官方成绩）。
+- **极简结构与 v4 外科手术（从最高分 v1 基线出发，严控体量 `<= 180 KB`）**：
+  - `SKILL.md`：精简为 50–65 行四步核心工作流，强调“先读 `/input/case.json` 与 `/input/task.md`（不盲猜目标列与分组列）→ 早落盘诚实 `partial` `result.json` → 显式配置分析与只读 SQL → 报告对账与核验退出码 `0`”。
+  - `scripts/step_ingest.py`：只读探查 CSV/TSV/TXT（v4 修复 UTF-16 BOM 剥离与千分位小数解析）与 SQLite（v4 增加只读 authorizer 并兼容 `BLOB` 安全预览），`extract_contract_keys` 支持 `required_fields`/`fields` 并过滤 `output_contract` 文档元说明键避免误报缺键。
+  - `scripts/step_pipeline.py`：执行清洗审计（严格零填补、`true_zero` 与缺失/哨兵/删失分离、行守恒）、SQLite 只读查询（v4 拦截 `load_extension` 与参数化 `PRAGMA`）、统计与前提诊断、矢量 SVG 出图与同源报告回填。
+  - `scripts/stat_math.py`、`scripts/svg_charts.py`：零依赖统计检验库与矢量 SVG 图表渲染器（v4 修正单样本直方图副标 `SD=NA` 诚实标注）。
+  - `scripts/verify_pipeline.py`：独立反向复算核验（v4 修复 SVG 中如 `finance` 等含 `"nan"` 子串的假阳性阻断，并将缺 `matplotlib`、轻微标题格式提示、`partial` 状态等非致命启发式检查降级为非阻断 `WARNING`，不阻断退出码 `0`）。
+  - `scripts/self_test.py`：离线合成样例回归自测（覆盖 v1 全量断言 + v4 UTF-16/千分位/元说明键/非阻断告警/authorizer/`BLOB`/SVG 子串回归）。
+  - `examples/minimal_demo/`：最小、完全一致且明确标注“合成示例，非正式测试案例”的契约示范（含 `case.example.json`、`result.example.json`、`cleaning_report.example.json`、`verification_report.example.json`）。
+  - `references/`、`templates/`、`examples/`：规则说明、异常恢复手册与配置模板。
+- **适用条件与限制**：适用于 Python 3.9+ 环境，无需安装 pandas/numpy/scipy/matplotlib；不负责深度学习训练、复杂因果推断建模或数据库运维。缺 `matplotlib` 时默认仅输出矢量 SVG 并在 `warnings` 中如实提示。
+- **快速复跑命令**：
+  ```bash
+  python3 -B scripts/self_test.py
+  python3 -B scripts/step_ingest.py --input-dir <input_dir> --out work/inspection_report.json --init-result out/result.json
+  python3 -B scripts/step_pipeline.py --spec work/pipeline_spec.json --out-dir out
+  python3 -B scripts/verify_pipeline.py --out-dir out --case-json <input_dir>/case.json --result-json out/result.json
+  ```
 
 ## 好效果
 
-- **机制层面增益**：从“盲目自动猜测”升级为“约束驱动草稿 + 人工/Agent 核对 + 完整假设与回归诊断 + 异常值敏感性 + 数字溯源表硬对账 + 断点续跑”。
-- **历史与本地验证说明**：
-  - 此前平台实际成绩记录：v1 `#174045` 为 `74.33%`，v2 `#178607` 为 `73.33%`（复盘发现盲目 `--auto` 误猜目标列存在反作用，已在 v3 针对性修复）。
-  - 本地离线验证：`python3 -B scripts/self_test.py` 与 `python3 -B tests/run_benchmarks.py` 覆盖 Concrete-1030、Iris-bezdek-150、Wine-178 多表 SQLite、配对实验与 2×2 列联表、UTF-16、`task.md` 防误触发、断点续跑与 5 类负向篡改拦截，详见 `tests/benchmark_report.md`（**不虚构任何官方 v3 基准分数**）。
+- **真实线上提交分数轨迹（如实记录，不虚构 v4 分数）**：
+  - **v1 (`#174045`)**：**`74.3333`**（历史最高，19 文件 / 153.3 KB 极简轻巧架构，作为 v4 唯一基础）
+  - **v2 (`#178607`)**：`73.3333`（新增自动推断 `--auto` 后反而下降 `1.00` 分）
+  - **v3 (`#179989`)**：`74.0000`（扩充至 21 个大文件仍未超过极简 v1）
+  - **v4（本次提交）**：**待平台官方评测**（严禁移植 v2/v3 臃肿逻辑，仅在 v1 基础上做真 bug 修复、假阳性降级、`SKILL.md` 聚焦与最小契约示范）。
+- **核心改进与机制价值**：
+  1. 消除 UTF-16 BOM 列名残留、千分位小数误判、`output_contract` 元说明键误杀与 SVG 含 `nan` 子串（如 `finance`）的假阳性阻断。
+  2. SQLite 只读隔离升级至 URI `mode=ro` + `PRAGMA query_only=ON` + 只读 authorizer + `load_extension`/写关键字白名单四重防护，并安全处理 `BLOB` 列。
+  3. 非致命启发式提示统一记为 `WARNING`（`blocking: false`），不阻断 `verify_pipeline.py` 退出码 `0`。
+  4. 离线回归自测（合成样例，非正式评测分数）在系统 Python 与 `.venv-mpl` 双环境下均需全量通过。

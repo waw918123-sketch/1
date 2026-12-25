@@ -1,0 +1,27 @@
+{
+  "case_id": "SYNTHETIC_DEMO_ONLY_001",
+  "note": "合成示例，非正式测试案例（Illustrative synthetic demo only, not an official test case or answer）",
+  "dictionary": {
+    "primary_key_columns": ["sample_id"],
+    "fields": [
+      {"name": "sample_id", "data_type": "string", "semantic_role": "primary_key"},
+      {"name": "conc", "data_type": "decimal", "unit_column": "unit", "target_unit": "mg/L", "physical_min": 0},
+      {"name": "unit", "data_type": "string"},
+      {"name": "ph", "data_type": "decimal", "physical_min": 0, "physical_max": 14}
+    ]
+  },
+  "unit_conversions": {
+    "mg/L->mg/L": "1",
+    "g/L->mg/L": "1000",
+    "μg/mL->mg/L": "1"
+  },
+  "output_contract": {
+    "description": "合成示例嵌套契约；此处元说明键不得被误判为缺键",
+    "schema_version": "demo/v1",
+    "required_files": ["cleaned.csv", "row_audit.csv", "result.json"],
+    "result_schema": {
+      "type": "object",
+      "required": ["case_id", "status", "sources", "cleaned_table_path", "row_audit_path", "row_accounting", "uncertainty"]
+    }
+  }
+}

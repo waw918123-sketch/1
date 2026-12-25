@@ -1,20 +1,14 @@
-"""纯 Python 3 标准库统计与检验数学库 v3（零强制第三方依赖）。
+"""纯 Python 3 标准库统计与检验数学库（零第三方依赖）。
 
-新增 v3 能力：
-- t 分布分位数 t_crit（基于正则化不完全 Beta 二分求逆）与系数/配对差值 95% CI
-- Shapiro-Wilk 正态性检验（优先调用环境 scipy.stats.shapiro；缺失时用纯标准库正态分数相关 W 近似；
-  n > 5000 自动切换偏度/峰度判据）
-- Breusch-Pagan 异方差检验（LM = n * R^2_aux，卡方 p 值）
-- 分类自变量 one-hot 编码辅助与 OLS 残差表输出
-- 配对 t 检验（Cohen's dz + 95% CI）与 Wilcoxon 符号秩检验（tie 修正 + rank-biserial 效应量）
+提供常用描述统计、特殊函数（不完全 Beta / 不完全 Gamma）、参数与非参数检验、
+前提诊断（Jarque-Bera 正态性、Brown-Forsythe Levene 方差齐性）、
+效应量、多重比较校正（BH-FDR、Holm）、简单/多元 OLS 回归（含 VIF 共线性诊断）
+以及列联表独立性检验（Chi-square、Cramér's V、2x2 Fisher 精确检验）。
 """
 from __future__ import annotations
 
-import importlib.util
 import math
 from typing import Any, Sequence
-
-HAS_SCIPY = importlib.util.find_spec("scipy") is not None
 
 
 def is_finite_number(x: Any) -> bool:
@@ -31,6 +25,7 @@ def safe_float(x: float | None, ndigits: int | None = None) -> float | None:
 
 
 def _betacf(a: float, b: float, x: float) -> float:
+    """Lentz 连分式计算正则化不完全 Beta 函数。"""
     max_iter = 200
     eps = 3.0e-12
     fpmin = 1.0e-300
@@ -70,6 +65,7 @@ def _betacf(a: float, b: float, x: float) -> float:
 
 
 def betainc(a: float, b: float, x: float) -> float:
+    """正则化不完全 Beta 函数 I_x(a, b)。"""
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
@@ -86,6 +82,7 @@ def betainc(a: float, b: float, x: float) -> float:
 
 
 def gammaincc(a: float, x: float) -> float:
+    """上尾正则化不完全 Gamma 函数 Q(a, x)。"""
     if x <= 0.0:
         return 1.0
     if a <= 0.0:
@@ -129,35 +126,6 @@ def norm_cdf(z: float) -> float:
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
-def norm_ppf(p: float) -> float:
-    """Peter Acklam 分段有理逼近求标准正态逆 CDF（精度 ~1.15e-9）。"""
-    if p <= 0.0:
-        return -math.inf
-    if p >= 1.0:
-        return math.inf
-    a = (-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
-         1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00)
-    b = (-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
-         6.680131188771972e+01, -1.328068155288572e+01)
-    c = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
-         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00)
-    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
-         3.754408661907416e+00)
-    plow, phigh = 0.02425, 1.0 - 0.02425
-    if p < plow:
-        q = math.sqrt(-2.0 * math.log(p))
-        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
-               ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    if p > phigh:
-        q = math.sqrt(-2.0 * math.log(1.0 - p))
-        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
-                ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    q = p - 0.5
-    r = q * q
-    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / \
-           (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
-
-
 def norm_two_sided_p(z: float) -> float:
     return max(0.0, min(1.0, math.erfc(abs(z) / math.sqrt(2.0))))
 
@@ -167,30 +135,6 @@ def t_two_sided_p(t_stat: float, df: float) -> float | None:
         return None
     x = df / (df + t_stat * t_stat)
     return max(0.0, min(1.0, betainc(df / 2.0, 0.5, x)))
-
-
-def t_crit_two_sided(df: float, confidence: float = 0.95) -> float:
-    """二分法求解双侧 t 临界值（如 95% CI 对应 t_{0.975, df}），纯标准库高精度。"""
-    if df <= 0.0:
-        return 1.959963984540054
-    target_p = 1.0 - confidence
-    if df > 1e5:
-        return norm_ppf(1.0 - target_p / 2.0)
-    lo, hi = 0.0, 100.0
-    while (t_two_sided_p(hi, df) or 0.0) > target_p and hi < 1e6:
-        hi *= 2.0
-    for _ in range(80):
-        mid = 0.5 * (lo + hi)
-        pm = t_two_sided_p(mid, df)
-        if pm is None:
-            break
-        if pm > target_p:
-            lo = mid
-        else:
-            hi = mid
-        if hi - lo < 1e-9:
-            break
-    return 0.5 * (lo + hi)
 
 
 def f_upper_p(f_stat: float, df1: float, df2: float) -> float | None:
@@ -211,6 +155,7 @@ def chi2_upper_p(chi2_stat: float, df: float) -> float | None:
 
 
 def quantile_linear(sorted_vals: Sequence[float], q: float) -> float | None:
+    """线性插值分位数（与 NumPy/pandas 默认 method='linear' 一致）。"""
     n = len(sorted_vals)
     if n == 0:
         return None
@@ -226,6 +171,7 @@ def quantile_linear(sorted_vals: Sequence[float], q: float) -> float | None:
 
 
 def average_ranks(values: Sequence[float]) -> tuple[list[float], list[int]]:
+    """计算平均秩（处理并列值）并返回各并列组频数。"""
     n = len(values)
     indexed = sorted(enumerate(values), key=lambda kv: kv[1])
     ranks = [0.0] * n
@@ -246,6 +192,7 @@ def average_ranks(values: Sequence[float]) -> tuple[list[float], list[int]]:
 
 
 def describe(values: Sequence[float]) -> dict[str, Any]:
+    """计算单列数值的描述统计量与异常值边界（IQR/MAD）。"""
     clean = sorted(float(v) for v in values if is_finite_number(v))
     n = len(clean)
     if n == 0:
@@ -282,8 +229,10 @@ def describe(values: Sequence[float]) -> dict[str, Any]:
     skew = None
     ex_kurt = None
     if n >= 3 and sd is not None and sd > 0.0:
-        skew = sum(((x - mean) / sd) ** 3 for x in clean) / n
-        ex_kurt = sum(((x - mean) / sd) ** 4 for x in clean) / n - 3.0
+        m3 = sum(((x - mean) / sd) ** 3 for x in clean) / n
+        skew = m3
+        m4 = sum(((x - mean) / sd) ** 4 for x in clean) / n
+        ex_kurt = m4 - 3.0
 
     cv = (sd / abs(mean)) if (sd is not None and mean != 0.0) else None
     iqr_lo = (q1 - 1.5 * iqr) if (q1 is not None and iqr is not None) else None
@@ -294,115 +243,66 @@ def describe(values: Sequence[float]) -> dict[str, Any]:
         mad_out = sum(1 for x in clean if abs(0.6745 * (x - median) / mad) > 3.5)
 
     return {
-        "n": n, "mean": safe_float(mean), "sd": safe_float(sd), "se": safe_float(se),
-        "median": safe_float(median), "q1": safe_float(q1), "q3": safe_float(q3), "iqr": safe_float(iqr),
-        "min": safe_float(clean[0]), "max": safe_float(clean[-1]), "mad": safe_float(mad),
-        "skewness": safe_float(skew), "excess_kurtosis": safe_float(ex_kurt), "cv": safe_float(cv),
-        "iqr_lower": safe_float(iqr_lo), "iqr_upper": safe_float(iqr_hi),
-        "iqr_outlier_count": iqr_out, "mad_outlier_count": mad_out,
+        "n": n,
+        "mean": safe_float(mean),
+        "sd": safe_float(sd),
+        "se": safe_float(se),
+        "median": safe_float(median),
+        "q1": safe_float(q1),
+        "q3": safe_float(q3),
+        "iqr": safe_float(iqr),
+        "min": safe_float(clean[0]),
+        "max": safe_float(clean[-1]),
+        "mad": safe_float(mad),
+        "skewness": safe_float(skew),
+        "excess_kurtosis": safe_float(ex_kurt),
+        "cv": safe_float(cv),
+        "iqr_lower": safe_float(iqr_lo),
+        "iqr_upper": safe_float(iqr_hi),
+        "iqr_outlier_count": iqr_out,
+        "mad_outlier_count": mad_out,
         "warnings": warnings,
     }
 
 
 def normality_diagnostic(values: Sequence[float], alpha: float = 0.05) -> dict[str, Any]:
-    """正态性诊断：n<=5000 优先 Shapiro-Wilk（scipy 精确版或纯标准库 Shapiro-Francia 近似）；n>5000 切偏度/峰度判据。"""
+    """Jarque-Bera 正态性诊断（搭配样本量与偏度/峰度门限提示）。"""
     clean = [float(v) for v in values if is_finite_number(v)]
     n = len(clean)
-    if n < 3:
+    if n < 8:
         return {
-            "method": "insufficient_n", "n": n, "statistic": None, "p_value": None,
-            "normal_plausible": None, "note": "sample_size_lt_3",
+            "method": "jarque_bera", "n": n, "statistic": None, "p_value": None,
+            "normal_plausible": None, "note": "sample_size_too_small_for_jb",
         }
     mean = sum(clean) / n
     m2 = sum((x - mean) ** 2 for x in clean) / n
     if m2 <= 0.0:
         return {
-            "method": "zero_variance", "n": n, "statistic": None, "p_value": None,
+            "method": "jarque_bera", "n": n, "statistic": None, "p_value": None,
             "normal_plausible": False, "note": "zero_variance",
         }
-    skew = sum((x - mean) ** 3 for x in clean) / n / (m2 ** 1.5)
-    ex_kurt = sum((x - mean) ** 4 for x in clean) / n / (m2 ** 2) - 3.0
-
-    # 大样本 n > 5000：自动切偏度/峰度判据（避免 Shapiro/JB 对微小偏离过度敏感）
-    if n > 5000:
-        plausible = (abs(skew) < 2.0) and (abs(ex_kurt) < 7.0)
-        return {
-            "method": "skew_kurtosis_large_n",
-            "n": n,
-            "skewness": safe_float(skew),
-            "excess_kurtosis": safe_float(ex_kurt),
-            "statistic": None,
-            "p_value": None,
-            "alpha": alpha,
-            "normal_plausible": bool(plausible),
-            "note": "n_gt_5000_switched_to_skew_kurt_rule",
-        }
-
-    # 优先精确 scipy.stats.shapiro
-    if HAS_SCIPY:
-        try:
-            from scipy import stats as sp_stats
-            res = sp_stats.shapiro(clean)
-            stat_v = float(res.statistic)
-            p_v = float(res.pvalue)
-            return {
-                "method": "shapiro_wilk",
-                "n": n,
-                "skewness": safe_float(skew),
-                "excess_kurtosis": safe_float(ex_kurt),
-                "statistic": safe_float(stat_v),
-                "p_value": safe_float(p_v),
-                "alpha": alpha,
-                "normal_plausible": bool(p_v >= alpha),
-                "note": "scipy_exact_shapiro",
-            }
-        except Exception:
-            pass
-
-    # 纯标准库回退：Shapiro-Francia W' + Royston (1993) 正态近似
-    xs = sorted(clean)
-    mtilde = [norm_ppf((i + 1 - 0.375) / (n + 0.25)) for i in range(n)]
-    m_norm_sq = sum(m * m for m in mtilde)
-    num = sum(m * (x - mean) for m, x in zip(mtilde, xs))
-    den = m_norm_sq * (n * m2)
-    w_prime = max(0.0, min(1.0, (num * num) / den)) if den > 0 else 1.0
-    if n >= 5:
-        u = math.log(n)
-        v = math.log(u)
-        mu = -1.2725 + 1.0521 * (v - u)
-        sig = 1.0308 - 0.26758 * (v + 2.0 / u)
-        if sig > 0 and w_prime < 1.0:
-            z = (math.log(1.0 - w_prime) - mu) / sig
-            p_val = max(0.0, min(1.0, 1.0 - norm_cdf(z)))
-        else:
-            p_val = 1.0
-        return {
-            "method": "shapiro_francia_approx",
-            "n": n,
-            "skewness": safe_float(skew),
-            "excess_kurtosis": safe_float(ex_kurt),
-            "statistic": safe_float(w_prime),
-            "p_value": safe_float(p_val),
-            "alpha": alpha,
-            "normal_plausible": bool(p_val >= alpha),
-            "note": "stdlib_shapiro_francia_fallback",
-        }
-
-    # n in [3, 4]：用偏度/峰度粗判
+    s = sum((x - mean) ** 3 for x in clean) / n / (m2 ** 1.5)
+    k = sum((x - mean) ** 4 for x in clean) / n / (m2 ** 2) - 3.0
+    jb = (n / 6.0) * (s * s + (k * k) / 4.0)
+    p = chi2_upper_p(jb, 2.0)
+    note = "ok"
+    if n < 20:
+        note = "low_power_small_n"
     return {
-        "method": "skew_kurtosis_small_n",
+        "method": "jarque_bera",
         "n": n,
-        "skewness": safe_float(skew),
-        "excess_kurtosis": safe_float(ex_kurt),
-        "statistic": safe_float(w_prime),
-        "p_value": None,
+        "skewness": safe_float(s),
+        "excess_kurtosis": safe_float(k),
+        "statistic": safe_float(jb),
+        "p_value": safe_float(p),
         "alpha": alpha,
-        "normal_plausible": bool(abs(skew) < 1.5),
-        "note": "low_power_small_n",
+        "normal_plausible": bool(p is not None and p >= alpha),
+        "note": note,
     }
 
 
 def levene_brown_forsythe(groups: Sequence[Sequence[float]], alpha: float = 0.05) -> dict[str, Any]:
+    """Brown-Forsythe (中位数版 Levene) 方差齐性检验。"""
     clean_groups = [[float(v) for v in g if is_finite_number(v)] for g in groups]
     clean_groups = [g for g in clean_groups if len(g) >= 2]
     k = len(clean_groups)
@@ -433,13 +333,19 @@ def levene_brown_forsythe(groups: Sequence[Sequence[float]], alpha: float = 0.05
     f_stat = (ss_between / df1) / (ss_within / df2)
     p = f_upper_p(f_stat, df1, df2)
     return {
-        "method": "brown_forsythe_levene", "statistic": safe_float(f_stat),
-        "df1": df1, "df2": df2, "p_value": safe_float(p), "alpha": alpha,
-        "equal_variance_plausible": bool(p is not None and p >= alpha), "note": "ok",
+        "method": "brown_forsythe_levene",
+        "statistic": safe_float(f_stat),
+        "df1": df1,
+        "df2": df2,
+        "p_value": safe_float(p),
+        "alpha": alpha,
+        "equal_variance_plausible": bool(p is not None and p >= alpha),
+        "note": "ok",
     }
 
 
 def two_sample_tests(g1: Sequence[float], g2: Sequence[float]) -> dict[str, Any]:
+    """两组比较：同时计算 Welch t、Student t、Mann-Whitney U 与效应量。"""
     a = [float(v) for v in g1 if is_finite_number(v)]
     b = [float(v) for v in g2 if is_finite_number(v)]
     n1, n2 = len(a), len(b)
@@ -450,18 +356,17 @@ def two_sample_tests(g1: Sequence[float], g2: Sequence[float]) -> dict[str, Any]
     v2 = sum((x - m2) ** 2 for x in b) / (n2 - 1)
     diff = m1 - m2
 
+    # Welch t-test
     se_w = math.sqrt(v1 / n1 + v2 / n2)
     if se_w > 0.0:
         t_w = diff / se_w
         denom = ((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1)
         df_w = ((v1 / n1 + v2 / n2) ** 2) / denom if denom > 0.0 else float(n1 + n2 - 2)
         p_w = t_two_sided_p(t_w, df_w)
-        tc_w = t_crit_two_sided(df_w, 0.95)
-        ci_w = [safe_float(diff - tc_w * se_w), safe_float(diff + tc_w * se_w)]
     else:
         t_w, df_w, p_w = (0.0 if diff == 0.0 else math.copysign(math.inf, diff)), float(n1 + n2 - 2), (1.0 if diff == 0.0 else 0.0)
-        ci_w = [safe_float(diff), safe_float(diff)]
 
+    # Student t-test (pooled)
     df_s = n1 + n2 - 2
     sp2 = ((n1 - 1) * v1 + (n2 - 1) * v2) / df_s
     se_s = math.sqrt(sp2 * (1.0 / n1 + 1.0 / n2))
@@ -471,11 +376,13 @@ def two_sample_tests(g1: Sequence[float], g2: Sequence[float]) -> dict[str, Any]
     else:
         t_s, p_s = (0.0 if diff == 0.0 else math.copysign(math.inf, diff)), (1.0 if diff == 0.0 else 0.0)
 
+    # Cohen's d & Hedges' g
     sp = math.sqrt(max(0.0, sp2))
     cohens_d = (diff / sp) if sp > 0.0 else None
     j_corr = 1.0 - 3.0 / (4.0 * df_s - 1.0) if df_s > 1 else 1.0
     hedges_g = (cohens_d * j_corr) if cohens_d is not None else None
 
+    # Mann-Whitney U (with tie correction and continuity correction)
     combined = a + b
     ranks, ties = average_ranks(combined)
     r1 = sum(ranks[:n1])
@@ -499,87 +406,22 @@ def two_sample_tests(g1: Sequence[float], g2: Sequence[float]) -> dict[str, Any]
     return {
         "n1": n1, "n2": n2,
         "mean_diff": safe_float(diff),
-        "ci95_welch": ci_w,
         "welch_t": {"statistic": safe_float(t_w), "df": safe_float(df_w), "p_value": safe_float(p_w)},
         "student_t": {"statistic": safe_float(t_s), "df": float(df_s), "p_value": safe_float(p_s)},
-        "mann_whitney_u": {"u1": safe_float(u1), "u_min": safe_float(u_min), "z": safe_float(z_u), "p_value": safe_float(p_u)},
-        "effect_sizes": {"cohens_d": safe_float(cohens_d), "hedges_g": safe_float(hedges_g), "cliffs_delta": safe_float(cliffs_delta)},
-    }
-
-
-def paired_tests(xs: Sequence[float], ys: Sequence[float], alpha: float = 0.05) -> dict[str, Any]:
-    """配对样本检验：配对 t（含 95% CI 与 Cohen's dz）+ Wilcoxon 符号秩检验（含 rank-biserial 相关）。"""
-    pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if is_finite_number(x) and is_finite_number(y)]
-    n = len(pairs)
-    if n < 2:
-        return {"error": "insufficient_pairs", "n": n}
-    diffs = [x - y for x, y in pairs]
-    mean_d = sum(diffs) / n
-    var_d = sum((d - mean_d) ** 2 for d in diffs) / (n - 1)
-    sd_d = math.sqrt(max(0.0, var_d))
-    se_d = sd_d / math.sqrt(n)
-    df = n - 1
-    if se_d > 0.0:
-        t_stat = mean_d / se_d
-        p_t = t_two_sided_p(t_stat, float(df))
-        tc = t_crit_two_sided(float(df), 0.95)
-        ci_lo, ci_hi = mean_d - tc * se_d, mean_d + tc * se_d
-        cohens_dz = mean_d / sd_d
-    else:
-        t_stat = 0.0 if mean_d == 0.0 else math.copysign(math.inf, mean_d)
-        p_t = 1.0 if mean_d == 0.0 else 0.0
-        ci_lo, ci_hi = mean_d, mean_d
-        cohens_dz = None
-
-    # Wilcoxon signed-rank（忽略零差值，带 tie 修正与连续性修正）
-    nz = [d for d in diffs if d != 0.0]
-    n_nz = len(nz)
-    if n_nz == 0:
-        w_res = {"n_nonzero": 0, "w_plus": 0.0, "w_minus": 0.0, "w_stat": 0.0, "z": 0.0, "p_value": 1.0, "rank_biserial": 0.0}
-    else:
-        abs_nz = [abs(d) for d in nz]
-        ranks, ties = average_ranks(abs_nz)
-        w_plus = sum(r for d, r in zip(nz, ranks) if d > 0.0)
-        w_minus = sum(r for d, r in zip(nz, ranks) if d < 0.0)
-        w_tot = w_plus + w_minus
-        rank_biserial = (w_plus - w_minus) / w_tot if w_tot > 0.0 else 0.0
-        mu_w = n_nz * (n_nz + 1) / 4.0
-        tie_term = sum(t ** 3 - t for t in ties) / 48.0
-        var_w = n_nz * (n_nz + 1) * (2 * n_nz + 1) / 24.0 - tie_term
-        if var_w > 0.0:
-            z_abs = max(0.0, abs(w_plus - mu_w) - 0.5)
-            z_w = math.copysign(z_abs / math.sqrt(var_w), w_plus - mu_w) if z_abs > 0 else 0.0
-            p_w = norm_two_sided_p(z_w)
-        else:
-            z_w, p_w = 0.0, 1.0
-        w_res = {
-            "n_nonzero": n_nz,
-            "w_plus": safe_float(w_plus),
-            "w_minus": safe_float(w_minus),
-            "w_stat": safe_float(min(w_plus, w_minus)),
-            "z": safe_float(z_w),
-            "p_value": safe_float(p_w),
-            "rank_biserial": safe_float(rank_biserial),
-        }
-
-    norm_d = normality_diagnostic(diffs, alpha=alpha)
-    rec = "paired_t" if norm_d.get("normal_plausible") is True else "wilcoxon_signed_rank"
-    rec_p = p_t if rec == "paired_t" else w_res["p_value"]
-    return {
-        "n_pairs": n,
-        "mean_diff": safe_float(mean_d),
-        "sd_diff": safe_float(sd_d),
-        "ci95_low": safe_float(ci_lo),
-        "ci95_high": safe_float(ci_hi),
-        "paired_t": {"statistic": safe_float(t_stat), "df": df, "p_value": safe_float(p_t), "cohens_dz": safe_float(cohens_dz)},
-        "wilcoxon_signed_rank": w_res,
-        "diff_normality": norm_d,
-        "recommended_test": rec,
-        "recommended_p_value": safe_float(rec_p),
+        "mann_whitney_u": {
+            "u1": safe_float(u1), "u_min": safe_float(u_min),
+            "z": safe_float(z_u), "p_value": safe_float(p_u),
+        },
+        "effect_sizes": {
+            "cohens_d": safe_float(cohens_d),
+            "hedges_g": safe_float(hedges_g),
+            "cliffs_delta": safe_float(cliffs_delta),
+        },
     }
 
 
 def multi_group_tests(groups: Sequence[Sequence[float]]) -> dict[str, Any]:
+    """多组比较（>=2 组）：经典 ANOVA、Welch ANOVA、Kruskal-Wallis H 与效应量。"""
     clean = [[float(v) for v in g if is_finite_number(v)] for g in groups]
     clean = [g for g in clean if len(g) >= 2]
     k = len(clean)
@@ -605,8 +447,11 @@ def multi_group_tests(groups: Sequence[Sequence[float]]) -> dict[str, Any]:
         p_anova = 1.0 if ss_between == 0.0 else 0.0
 
     eta2 = (ss_between / ss_total) if ss_total > 0.0 else None
-    omega2 = max(0.0, (ss_between - df1 * ms_within) / (ss_total + ms_within)) if (ss_total + ms_within) > 0.0 else None
+    omega2 = None
+    if ss_total + ms_within > 0.0:
+        omega2 = max(0.0, (ss_between - df1 * ms_within) / (ss_total + ms_within))
 
+    # Welch's ANOVA
     welch_res: dict[str, Any] = {"statistic": None, "df1": df1, "df2": None, "p_value": None, "note": "ok"}
     if all(v > 0.0 for v in vars_):
         ws = [n / v for n, v in zip(ns, vars_)]
@@ -618,10 +463,14 @@ def multi_group_tests(groups: Sequence[Sequence[float]]) -> dict[str, Any]:
         f_w = a_term / denom_w
         df2_w = (k * k - 1) / (3.0 * lambda_term) if lambda_term > 0.0 else float(df2)
         p_w = f_upper_p(f_w, df1, df2_w)
-        welch_res = {"statistic": safe_float(f_w), "df1": df1, "df2": safe_float(df2_w), "p_value": safe_float(p_w), "note": "ok"}
+        welch_res = {
+            "statistic": safe_float(f_w), "df1": df1, "df2": safe_float(df2_w),
+            "p_value": safe_float(p_w), "note": "ok",
+        }
     else:
         welch_res["note"] = "zero_variance_in_at_least_one_group"
 
+    # Kruskal-Wallis H (tie corrected)
     all_vals = [x for g in clean for x in g]
     ranks, ties = average_ranks(all_vals)
     idx = 0
@@ -640,15 +489,21 @@ def multi_group_tests(groups: Sequence[Sequence[float]]) -> dict[str, Any]:
     eps2_kw = max(0.0, (h_corr - k + 1) / (n_tot - k)) if n_tot > k else None
 
     return {
-        "k": k, "total_n": n_tot,
+        "k": k,
+        "total_n": n_tot,
         "anova": {"statistic": safe_float(f_anova), "df1": df1, "df2": df2, "p_value": safe_float(p_anova)},
         "welch_anova": welch_res,
         "kruskal_wallis": {"statistic": safe_float(h_corr), "df": df1, "p_value": safe_float(p_kw)},
-        "effect_sizes": {"eta_squared": safe_float(eta2), "omega_squared": safe_float(omega2), "epsilon_squared_kw": safe_float(eps2_kw)},
+        "effect_sizes": {
+            "eta_squared": safe_float(eta2),
+            "omega_squared": safe_float(omega2),
+            "epsilon_squared_kw": safe_float(eps2_kw),
+        },
     }
 
 
 def correlation_pair(xs: Sequence[float], ys: Sequence[float]) -> dict[str, Any]:
+    """成对计算 Pearson r 与 Spearman rho（含双侧 p 值）。"""
     pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if is_finite_number(x) and is_finite_number(y)]
     n = len(pairs)
     if n < 3:
@@ -675,13 +530,17 @@ def correlation_pair(xs: Sequence[float], ys: Sequence[float]) -> dict[str, Any]
     ry, _ = average_ranks(y_vals)
     sr, sp = _pearson(rx, ry)
     return {
-        "n": n, "pearson_r": safe_float(pr), "pearson_p": safe_float(pp),
-        "spearman_rho": safe_float(sr), "spearman_p": safe_float(sp),
+        "n": n,
+        "pearson_r": safe_float(pr),
+        "pearson_p": safe_float(pp),
+        "spearman_rho": safe_float(sr),
+        "spearman_p": safe_float(sp),
         "note": "zero_variance_pair" if (pr is None and sr is None) else "ok",
     }
 
 
 def adjust_pvalues(p_values: Sequence[float | None], method: str = "bh") -> list[float | None]:
+    """多重比较校正：支持 Benjamini-Hochberg ('bh') 与 Holm-Bonferroni ('holm')。"""
     valid = [(i, float(p)) for i, p in enumerate(p_values) if p is not None and math.isfinite(p)]
     out: list[float | None] = [None] * len(p_values)
     m = len(valid)
@@ -708,6 +567,7 @@ def adjust_pvalues(p_values: Sequence[float | None], method: str = "bh") -> list
 
 
 def _invert_matrix(mat: list[list[float]]) -> list[list[float]] | None:
+    """带主元选取的 Gauss-Jordan 矩阵求逆，用于小型正规方程求解。"""
     n = len(mat)
     aug = [list(row) + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(mat)]
     for col in range(n):
@@ -724,6 +584,92 @@ def _invert_matrix(mat: list[list[float]]) -> list[list[float]] | None:
             factor = aug[r][col]
             aug[r] = [aug[r][c] - factor * aug[col][c] for c in range(2 * n)]
     return [row[n:] for row in aug]
+
+
+def ols_regression(y: Sequence[float], x_cols: list[tuple[str, Sequence[float]]]) -> dict[str, Any]:
+    """多元/简单 OLS 回归（含截距、标准误、t/p、R^2、调整 R^2、RMSE、MAE 与 VIF）。"""
+    n = len(y)
+    p = len(x_cols)
+    if p == 0 or n <= p + 1:
+        return {"error": "insufficient_df_for_ols", "n": n, "predictors": p}
+    # 过滤任何含 NaN/非有限值的行
+    valid_idx = [
+        i for i in range(n)
+        if is_finite_number(y[i]) and all(is_finite_number(col[1][i]) for col in x_cols)
+    ]
+    yv = [float(y[i]) for i in valid_idx]
+    nv = len(yv)
+    if nv <= p + 1:
+        return {"error": "insufficient_complete_cases", "n": nv, "predictors": p}
+
+    names = ["(intercept)"] + [name for name, _ in x_cols]
+    X = [[1.0] + [float(col[1][i]) for col in x_cols] for i in valid_idx]
+    k = p + 1
+    # 正规方程 X^T X beta = X^T y
+    xtx = [[sum(X[i][a] * X[i][b] for i in range(nv)) for b in range(k)] for a in range(k)]
+    xty = [sum(X[i][a] * yv[i] for i in range(nv)) for a in range(k)]
+    xtx_inv = _invert_matrix(xtx)
+    if xtx_inv is None:
+        return {"error": "singular_design_matrix_collinearity", "n": nv, "predictors": p}
+    beta = [sum(xtx_inv[a][b] * xty[b] for b in range(k)) for a in range(k)]
+    preds = [sum(X[i][a] * beta[a] for a in range(k)) for i in range(nv)]
+    resids = [yv[i] - preds[i] for i in range(nv)]
+    sse = sum(r * r for r in resids)
+    y_mean = sum(yv) / nv
+    sst = sum((v - y_mean) ** 2 for v in yv)
+    df_resid = nv - k
+    mse = sse / df_resid
+    r2 = (1.0 - sse / sst) if sst > 0.0 else None
+    adj_r2 = (1.0 - (1.0 - r2) * (nv - 1) / df_resid) if (r2 is not None and df_resid > 0) else None
+    rmse = math.sqrt(sse / nv)
+    mae = sum(abs(r) for r in resids) / nv
+
+    coef_rows: list[dict[str, Any]] = []
+    for a, name in enumerate(names):
+        se = math.sqrt(max(0.0, mse * xtx_inv[a][a]))
+        if se > 0.0:
+            t_val = beta[a] / se
+            p_val = t_two_sided_p(t_val, float(df_resid))
+        else:
+            t_val, p_val = None, None
+        coef_rows.append({
+            "term": name,
+            "coef": safe_float(beta[a]),
+            "se": safe_float(se),
+            "t_stat": safe_float(t_val),
+            "p_value": safe_float(p_val),
+        })
+
+    # 计算 VIF（若 p >= 2）
+    vifs: dict[str, float | None] = {}
+    if p >= 2:
+        for j in range(p):
+            target = [X[i][j + 1] for i in range(nv)]
+            others = [(x_cols[m][0], [X[i][m + 1] for i in range(nv)]) for m in range(p) if m != j]
+            sub = ols_regression_r2_only(target, others)
+            if sub is not None and sub < 1.0 - 1e-12:
+                vifs[x_cols[j][0]] = safe_float(1.0 / (1.0 - sub))
+            else:
+                vifs[x_cols[j][0]] = None
+    elif p == 1:
+        vifs[x_cols[0][0]] = 1.0
+
+    warnings: list[str] = []
+    if any(v is not None and v >= 10.0 for v in vifs.values()):
+        warnings.append("high_multicollinearity_vif_ge_10")
+
+    return {
+        "n": nv,
+        "predictors": p,
+        "df_resid": df_resid,
+        "r_squared": safe_float(r2),
+        "adj_r_squared": safe_float(adj_r2),
+        "rmse": safe_float(rmse),
+        "mae": safe_float(mae),
+        "coefficients": coef_rows,
+        "vif": vifs,
+        "warnings": warnings,
+    }
 
 
 def ols_regression_r2_only(y: Sequence[float], x_cols: list[tuple[str, Sequence[float]]]) -> float | None:
@@ -747,156 +693,20 @@ def ols_regression_r2_only(y: Sequence[float], x_cols: list[tuple[str, Sequence[
     return max(0.0, min(1.0, 1.0 - sse / sst))
 
 
-def breusch_pagan_test(resids: Sequence[float], x_cols: list[tuple[str, Sequence[float]]], alpha: float = 0.05) -> dict[str, Any]:
-    """Breusch-Pagan 异方差检验：e^2 对 X 辅助回归，LM = n * R^2_aux ~ chi2(p)。"""
-    n = len(resids)
-    p = len(x_cols)
-    if p == 0 or n <= p + 1:
-        return {"method": "breusch_pagan", "lm_stat": None, "df": p, "p_value": None, "homoscedastic_plausible": None, "note": "insufficient_df"}
-    e2 = [r * r for r in resids]
-    r2_aux = ols_regression_r2_only(e2, x_cols)
-    if r2_aux is None:
-        return {"method": "breusch_pagan", "lm_stat": None, "df": p, "p_value": None, "homoscedastic_plausible": None, "note": "aux_ols_failed"}
-    lm_stat = n * r2_aux
-    p_val = chi2_upper_p(lm_stat, float(p))
-    return {
-        "method": "breusch_pagan",
-        "lm_stat": safe_float(lm_stat),
-        "df": p,
-        "aux_r_squared": safe_float(r2_aux),
-        "p_value": safe_float(p_val),
-        "alpha": alpha,
-        "homoscedastic_plausible": bool(p_val is not None and p_val >= alpha),
-        "note": "ok",
-    }
-
-
-def ols_regression(
-    y: Sequence[float],
-    x_cols: list[tuple[str, Sequence[float]]],
-    alpha: float = 0.05,
-    return_residuals: bool = False,
-    row_indices: Sequence[int] | None = None,
-) -> dict[str, Any]:
-    """多元/简单 OLS 回归 v3：含 95% CI、残差正态性（Shapiro / 大样本偏峰）、Breusch-Pagan 异方差检验与 VIF。"""
-    n = len(y)
-    p = len(x_cols)
-    if p == 0 or n <= p + 1:
-        return {"error": "insufficient_df_for_ols", "n": n, "predictors": p}
-    valid_idx = [
-        i for i in range(n)
-        if is_finite_number(y[i]) and all(is_finite_number(col[1][i]) for col in x_cols)
-    ]
-    yv = [float(y[i]) for i in valid_idx]
-    nv = len(yv)
-    if nv <= p + 1:
-        return {"error": "insufficient_complete_cases", "n": nv, "predictors": p}
-
-    names = ["(intercept)"] + [name for name, _ in x_cols]
-    X = [[1.0] + [float(col[1][i]) for col in x_cols] for i in valid_idx]
-    k = p + 1
-    xtx = [[sum(X[i][a] * X[i][b] for i in range(nv)) for b in range(k)] for a in range(k)]
-    xty = [sum(X[i][a] * yv[i] for i in range(nv)) for a in range(k)]
-    xtx_inv = _invert_matrix(xtx)
-    if xtx_inv is None:
-        return {"error": "singular_design_matrix_collinearity", "n": nv, "predictors": p}
-    beta = [sum(xtx_inv[a][b] * xty[b] for b in range(k)) for a in range(k)]
-    preds = [sum(X[i][a] * beta[a] for a in range(k)) for i in range(nv)]
-    resids = [yv[i] - preds[i] for i in range(nv)]
-    sse = sum(r * r for r in resids)
-    y_mean = sum(yv) / nv
-    sst = sum((v - y_mean) ** 2 for v in yv)
-    df_resid = nv - k
-    mse = sse / df_resid
-    r2 = (1.0 - sse / sst) if sst > 0.0 else None
-    adj_r2 = (1.0 - (1.0 - r2) * (nv - 1) / df_resid) if (r2 is not None and df_resid > 0) else None
-    rmse = math.sqrt(sse / nv)
-    mae = sum(abs(r) for r in resids) / nv
-    tc = t_crit_two_sided(float(df_resid), 0.95)
-
-    coef_rows: list[dict[str, Any]] = []
-    for a, name in enumerate(names):
-        se = math.sqrt(max(0.0, mse * xtx_inv[a][a]))
-        if se > 0.0:
-            t_val = beta[a] / se
-            p_val = t_two_sided_p(t_val, float(df_resid))
-            ci_lo = beta[a] - tc * se
-            ci_hi = beta[a] + tc * se
-        else:
-            t_val, p_val, ci_lo, ci_hi = None, None, beta[a], beta[a]
-        coef_rows.append({
-            "term": name,
-            "coef": safe_float(beta[a]),
-            "se": safe_float(se),
-            "ci95_low": safe_float(ci_lo),
-            "ci95_high": safe_float(ci_hi),
-            "t_stat": safe_float(t_val),
-            "p_value": safe_float(p_val),
-        })
-
-    # VIF 共线性检查
-    vifs: dict[str, float | None] = {}
-    x_valid_cols = [(name, [float(vals[i]) for i in valid_idx]) for name, vals in x_cols]
-    if p >= 2:
-        for j in range(p):
-            target = x_valid_cols[j][1]
-            others = [x_valid_cols[m] for m in range(p) if m != j]
-            sub = ols_regression_r2_only(target, others)
-            vifs[x_valid_cols[j][0]] = safe_float(1.0 / (1.0 - sub)) if (sub is not None and sub < 1.0 - 1e-12) else None
-    elif p == 1:
-        vifs[x_valid_cols[0][0]] = 1.0
-
-    # 残差诊断：正态性 + Breusch-Pagan 异方差
-    resid_norm = normality_diagnostic(resids, alpha=alpha)
-    bp_test = breusch_pagan_test(resids, x_valid_cols, alpha=alpha)
-
-    warnings: list[str] = []
-    if any(v is not None and v >= 10.0 for v in vifs.values()):
-        warnings.append("high_multicollinearity_vif_ge_10")
-    if resid_norm.get("normal_plausible") is False:
-        warnings.append("residuals_non_normal")
-    if bp_test.get("homoscedastic_plausible") is False:
-        warnings.append("heteroscedasticity_detected_breusch_pagan")
-
-    out: dict[str, Any] = {
-        "n": nv,
-        "predictors": p,
-        "df_resid": df_resid,
-        "r_squared": safe_float(r2),
-        "adj_r_squared": safe_float(adj_r2),
-        "rmse": safe_float(rmse),
-        "mae": safe_float(mae),
-        "coefficients": coef_rows,
-        "vif": vifs,
-        "residual_normality": resid_norm,
-        "breusch_pagan": bp_test,
-        "warnings": warnings,
-    }
-    if return_residuals:
-        r_sd = math.sqrt(max(0.0, mse)) if mse > 0 else 0.0
-        out["_residuals"] = [
-            {
-                "row_index_1based": (row_indices[valid_idx[i]] if row_indices else valid_idx[i] + 1),
-                "observed": yv[i],
-                "fitted": preds[i],
-                "residual": resids[i],
-                "std_residual": (resids[i] / r_sd) if r_sd > 0 else 0.0,
-            }
-            for i in range(nv)
-        ]
-    return out
-
-
 def _log_comb(n: int, k: int) -> float:
     return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
 
 
 def fisher_exact_2x2(a: int, b: int, c: int, d: int) -> float | None:
+    """2x2 列联表双侧 Fisher 精确检验 p 值。"""
     n = a + b + c + d
     if n <= 0:
         return None
-    r1, r2, c1 = a + b, c + d, a + c
-    lo, hi = max(0, c1 - r2), min(r1, c1)
+    r1 = a + b
+    r2 = c + d
+    c1 = a + c
+    lo = max(0, c1 - r2)
+    hi = min(r1, c1)
     log_denom = _log_comb(n, c1)
     p_obs = math.exp(_log_comb(r1, a) + _log_comb(r2, c1 - a) - log_denom)
     p_total = 0.0
@@ -908,6 +718,7 @@ def fisher_exact_2x2(a: int, b: int, c: int, d: int) -> float | None:
 
 
 def contingency_test(matrix: list[list[int]]) -> dict[str, Any]:
+    """列联表卡方独立性检验、Cramér's V 与 2x2 Fisher 精确检验。"""
     nrows = len(matrix)
     ncols = len(matrix[0]) if nrows else 0
     if nrows < 2 or ncols < 2:
@@ -931,10 +742,17 @@ def contingency_test(matrix: list[list[int]]) -> dict[str, Any]:
     min_dim = min(nrows - 1, ncols - 1)
     cramers_v = math.sqrt(chi2 / (total * min_dim)) if (total * min_dim) > 0 else None
     low_expected_ratio = lt5 / (nrows * ncols)
-    fisher_p = fisher_exact_2x2(matrix[0][0], matrix[0][1], matrix[1][0], matrix[1][1]) if (nrows == 2 and ncols == 2 and total <= 5000) else None
+    fisher_p = None
+    if nrows == 2 and ncols == 2 and total <= 5000:
+        fisher_p = fisher_exact_2x2(matrix[0][0], matrix[0][1], matrix[1][0], matrix[1][1])
     return {
-        "n": total, "shape": [nrows, ncols], "chi2": safe_float(chi2), "df": df,
-        "p_value": safe_float(p_chi2), "cramers_v": safe_float(cramers_v),
-        "expected_lt5_ratio": safe_float(low_expected_ratio), "fisher_exact_p": safe_float(fisher_p),
+        "n": total,
+        "shape": [nrows, ncols],
+        "chi2": safe_float(chi2),
+        "df": df,
+        "p_value": safe_float(p_chi2),
+        "cramers_v": safe_float(cramers_v),
+        "expected_lt5_ratio": safe_float(low_expected_ratio),
+        "fisher_exact_p": safe_float(fisher_p),
         "recommended_test": "fisher_exact" if (fisher_p is not None and low_expected_ratio > 0.2) else "chi2",
     }

@@ -19,7 +19,6 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", "
 VECTOR_EXTENSIONS = {".svg"}
 RASTER_EMBED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 STYLE_DOC_EXTENSIONS = {".json", ".yaml", ".yml", ".toml", ".md", ".txt", ".csv"}
-TEXT_READ_EXTENSIONS = {".json", ".md", ".txt", ".csv", ".tsv", ".svg", ".yaml", ".yml", ".toml"}
 
 FORBIDDEN_COLORMAPS = ("jet", "rainbow", "hsv", "gist_rainbow", "nipy_spectral", "spectral")
 FORBIDDEN_EFFECTS = ("3d_bevel", "heavy_drop_shadow", "lens_flare", "watermark", "neon_glow")
@@ -397,484 +396,7 @@ def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
 
 
 def rgb_to_hex(r: int, g: int, b: int) -> str:
-    return f"#{max(0, min(255, int(round(r)))):02x}{max(0, min(255, int(round(g)))):02x}{max(0, min(255, int(round(b)))):02x}"
-
-
-def _srgb_ch_to_linear(ch: float) -> float:
-    c = max(0.0, min(1.0, ch))
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def _linear_ch_to_srgb(c: float) -> float:
-    c = max(0.0, min(1.0, c))
-    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
-
-
-def _cbrt(x: float) -> float:
-    return math.copysign(abs(x) ** (1.0 / 3.0), x)
-
-
-def srgb_to_oklab(r: int, g: int, b: int) -> tuple[float, float, float]:
-    """将 sRGB (0..255) 转为 Björn Ottosson Oklab (L, a, b)。"""
-    rl, gl, bl = _srgb_ch_to_linear(r / 255.0), _srgb_ch_to_linear(g / 255.0), _srgb_ch_to_linear(b / 255.0)
-    l_ = _cbrt(0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl)
-    m_ = _cbrt(0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl)
-    s_ = _cbrt(0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl)
-    return (
-        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
-        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
-        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
-    )
-
-
-def oklab_to_srgb(L: float, a: float, b: float) -> tuple[int, int, int]:
-    """将 Oklab (L, a, b) 转回 sRGB (0..255)，越界分量钳制至色域边界。"""
-    l_ = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
-    m_ = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
-    s_ = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
-    rl = 4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_
-    gl = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_
-    bl = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_
-    return (
-        int(round(_linear_ch_to_srgb(rl) * 255.0)),
-        int(round(_linear_ch_to_srgb(gl) * 255.0)),
-        int(round(_linear_ch_to_srgb(bl) * 255.0)),
-    )
-
-
-def hex_to_oklab(hex_color: str) -> tuple[float, float, float]:
-    return srgb_to_oklab(*hex_to_rgb(hex_color))
-
-
-def oklab_to_hex(L: float, a: float, b: float) -> str:
-    return rgb_to_hex(*oklab_to_srgb(L, a, b))
-
-
-def oklab_delta_e(lab1: tuple[float, float, float], lab2: tuple[float, float, float]) -> float:
-    return math.sqrt((lab1[0] - lab2[0]) ** 2 + (lab1[1] - lab2[1]) ** 2 + (lab1[2] - lab2[2]) ** 2)
-
-
-def srgb_to_cielab(r: int, g: int, b: int) -> tuple[float, float, float]:
-    """将 sRGB (0..255) 转为 D65 白点 CIE L*a*b*。"""
-    rl, gl, bl = _srgb_ch_to_linear(r / 255.0), _srgb_ch_to_linear(g / 255.0), _srgb_ch_to_linear(b / 255.0)
-    x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047
-    y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl
-    z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / 1.08883
-    d = 6.0 / 29.0
-    f = lambda t: t ** (1.0 / 3.0) if t > d ** 3 else t / (3.0 * d * d) + 4.0 / 29.0
-    fx, fy, fz = f(x), f(y), f(z)
-    return 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
-
-
-def delta_e_cie2000_lab(lab1: tuple[float, float, float], lab2: tuple[float, float, float]) -> float:
-    """Sharma-Wu-Dalal (2005) 精确 CIEDE2000 色差公式（kL=kC=kH=1）。"""
-    L1, a1, b1 = lab1
-    L2, a2, b2 = lab2
-    c1, c2 = math.hypot(a1, b1), math.hypot(a2, b2)
-    c_bar7 = ((c1 + c2) * 0.5) ** 7
-    g = 0.5 * (1.0 - math.sqrt(c_bar7 / (c_bar7 + 25.0 ** 7)))
-    a1p, a2p = (1.0 + g) * a1, (1.0 + g) * a2
-    c1p, c2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
-
-    def _hp(bp: float, ap: float) -> float:
-        if bp == 0.0 and ap == 0.0:
-            return 0.0
-        ang = math.degrees(math.atan2(bp, ap))
-        return ang + 360.0 if ang < 0.0 else ang
-
-    h1p, h2p = _hp(b1, a1p), _hp(b2, a2p)
-    dLp = L2 - L1
-    dCp = c2p - c1p
-    if c1p * c2p == 0.0:
-        dhp = 0.0
-    elif abs(h2p - h1p) <= 180.0:
-        dhp = h2p - h1p
-    else:
-        dhp = (h2p - h1p - 360.0) if (h2p - h1p) > 180.0 else (h2p - h1p + 360.0)
-    dHp = 2.0 * math.sqrt(c1p * c2p) * math.sin(math.radians(dhp * 0.5))
-
-    Lbp = 0.5 * (L1 + L2)
-    Cbp = 0.5 * (c1p + c2p)
-    if c1p * c2p == 0.0:
-        Hbp = h1p + h2p
-    elif abs(h1p - h2p) <= 180.0:
-        Hbp = 0.5 * (h1p + h2p)
-    else:
-        Hbp = 0.5 * (h1p + h2p + (360.0 if (h1p + h2p) < 360.0 else -360.0))
-
-    t = (
-        1.0
-        - 0.17 * math.cos(math.radians(Hbp - 30.0))
-        + 0.24 * math.cos(math.radians(2.0 * Hbp))
-        + 0.32 * math.cos(math.radians(3.0 * Hbp + 6.0))
-        - 0.20 * math.cos(math.radians(4.0 * Hbp - 63.0))
-    )
-    sl = 1.0 + (0.015 * (Lbp - 50.0) ** 2) / math.sqrt(20.0 + (Lbp - 50.0) ** 2)
-    sc = 1.0 + 0.045 * Cbp
-    sh = 1.0 + 0.015 * Cbp * t
-    dtheta = 30.0 * math.exp(-(((Hbp - 275.0) / 25.0) ** 2))
-    Cbp7 = Cbp ** 7
-    rt = -2.0 * math.sqrt(Cbp7 / (Cbp7 + 25.0 ** 7)) * math.sin(math.radians(2.0 * dtheta))
-    return math.sqrt((dLp / sl) ** 2 + (dCp / sc) ** 2 + (dHp / sh) ** 2 + rt * (dCp / sc) * (dHp / sh))
-
-
-def delta_e_cie2000(hex_a: str, hex_b: str) -> float:
-    return delta_e_cie2000_lab(srgb_to_cielab(*hex_to_rgb(hex_a)), srgb_to_cielab(*hex_to_rgb(hex_b)))
-
-
-_CVD_MATRICES = {
-    # Viénot 1999 线性 RGB 简化模拟矩阵（红绿色盲高频场景）
-    "protanopia": (
-        (0.152286, 1.052583, -0.204868),
-        (0.114503, 0.786281, 0.099216),
-        (-0.003882, -0.048116, 1.051998),
-    ),
-    "deuteranopia": (
-        (0.367322, 0.860646, -0.227968),
-        (0.280085, 0.672501, 0.047413),
-        (-0.011820, 0.042940, 0.968881),
-    ),
-}
-
-
-def simulate_cvd_hex(hex_color: str, mode: str = "deuteranopia") -> str:
-    mat = _CVD_MATRICES.get(mode, _CVD_MATRICES["deuteranopia"])
-    rl, gl, bl = (_srgb_ch_to_linear(c / 255.0) for c in hex_to_rgb(hex_color))
-    nr = mat[0][0] * rl + mat[0][1] * gl + mat[0][2] * bl
-    ng = mat[1][0] * rl + mat[1][1] * gl + mat[1][2] * bl
-    nb = mat[2][0] * rl + mat[2][1] * gl + mat[2][2] * bl
-    return rgb_to_hex(_linear_ch_to_srgb(nr) * 255.0, _linear_ch_to_srgb(ng) * 255.0, _linear_ch_to_srgb(nb) * 255.0)
-
-
-def cvd_min_delta_e(hex_a: str, hex_b: str) -> float:
-    """返回正常视觉与红/绿色盲模拟下两色的最小 CIEDE2000 距离。"""
-    return min(
-        delta_e_cie2000(hex_a, hex_b),
-        delta_e_cie2000(simulate_cvd_hex(hex_a, "deuteranopia"), simulate_cvd_hex(hex_b, "deuteranopia")),
-        delta_e_cie2000(simulate_cvd_hex(hex_a, "protanopia"), simulate_cvd_hex(hex_b, "protanopia")),
-    )
-
-
-def ensure_contrast_hex(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
-    """在 Oklab 空间固定色相与相对色度，二分调整亮度 L 以确保 WCAG 对比度 >= min_ratio。"""
-    fg = normalize_color(fg_hex) or "#0f172a"
-    bg = normalize_color(bg_hex) or "#ffffff"
-    if contrast_ratio(fg, bg) >= min_ratio:
-        return fg
-    L0, a0, b0 = hex_to_oklab(fg)
-    bg_lum = relative_luminance(bg)
-    directions = ((0.0, L0), (L0, 1.0)) if bg_lum >= 0.5 else ((L0, 1.0), (0.0, L0))
-    for lo_init, hi_init in directions:
-        extreme_hex = oklab_to_hex(lo_init if bg_lum >= 0.5 else hi_init, a0 * 0.6, b0 * 0.6)
-        if contrast_ratio(extreme_hex, bg) < min_ratio:
-            continue
-        lo, hi = lo_init, hi_init
-        best = extreme_hex
-        for _ in range(18):
-            mid = 0.5 * (lo + hi)
-            cand = oklab_to_hex(mid, a0 * (0.75 + 0.25 * (mid / max(0.05, L0)) if mid <= L0 else 0.7), b0 * (0.75 + 0.25 * (mid / max(0.05, L0)) if mid <= L0 else 0.7))
-            if contrast_ratio(cand, bg) >= min_ratio:
-                best = cand
-                if bg_lum >= 0.5:
-                    lo = mid  # 尽量贴近原亮度
-                else:
-                    hi = mid
-            else:
-                if bg_lum >= 0.5:
-                    hi = mid
-                else:
-                    lo = mid
-        return best
-    return "#0f172a" if bg_lum >= 0.5 else "#ffffff"
-
-
-def optimize_palette_cvd(roles_hex: dict[str, str], target_min_de: float = 12.0, bg_hex: str = "#ffffff") -> dict[str, str]:
-    """贪心拉大分类角色色间的最小 CVD CIEDE2000（微调 Oklab 亮度与色相角）。"""
-    out = {k: normalize_color(v) or v for k, v in roles_hex.items()}
-    keys = [k for k in ("primary", "secondary", "accent", "highlight", "alert") if k in out]
-    if len(keys) < 2:
-        return out
-
-    def _pair_min(cand_map: dict[str, str]) -> float:
-        return min(cvd_min_delta_e(cand_map[keys[i]], cand_map[keys[j]]) for i in range(len(keys)) for j in range(i + 1, len(keys)))
-
-    def _worst_pair(cand_map: dict[str, str]) -> tuple[str, str, float]:
-        best_val = 999.0
-        best_pair = (keys[0], keys[1])
-        for i in range(len(keys)):
-            for j in range(i + 1, len(keys)):
-                d = cvd_min_delta_e(cand_map[keys[i]], cand_map[keys[j]])
-                if d < best_val:
-                    best_val = d
-                    best_pair = (keys[i], keys[j])
-        return best_pair[0], best_pair[1], best_val
-
-    for _ in range(10):
-        k1, k2, cur_min = _worst_pair(out)
-        if cur_min >= target_min_de:
-            break
-        improved = False
-        best_score = cur_min
-        best_k = k2
-        best_hx = out[k2]
-        # 优先调整非 primary 的颜色，避免破坏参考图第一主色识别
-        for target_k in (k2, k1):
-            if target_k == "primary" and k2 != "primary":
-                continue
-            L, a, b = hex_to_oklab(out[target_k])
-            chroma = math.hypot(a, b)
-            hue = math.atan2(b, a)
-            for dL in (-0.12, -0.06, 0.0, 0.06, 0.12):
-                nL = max(0.30, min(0.76, L + dL))
-                for dh_deg in (-22.0, -10.0, 0.0, 10.0, 22.0):
-                    if dL == 0.0 and dh_deg == 0.0:
-                        continue
-                    nh = hue + math.radians(dh_deg)
-                    cand_hx = oklab_to_hex(nL, chroma * math.cos(nh), chroma * math.sin(nh))
-                    if contrast_ratio(cand_hx, bg_hex) < 2.2:
-                        continue
-                    trial = dict(out)
-                    trial[target_k] = cand_hx
-                    sc = _pair_min(trial)
-                    if sc > best_score + 0.35:
-                        best_score = sc
-                        best_k = target_k
-                        best_hx = cand_hx
-                        improved = True
-        if not improved:
-            break
-        out[best_k] = best_hx
-    return out
-
-
-def hungarian_min_cost(cost: list[list[float]]) -> list[tuple[int, int]]:
-    """纯标准库 Kuhn-Munkres (Hungarian) 全局最小代价二分匹配，支持矩形矩阵 (n <= m)。"""
-    n = len(cost)
-    if n == 0:
-        return []
-    m = len(cost[0])
-    transposed = n > m
-    if transposed:
-        mat = [[cost[i][j] for i in range(n)] for j in range(m)]
-        rows, cols = m, n
-    else:
-        mat = cost
-        rows, cols = n, m
-    u = [0.0] * (rows + 1)
-    v = [0.0] * (cols + 1)
-    p = [0] * (cols + 1)
-    way = [0] * (cols + 1)
-    for i in range(1, rows + 1):
-        p[0] = i
-        j0 = 0
-        minv = [float("inf")] * (cols + 1)
-        used = [False] * (cols + 1)
-        while True:
-            used[j0] = True
-            i0 = p[j0]
-            delta = float("inf")
-            j1 = 0
-            for j in range(1, cols + 1):
-                if not used[j]:
-                    cur = mat[i0 - 1][j - 1] - u[i0] - v[j]
-                    if cur < minv[j]:
-                        minv[j] = cur
-                        way[j] = j0
-                    if minv[j] < delta:
-                        delta = minv[j]
-                        j1 = j
-            for j in range(cols + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
-            j0 = j1
-            if p[j0] == 0:
-                break
-        while True:
-            j1 = way[j0]
-            p[j0] = p[j1]
-            j0 = j1
-            if j0 == 0:
-                break
-    pairs: list[tuple[int, int]] = []
-    for j in range(1, cols + 1):
-        if p[j] > 0:
-            r_idx, c_idx = p[j] - 1, j - 1
-            pairs.append((c_idx, r_idx) if transposed else (r_idx, c_idx))
-    pairs.sort()
-    return pairs
-
-
-def oklab_kmeans_pp(
-    samples: list[tuple[float, float, float]],
-    weights: list[float],
-    k: int,
-    max_iter: int = 25,
-) -> tuple[list[tuple[float, float, float]], list[int], float]:
-    """确定性 Oklab 加权 K-means++（固定首中心=最大权重样本，最远加权距离选余下中心）。"""
-    n = len(samples)
-    if n == 0 or k <= 0:
-        return [], [], 0.0
-    k = min(k, n)
-    # 确定性选首中心：加权最大（打破平局取坐标字典序）
-    first = max(range(n), key=lambda i: (weights[i], samples[i]))
-    centers: list[tuple[float, float, float]] = [samples[first]]
-    chosen = {first}
-    while len(centers) < k:
-        best_i = -1
-        best_score = -1.0
-        for i in range(n):
-            if i in chosen:
-                continue
-            d2 = min((samples[i][0] - c[0]) ** 2 + (samples[i][1] - c[1]) ** 2 + (samples[i][2] - c[2]) ** 2 for c in centers)
-            sc = weights[i] * d2
-            if sc > best_score:
-                best_score = sc
-                best_i = i
-        if best_i < 0:
-            break
-        centers.append(samples[best_i])
-        chosen.add(best_i)
-
-    labels = [0] * n
-    inertia = 0.0
-    for _ in range(max_iter):
-        changed = False
-        inertia = 0.0
-        for i in range(n):
-            si = samples[i]
-            best_c = 0
-            best_d2 = float("inf")
-            for ci, c in enumerate(centers):
-                d2 = (si[0] - c[0]) ** 2 + (si[1] - c[1]) ** 2 + (si[2] - c[2]) ** 2
-                if d2 < best_d2:
-                    best_d2 = d2
-                    best_c = ci
-            if labels[i] != best_c:
-                labels[i] = best_c
-                changed = True
-            inertia += weights[i] * best_d2
-        new_centers: list[tuple[float, float, float]] = []
-        for ci in range(len(centers)):
-            w_sum = 0.0
-            s0 = s1 = s2 = 0.0
-            for i in range(n):
-                if labels[i] == ci:
-                    wi = weights[i]
-                    w_sum += wi
-                    s0 += wi * samples[i][0]
-                    s1 += wi * samples[i][1]
-                    s2 += wi * samples[i][2]
-            new_centers.append((s0 / w_sum, s1 / w_sum, s2 / w_sum) if w_sum > 0 else centers[ci])
-        centers = new_centers
-        if not changed:
-            break
-    return centers, labels, inertia
-
-
-def silhouette_score_weighted(samples: list[tuple[float, float, float]], weights: list[float], labels: list[int], k: int) -> float:
-    """在 Oklab 样本集合上计算加权平均轮廓系数 [-1, 1]。"""
-    n = len(samples)
-    if n <= k or k < 2:
-        return 0.0
-    clusters = {ci: [i for i in range(n) if labels[i] == ci] for ci in range(k)}
-    if sum(1 for idxs in clusters.values() if idxs) < 2:
-        return 0.0
-    total_w = sum(weights) or 1.0
-    sil_sum = 0.0
-    for i in range(n):
-        ci = labels[i]
-        own = clusters[ci]
-        if len(own) <= 1:
-            continue
-        ow_sum = sum(weights[j] for j in own if j != i)
-        a_i = (sum(weights[j] * oklab_delta_e(samples[i], samples[j]) for j in own if j != i) / ow_sum) if ow_sum > 0 else 0.0
-        b_i = float("inf")
-        for cj, idxs in clusters.items():
-            if cj == ci or not idxs:
-                continue
-            cw_sum = sum(weights[j] for j in idxs) or 1.0
-            d_c = sum(weights[j] * oklab_delta_e(samples[i], samples[j]) for j in idxs) / cw_sum
-            if d_c < b_i:
-                b_i = d_c
-        denom = max(a_i, b_i)
-        if denom > 1e-12:
-            sil_sum += weights[i] * ((b_i - a_i) / denom)
-    return sil_sum / total_w
-
-
-def bhattacharyya_distance(dist_p: dict[str, float], dist_q: dict[str, float]) -> float:
-    keys = set(dist_p) | set(dist_q)
-    bc = sum(math.sqrt(max(0.0, dist_p.get(k, 0.0)) * max(0.0, dist_q.get(k, 0.0))) for k in keys)
-    return -math.log(max(1e-9, min(1.0, bc))) if bc > 0 else 4.0
-
-
-def sliced_wasserstein_oklab(dist_p: dict[str, float], dist_q: dict[str, float]) -> float:
-    """纯标准库 Oklab 颜色分布 Sliced Wasserstein 距离（12 个确定性球面方向 1D W1 平均）。"""
-    if not dist_p and not dist_q:
-        return 0.0
-    if not dist_p or not dist_q:
-        return 1.0
-    pts_p = [(hex_to_oklab(hx), float(w)) for hx, w in dist_p.items() if w > 0 and normalize_color(hx)]
-    pts_q = [(hex_to_oklab(hx), float(w)) for hx, w in dist_q.items() if w > 0 and normalize_color(hx)]
-    sp = sum(w for _, w in pts_p) or 1.0
-    sq = sum(w for _, w in pts_q) or 1.0
-    pts_p = [(lab, w / sp) for lab, w in pts_p]
-    pts_q = [(lab, w / sq) for lab, w in pts_q]
-    # 12 个均匀确定性单位向量（Fibonacci sphere）
-    dirs: list[tuple[float, float, float]] = []
-    golden = math.pi * (3.0 - math.sqrt(5.0))
-    for i in range(12):
-        y = 1.0 - (i / 11.0) * 2.0
-        r = math.sqrt(max(0.0, 1.0 - y * y))
-        th = golden * i
-        dirs.append((math.cos(th) * r, y, math.sin(th) * r))
-
-    total_w1 = 0.0
-    for dx, dy, dz in dirs:
-        ap = sorted((lab[0] * dx + lab[1] * dy + lab[2] * dz, w) for lab, w in pts_p)
-        aq = sorted((lab[0] * dx + lab[1] * dy + lab[2] * dz, w) for lab, w in pts_q)
-        ip = iq = 0
-        cp = ap[0][1]
-        cq = aq[0][1]
-        w1 = 0.0
-        prev_c = 0.0
-        while ip < len(ap) and iq < len(aq):
-            nxt_c = min(cp, cq)
-            w1 += abs(ap[ip][0] - aq[iq][0]) * (nxt_c - prev_c)
-            prev_c = nxt_c
-            if cp <= cq:
-                ip += 1
-                cp += ap[ip][1] if ip < len(ap) else 0.0
-            else:
-                iq += 1
-                cq += aq[iq][1] if iq < len(aq) else 0.0
-        total_w1 += w1
-    return total_w1 / len(dirs)
-
-
-def shannon_entropy(counts: dict[Any, float]) -> float:
-    total = sum(v for v in counts.values() if v > 0)
-    if total <= 0:
-        return 0.0
-    return -sum((v / total) * math.log2(v / total) for v in counts.values() if v > 0)
-
-
-def coeff_of_variation(values: list[float]) -> float:
-    if len(values) < 2:
-        return 0.0
-    mean = sum(values) / len(values)
-    if abs(mean) < 1e-9:
-        return 0.0
-    var = sum((x - mean) ** 2 for x in values) / len(values)
-    return math.sqrt(var) / abs(mean)
-
-
-def align_to_grid(val: float, grid_unit: float = 8.0) -> float:
-    gu = max(1.0, float(grid_unit))
-    return round(val / gu) * gu
+    return f"#{max(0, min(255, int(r))):02x}{max(0, min(255, int(g))):02x}{max(0, min(255, int(b))):02x}"
 
 
 def rgb_saturation(r: int, g: int, b: int) -> float:
@@ -885,14 +407,18 @@ def rgb_saturation(r: int, g: int, b: int) -> float:
 
 
 def color_distance(hex_a: str, hex_b: str) -> float:
-    """CIEDE2000 感知色差（替代简单加权 RGB 欧氏距离）。"""
-    return delta_e_cie2000(hex_a, hex_b)
+    """加权 RGB 距离（近似人眼亮度敏感度）。"""
+    r1, g1, b1 = hex_to_rgb(hex_a)
+    r2, g2, b2 = hex_to_rgb(hex_b)
+    rm = (r1 + r2) / 2.0
+    dr, dg, db = r1 - r2, g1 - g2, b1 - b2
+    return math.sqrt((2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db)
 
 
 def nearest_color(target_hex: str, candidates: list[str]) -> str:
     if not candidates:
         return target_hex
-    return min(candidates, key=lambda c: delta_e_cie2000(target_hex, c))
+    return min(candidates, key=lambda c: color_distance(target_hex, c))
 
 
 def relative_luminance(hex_color: str) -> float:
@@ -917,7 +443,7 @@ def is_rainbow_like_name(name: str) -> bool:
 
 
 def build_series_color_remap(source_colors: list[str], palette: dict[str, str]) -> dict[str, str]:
-    """基于 CIEDE2000 + 语义亮度保留 + Hungarian 最优二分匹配构建跨图确定性颜色映射（防多色塌缩）。"""
+    """构建跨系列图确定性颜色映射表，将同一原始颜色在所有图稿中稳定映射到同一锁定角色色。"""
     approved = extract_palette_from_hex_map(palette)
     bg = normalize_color(palette.get("background")) or "#ffffff"
     surface = normalize_color(palette.get("surface")) or "#f8fafc"
@@ -933,7 +459,6 @@ def build_series_color_remap(source_colors: list[str], palette: dict[str, str]) 
     chromatic_pool = [c for c in dict.fromkeys(chromatic_roles) if c]
 
     remap: dict[str, str] = {}
-    unmapped_chromatic: list[str] = []
     for raw in sorted(set(source_colors)):
         norm = normalize_color(raw)
         if not norm:
@@ -941,63 +466,27 @@ def build_series_color_remap(source_colors: list[str], palette: dict[str, str]) 
         if norm in approved:
             remap[norm] = norm
             continue
-        lab_s = hex_to_oklab(norm)
-        chroma = math.hypot(lab_s[1], lab_s[2])
-        if chroma < 0.045:
-            L = lab_s[0]
-            if L >= 0.96:
+        r, g, b = hex_to_rgb(norm)
+        lum = relative_luminance(norm)
+        sat = rgb_saturation(r, g, b)
+
+        if sat < 0.14:
+            if lum >= 0.90:
                 remap[norm] = bg
-            elif L >= 0.87:
+            elif lum >= 0.72:
                 remap[norm] = surface
-            elif L >= 0.71:
+            elif lum >= 0.45:
                 remap[norm] = border
-            elif L >= 0.49:
+            elif lum >= 0.18:
                 remap[norm] = neutral
-            elif L >= 0.28:
+            elif lum >= 0.06:
                 remap[norm] = edge
             else:
                 remap[norm] = text_primary
+        elif chromatic_pool:
+            remap[norm] = nearest_color(norm, chromatic_pool)
         else:
-            unmapped_chromatic.append(norm)
-
-    if not unmapped_chromatic:
-        return remap
-    pool = chromatic_pool or sorted(approved)
-    if not pool:
-        return remap
-
-    pool_labs = [hex_to_oklab(p) for p in pool]
-    src_labs = [hex_to_oklab(s) for s in unmapped_chromatic]
-    k = len(pool)
-
-    # 代价 = CIEDE2000 + 语义亮度层级惩罚（杜绝明暗反转与塌缩）
-    def _pair_cost(s_hx: str, s_lab: tuple[float, float, float], p_hx: str, p_lab: tuple[float, float, float]) -> float:
-        return delta_e_cie2000(s_hx, p_hx) + 38.0 * abs(s_lab[0] - p_lab[0])
-
-    if len(unmapped_chromatic) == 1:
-        s0 = unmapped_chromatic[0]
-        best_j = min(range(k), key=lambda j: _pair_cost(s0, src_labs[0], pool[j], pool_labs[j]))
-        remap[s0] = pool[best_j]
-    elif len(unmapped_chromatic) <= k:
-        cost_mat = [[_pair_cost(unmapped_chromatic[i], src_labs[i], pool[j], pool_labs[j]) for j in range(k)] for i in range(len(unmapped_chromatic))]
-        # 若亮度跨度明显，附加明暗序位倒置惩罚，保持明暗层级
-        s_ranks = sorted(range(len(unmapped_chromatic)), key=lambda i: src_labs[i][0])
-        p_ranks = sorted(range(k), key=lambda j: pool_labs[j][0])
-        s_pos = {idx: pos / max(1, len(s_ranks) - 1) for pos, idx in enumerate(s_ranks)}
-        p_pos = {idx: pos / max(1, k - 1) for pos, idx in enumerate(p_ranks)}
-        for i in range(len(unmapped_chromatic)):
-            for j in range(k):
-                cost_mat[i][j] += 10.0 * abs(s_pos[i] - p_pos[j])
-        for r_i, c_j in hungarian_min_cost(cost_mat):
-            remap[unmapped_chromatic[r_i]] = pool[c_j]
-    else:
-        # 杂色多于可用角色色：先 Oklab K-means++ 聚为 k 簇，簇中心用 Hungarian 1:1 匹配到色板角色（杜绝全塌缩）
-        centers, labels, _ = oklab_kmeans_pp(src_labs, [1.0] * len(src_labs), k)
-        center_hexes = [oklab_to_hex(*c) for c in centers]
-        cost_mat = [[_pair_cost(center_hexes[i], centers[i], pool[j], pool_labs[j]) for j in range(len(pool))] for i in range(len(centers))]
-        cluster_to_role = {r_i: pool[c_j] for r_i, c_j in hungarian_min_cost(cost_mat)}
-        for i, s_hx in enumerate(unmapped_chromatic):
-            remap[s_hx] = cluster_to_role.get(labels[i], pool[0])
+            remap[norm] = nearest_color(norm, sorted(approved))
     return remap
 
 
@@ -1164,43 +653,21 @@ def parse_svg_metrics(path: Path) -> dict[str, Any]:
             height = height or nums[3]
 
     colors: set[str] = set()
-    color_weights: dict[str, float] = {}
     font_families: set[str] = set()
     font_sizes: set[float] = set()
-    font_size_values: list[float] = []
     stroke_widths: set[float] = set()
-    stroke_width_counts: dict[str, int] = {}
     corner_radii: set[float] = set()
     marker_ids: list[str] = []
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     assets_used: dict[str, int] = {}
     embedded_assets: dict[str, dict[str, int]] = {}
-    embedded_asset_areas: list[float] = []
-    occupied_area = 0.0
     texts: list[str] = []
     shape_count = 0
     content_shape_count = 0
-    canvas_area = max(1.0, float((width or 1.0) * (height or 1.0)))
-
-    def _elem_area(tag_name: str, attrs: dict[str, str]) -> float:
-        if tag_name == "rect":
-            ew = _parse_float(attrs.get("width")) or 0.0
-            eh = _parse_float(attrs.get("height")) or 0.0
-            return max(0.0, ew * eh)
-        if tag_name == "circle":
-            er = _parse_float(attrs.get("r")) or 0.0
-            return math.pi * er * er
-        if tag_name == "ellipse":
-            rx_e = _parse_float(attrs.get("rx")) or 0.0
-            ry_e = _parse_float(attrs.get("ry")) or 0.0
-            return math.pi * rx_e * ry_e
-        if tag_name == "image":
-            return max(0.0, (_parse_float(attrs.get("width")) or 0.0) * (_parse_float(attrs.get("height")) or 0.0))
-        return 0.0
 
     def _walk(elem: ET.Element, inherited_asset_id: str, inside_non_content: bool) -> None:
-        nonlocal shape_count, content_shape_count, occupied_area
+        nonlocal shape_count, content_shape_count
         tag = _strip_ns(elem.tag)
         attrib = elem.attrib
         inline = _parse_style_attr(attrib.get("style"))
@@ -1215,9 +682,6 @@ def parse_svg_metrics(path: Path) -> dict[str, Any]:
             shape_count += 1
             if not is_non_content:
                 content_shape_count += 1
-                ea = _elem_area(tag, attrib)
-                if 0.0 < ea < canvas_area * 0.90:
-                    occupied_area += ea
         if tag == "marker" and attrib.get("id"):
             marker_ids.append(attrib["id"])
 
@@ -1226,10 +690,6 @@ def parse_svg_metrics(path: Path) -> dict[str, Any]:
             norm = normalize_color(cval)
             if norm:
                 colors.add(norm)
-                if tag not in ("defs", "marker"):
-                    ea_w = _elem_area(tag, attrib) if attr_name == "fill" else 1.0
-                    w_add = min(max(1.0, math.sqrt(max(1.0, ea_w)) * 0.15), 40.0)
-                    color_weights[norm] = color_weights.get(norm, 0.0) + w_add
 
         ff = inline.get("font-family") or attrib.get("font-family")
         if ff:
@@ -1237,18 +697,11 @@ def parse_svg_metrics(path: Path) -> dict[str, Any]:
 
         fs = _parse_float(inline.get("font-size") or attrib.get("font-size"))
         if fs is not None:
-            rfs = round(fs, 2)
-            font_sizes.add(rfs)
-            if tag == "text" and attrib.get("data-forge-added") != "true":
-                font_size_values.append(rfs)
+            font_sizes.add(round(fs, 2))
 
         sw = _parse_float(inline.get("stroke-width") or attrib.get("stroke-width"))
         if sw is not None and sw > 0:
-            rsw = round(sw, 2)
-            stroke_widths.add(rsw)
-            if tag in SHAPE_TAGS and tag not in ("defs", "marker"):
-                sk = f"{rsw:g}"
-                stroke_width_counts[sk] = stroke_width_counts.get(sk, 0) + 1
+            stroke_widths.add(round(sw, 2))
 
         if tag == "rect":
             rx = _parse_float(attrib.get("rx"))
@@ -1268,19 +721,12 @@ def parse_svg_metrics(path: Path) -> dict[str, Any]:
             if embed_kind == "svg":
                 if _has_svg_primitive(elem):
                     bucket["svg"] += 1
-                    dw = _parse_float(attrib.get("data-render-w"))
-                    dh = _parse_float(attrib.get("data-render-h"))
-                    if dw and dh:
-                        embedded_asset_areas.append(round(dw * dh, 2))
                 else:
                     bucket["empty"] += 1
             elif embed_kind == "raster_data_uri":
                 href = attrib.get("href") or attrib.get("{http://www.w3.org/1999/xlink}href") or ""
                 if href.startswith("data:image/"):
                     bucket["raster_data_uri"] += 1
-                    ra = _elem_area("image", attrib)
-                    if ra > 0:
-                        embedded_asset_areas.append(round(ra, 2))
                 else:
                     bucket["empty"] += 1
             elif embed_kind.startswith("fallback"):
@@ -1346,17 +792,11 @@ def parse_svg_metrics(path: Path) -> dict[str, Any]:
         "assets_used": assets_used,
         "embedded_assets": embedded_assets,
         "colors": sorted(colors),
-        "color_distribution": {k: round(v / (sum(color_weights.values()) or 1.0), 4) for k, v in sorted(color_weights.items())},
         "font_families": sorted(font_families),
         "font_sizes": sorted(font_sizes),
-        "font_size_values": font_size_values,
         "stroke_widths": sorted(stroke_widths),
-        "stroke_width_counts": dict(sorted(stroke_width_counts.items())),
         "corner_radii": sorted(corner_radii),
         "marker_ids": sorted(set(marker_ids)),
-        "whitespace_ratio": round(max(0.0, min(1.0, 1.0 - occupied_area / canvas_area)), 4),
-        "embedded_asset_areas": embedded_asset_areas,
-        "has_structured_ids": len(nodes) > 0 or len(edges) > 0,
         "texts": texts,
     }
 

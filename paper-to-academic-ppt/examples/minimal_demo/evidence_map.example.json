@@ -1,0 +1,42 @@
+{
+  "_notice": "合成示例，非正式测试案例或基准成绩（对应 examples/minimal_paper_example.md）",
+  "case_id": "demo-minimal-001",
+  "rows": [
+    {
+      "slide_number": 1,
+      "role": "cover",
+      "action_title": "Lightweight Graph-Regularized Sensor Calibration",
+      "source_file": "paper.md",
+      "page": 1,
+      "section": "Title",
+      "fig_or_table_id": "",
+      "visual_type": "metadata",
+      "quote_anchor": "Lightweight Graph-Regularized Sensor Calibration",
+      "numbers": ""
+    },
+    {
+      "slide_number": 3,
+      "role": "method",
+      "action_title": "GRC pairs spatial graph regularization with Huber loss",
+      "source_file": "paper.md",
+      "page": 1,
+      "section": "2. Method",
+      "fig_or_table_id": "fig:1",
+      "visual_type": "schematic",
+      "quote_anchor": "Fig. 1: Overview schematic of the GRC calibration pipeline.",
+      "numbers": "0.15"
+    },
+    {
+      "slide_number": 4,
+      "role": "result",
+      "action_title": "GRC cuts 30-day MAE from 8.6 to 4.1 μg/m³ (p < 0.001)",
+      "source_file": "paper.md",
+      "page": 1,
+      "section": "3. Results",
+      "fig_or_table_id": "fig:2",
+      "visual_type": "experimental",
+      "quote_anchor": "Table 1 reports R² = 0.94, MAE 4.1 μg/m³, 2.4 ms per window.",
+      "numbers": "4.1 μg/m³; 8.6 μg/m³; ±0.3 μg/m³; p < 0.001"
+    }
+  ]
+}

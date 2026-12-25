@@ -56,7 +56,6 @@ python3 -B "$SKILL_DIR/scripts/verify_adaptation.py" \
 - `output/deviation_report.{json,md}`：逐页表列出 `layout_inherited`、字号阶梯、页脚/页码、图片畸变百分比及偏差明细；
 - `output/render_report.json`：含 LibreOffice 时为 `rendered_ok` 并附 PDF/PNG，缺失时诚实输出 `unavailable_fallback_svg` 与 `previews/*.svg` 版心覆盖图；
 - `output/verification_report.json`：`overall_status == "pass"` 且返回退出码 `0`。
-- 契约字段形态示意：见 [minimal_demo/result.example.json](minimal_demo/result.example.json)（合成示例，非正式测试案例，示意 `output_contract` 与 `deviation_summary` 字段）。
 
 ## 4. 离线全链路自测
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""全册逐页一致性量化审计（v4：仅留 6 类致命硬伤为 ERROR，其余降级为 WARNING/INFO）。"""
+"""全册逐页一致性量化审计（v3：严格区分致命 ERROR 与非阻断 WARNING，消除假阳性误杀）。"""
 from __future__ import annotations
 
 import argparse
@@ -32,16 +32,6 @@ MIN_BODY_FONT_PT = 10.0
 MIN_FOOTER_FONT_PT = 9.0
 MIN_ICON_SIZE_IN = 0.55
 FIG_CAPTION_PREFIX_RE = re.compile(r"^\s*(?:Figs?\.?|Figures?|Tables?|图|表)\s*\d+\s*[:：.—\-]", re.I)
-AUX_NAME_RE = re.compile(r"(footer|slidenumber|sourceref|caption|footnote|copyright|watermark|badge|label|date|图注|表注|版权|水印|页眉|页脚|页码)", re.I)
-AUX_TEXT_RE = re.compile(r"^\s*(?:\([a-z0-9]\)|\[\d+\]|注[:：]|note[:：]|source[:：]|©|\*|\d+\s*/\s*\d+|\d{4}[-/.]\d{1,2})", re.I)
-BG_PIC_NAME_RE = re.compile(r"(background|wallpaper|watermark|\bbg\b|背景|水印)", re.I)
-
-
-def _has_grad_or_img_bg(root: Any, p_ns: str, a_ns: str) -> bool:
-    if root is None:
-        return False
-    bp = root.find(f"./{{{p_ns}}}cSld/{{{p_ns}}}bg/{{{p_ns}}}bgPr")
-    return bp is not None and (bp.find(f"{{{a_ns}}}gradFill") is not None or bp.find(f"{{{a_ns}}}blipFill") is not None)
 
 
 def _issue(lst: List[Dict[str, Any]], slide: int, code: str, sev: str, msg: str) -> None:
@@ -79,7 +69,7 @@ def _parse_src_rect(pic: Any) -> Optional[Dict[str, int]]:
 
 
 def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """执行全册逐页审计；ERROR 仅留致命硬伤（母版篡改/断继承/拉伸>2%/正文<10pt/损坏/悬空图号），其余降为 WARNING/INFO。"""
+    """执行全册逐页审计；ERROR 仅留致命硬伤（母版篡改/断继承/拉伸>2%/提示词/<10pt/悬空图号），其余降为 WARNING。"""
     p_ns, a_ns, r_ns = NS["p"], NS["a"], NS["r"]
     font_method, installed_tokens = discover_installed_fonts()
     baseline = template_parts_hashes(template_path) if (template_path and template_path.is_file()) else dict((manifest or {}).get("template_part_hashes") or {})
@@ -102,9 +92,6 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
     content_n = 0
 
     with zipfile.ZipFile(pptx_path, "r") as zf:
-        pres_root = read_xml_part(zf, "ppt/presentation.xml")
-        sld_sz = pres_root.find(f"{{{p_ns}}}sldSz") if pres_root is not None else None
-        canvas_area = (int(sld_sz.attrib.get("cx", 12192000)) * int(sld_sz.attrib.get("cy", 6858000))) if sld_sz is not None else (12192000 * 6858000)
         ordered = list_slides_in_order(zf)
         if not ordered:
             _issue(findings, 0, "EMPTY_DECK", "error", "输出 pptx 不包含任何幻灯片")
@@ -126,7 +113,7 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
                 for g in ("major", "minor") for sc in ("latin", "ea", "cs")
             }
             tf.discard("")
-            l_cache[lp] = {"theme_colors": tc, "theme_font_set": tf, "clr_map": cm, "bg_hex": bg, "complex_bg": _has_grad_or_img_bg(lr, p_ns, a_ns) or _has_grad_or_img_bg(mr, p_ns, a_ns)}
+            l_cache[lp] = {"theme_colors": tc, "theme_font_set": tf, "clr_map": cm, "bg_hex": bg}
             return l_cache[lp]
 
         z_names = set(zf.namelist())
@@ -148,41 +135,36 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
             if not inherited:
                 _issue(si, sn, "LAYOUT_NOT_INHERITED", "error", f"第 {sn} 页未真实继承模板 slideLayout（当前: {lp or 'NONE'}）")
 
-            ctx = _ctx(lp) if l_exists else {"theme_colors": {}, "theme_font_set": set(), "clr_map": {}, "bg_hex": "#FFFFFF", "complex_bg": False}
+            ctx = _ctx(lp) if l_exists else {"theme_colors": {}, "theme_font_set": set(), "clr_map": {}, "bg_hex": "#FFFFFF"}
             scm = apply_clr_map_override(s_root, ctx["clr_map"])
             s_bg = extract_bg_hex(s_root, ctx["theme_colors"], scm) or ctx["bg_hex"]
-            complex_bg = ctx.get("complex_bg", False) or _has_grad_or_img_bg(s_root, p_ns, a_ns)
             rel_map = {r["id"]: r for r in s_rels}
             sp_tree = s_root.find(f".//{{{p_ns}}}cSld/{{{p_ns}}}spTree")
 
             title_bb = title_pt = None
             body_pts: List[float] = []
-            has_ftr = has_num = has_body_txt = has_tbl = False
+            has_ftr = has_num = False
             ftr_txt = num_txt = ""
             pics, bp_hits = [], []
-            ms_role = ""
             is_cover = (sn == 1)
             if manifest and (ms := next((x for x in manifest.get("slides", []) if x["slide_num"] == sn), None)):
-                ms_role = str(ms.get("role") or "").lower()
-                is_cover = ms_role == "cover"
+                is_cover = ms.get("role") == "cover"
             if not is_cover:
                 content_n += 1
 
             if sp_tree is not None:
                 for sp in sp_tree.findall(f"{{{p_ns}}}sp"):
                     m = extract_placeholder_meta(sp)
-                    nl, txt, bb, pt = m["name"].lower(), m["text"], m["bbox"], m["ph_type"]
+                    nl, txt, bb = m["name"].lower(), m["text"], m["bbox"]
                     if (bp := is_boilerplate_text(txt)):
                         bp_hits.append(bp)
-                        _issue(si, sn, "BOILERPLATE_LEAK", "warning", f"第 {sn} 页疑似残留模板提示词: \"{bp}\"")
-                    is_t = pt in ("ctrTitle", "title") or nl.startswith("title")
-                    is_f = pt == "ftr" or nl == "footer"
-                    is_n = pt == "sldNum" or nl == "slidenumber"
-                    is_c = "caption" in nl or "图注" in nl or "表注" in nl or (pt not in ("ctrTitle", "title", "body", "obj") and nl != "body" and bool(FIG_CAPTION_PREFIX_RE.match(txt or "")))
-                    is_aux = is_f or is_n or pt == "dt" or is_c or bool(AUX_NAME_RE.search(nl)) or (pt not in ("ctrTitle", "title", "body", "obj") and nl != "body" and len(txt) < 12 and bool(AUX_TEXT_RE.match(txt or "")))
-                    is_b = pt in ("body", "obj") or nl == "body" or (not is_t and not is_aux and bool(txt))
-                    if is_b and txt:
-                        has_body_txt = True
+                        _issue(si, sn, "BOILERPLATE_LEAK", "error", f"第 {sn} 页残留占位符提示词: \"{bp}\"")
+                    is_t = m["ph_type"] in ("ctrTitle", "title") or nl.startswith("title")
+                    is_f = m["ph_type"] == "ftr" or nl == "footer"
+                    is_n = m["ph_type"] == "sldNum" or nl == "slidenumber"
+                    is_c = "caption" in nl or (m["ph_type"] not in ("ctrTitle", "title", "body", "obj") and nl != "body" and bool(FIG_CAPTION_PREFIX_RE.match(txt or "")))
+                    is_aux = is_f or is_n or m["ph_type"] == "dt" or is_c or ("sourceref" in nl)
+                    is_b = m["ph_type"] in ("body", "obj") or nl == "body" or (not is_t and not is_aux and bool(txt))
                     if is_t and bb:
                         title_bb = bb
                         if not is_cover:
@@ -193,10 +175,7 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
                         has_num, num_txt = True, txt
                     if txt:
                         for fid in extract_figure_ids(txt):
-                            if is_c:
-                                decl_figs[fid].append(sn)
-                            elif is_b or is_t:
-                                ref_figs[fid].append(sn)
+                            (decl_figs if is_c else (ref_figs if (is_b or is_t) else defaultdict(list)))[fid].append(sn)
 
                     tx = sp.find(f"{{{p_ns}}}txBody")
                     p_txts, max_pt = [], None
@@ -219,8 +198,8 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
                                 elif is_b:
                                     body_pts.append(fpt)
                                 if (is_b or is_t) and fpt < MIN_BODY_FONT_PT:
-                                    _issue(si, sn, "FONT_TOO_SMALL", "error", f"第 {sn} 页 {m['name'] or pt} 字号过小 ({fpt:.1f}pt < 10pt)")
-                                elif is_aux and fpt < MIN_FOOTER_FONT_PT:
+                                    _issue(si, sn, "FONT_TOO_SMALL", "error", f"第 {sn} 页 {m['name'] or m['ph_type']} 字号过小 ({fpt:.1f}pt < 10pt)")
+                                elif (is_f or is_n or is_c or "sourceref" in nl) and fpt < MIN_FOOTER_FONT_PT:
                                     _issue(si, sn, "CAPTION_FONT_TOO_SMALL", "warning", f"第 {sn} 页辅助文字偏小 ({fpt:.1f}pt < 9pt)")
                                 if rpr is not None:
                                     ln, en = rpr.find(f"{{{a_ns}}}latin"), rpr.find(f"{{{a_ns}}}ea")
@@ -237,15 +216,12 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
                                         if ef and not _is_theme_font(ef, ctx["theme_font_set"]):
                                             _issue(si, sn, "OFF_THEME_EA_FONT", "warning", f"第 {sn} 页东亚字体 {ef} 与主题不一致")
                                     if (sf := rpr.find(f"{{{a_ns}}}solidFill")) is not None:
-                                        cnode = _extract_color_node(sf)
-                                        has_alpha = cnode is not None and cnode.find(f"{{{a_ns}}}alpha") is not None
-                                        fg = resolve_color_elem(cnode, ctx["theme_colors"], scm)
+                                        fg = resolve_color_elem(_extract_color_node(sf), ctx["theme_colors"], scm)
                                         if fg and s_bg:
                                             ratio = wcag_contrast(fg, s_bg)
                                             ok, req, _ = wcag_pass(ratio, fpt, bold)
                                             if not ok:
-                                                hint = "（含渐变/底图/透明，建议目视复核）" if (complex_bg or has_alpha) else ""
-                                                _issue(si, sn, "LOW_CONTRAST", "warning", f"第 {sn} 页对比度不足 ({fg} vs {s_bg} = {ratio:.2f}:1 < {req:.1f}:1){hint}")
+                                                _issue(si, sn, "LOW_CONTRAST", "warning", f"第 {sn} 页对比度不足 ({fg} vs {s_bg} = {ratio:.2f}:1 < {req:.1f}:1)")
                     if bb and p_txts and max_pt and (is_b or is_t):
                         req_h, _ = estimate_text_box_height_pt(p_txts, max(18.0, (bb["cx"] - 182880) / 12700.0), max_pt, 1.22 if is_b else 1.15, 4.0 if is_b else 0.0, bold=is_t)
                         h_pt = max(10.0, (bb["cy"] - 91440) / 12700.0)
@@ -265,19 +241,15 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
                     if not dims:
                         continue
                     dist = compute_distortion_pct(dims[0], dims[1], bb["cx"], bb["cy"], _parse_src_rect(pic))
-                    c_nv = pic.find(f"./{{{p_ns}}}nvPicPr/{{{p_ns}}}cNvPr")
-                    pname = (c_nv.attrib.get("name", "") if c_nv is not None else "")
-                    is_bg_pic = (bb["cx"] * bb["cy"] >= 0.70 * canvas_area) and bool(BG_PIC_NAME_RE.search(pname))
                     pics.append({"part": rel["resolved"], "distortion_pct": dist})
-                    if dist > DISTORTION_ERROR_PCT and not is_bg_pic:
+                    if dist > DISTORTION_ERROR_PCT:
                         _issue(si, sn, "IMAGE_STRETCHED", "error", f"第 {sn} 页图片 {Path(rel['resolved']).name} 拉伸畸变 {dist:.2f}% (> 2.0%)")
                     elif dist > DISTORTION_WARN_PCT:
-                        _issue(si, sn, "IMAGE_ASPECT_DRIFT", "warning", f"第 {sn} 页图片比例偏差 {dist:.2f}%" + ("（背景图豁免阻断）" if is_bg_pic else ""))
+                        _issue(si, sn, "IMAGE_ASPECT_DRIFT", "warning", f"第 {sn} 页图片比例偏差 {dist:.2f}%")
 
                 for gf in sp_tree.findall(f"{{{p_ns}}}graphicFrame"):
                     if (tbl := gf.find(f".//{{{a_ns}}}tbl")) is None:
                         continue
-                    has_tbl = True
                     for r_el in tbl.findall(f".//{{{a_ns}}}r"):
                         t_el = r_el.find(f"{{{a_ns}}}t")
                         rtxt = (t_el.text or "").strip() if t_el is not None else ""
@@ -285,7 +257,7 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
                             continue
                         if (bp := is_boilerplate_text(rtxt)):
                             bp_hits.append(bp)
-                            _issue(si, sn, "BOILERPLATE_LEAK", "warning", f"第 {sn} 页表格疑似残留提示词: \"{bp}\"")
+                            _issue(si, sn, "BOILERPLATE_LEAK", "error", f"第 {sn} 页表格残留提示词: \"{bp}\"")
                         for fid in extract_figure_ids(rtxt):
                             ref_figs[fid].append(sn)
                         rpr = r_el.find(f"{{{a_ns}}}rPr")
@@ -297,16 +269,14 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
             if title_pt is not None and body_pts and title_pt <= max(body_pts):
                 _issue(si, sn, "HIERARCHY_BROKEN", "warning", f"第 {sn} 页字号阶梯倒挂: {title_pt:.1f}pt <= {max(body_pts):.1f}pt")
             if not is_cover:
-                is_trans = ms_role in ("section", "blank") or (not has_body_txt and not has_tbl and len(pics) <= 1)
-                fm_sev = "info" if is_trans else "warning"
                 if has_ftr:
                     footers_seen.append((sn, ftr_txt))
                 else:
-                    _issue(si, sn, "MISSING_FOOTER", fm_sev, f"第 {sn} 页缺失统一页脚" + ("（过渡/纯图页）" if is_trans else ""))
+                    _issue(si, sn, "MISSING_FOOTER", "warning", f"第 {sn} 页缺失统一页脚")
                 if has_num:
                     pnums_seen.append((sn, num_txt))
                 else:
-                    _issue(si, sn, "MISSING_PAGE_NUMBER", fm_sev, f"第 {sn} 页缺失页码" + ("（过渡/纯图页）" if is_trans else ""))
+                    _issue(si, sn, "MISSING_PAGE_NUMBER", "warning", f"第 {sn} 页缺失页码")
 
             findings.extend(si)
             slide_reports.append({
@@ -355,7 +325,7 @@ def audit_deck(pptx_path: Path, template_path: Optional[Path] = None, manifest: 
     }
 
 
-def render_deviation_markdown(report: Dict[str, Any]) -> str:
+def render_deviation_markdown(report: Dict[str, Any], manifest: Optional[Dict[str, Any]] = None) -> str:
     """生成可读的 deviation_report.md 逐页偏差报告。"""
     s = report["summary"]
     lines = [
@@ -380,6 +350,19 @@ def render_deviation_markdown(report: Dict[str, Any]) -> str:
     else:
         for f in report["findings"]:
             lines.append(f"- **[{f['severity'].upper()}] `{f['code']}`**（{'全册' if f['slide'] == 0 else f'第 {f['slide']} 页'}）：{f['message']}")
+    ad_devs = (manifest or {}).get("adaptation_deviations") or []
+    if ad_devs:
+        lines.extend(["", "## 适配过程偏差记录", ""])
+        for d in ad_devs:
+            if isinstance(d, dict):
+                sev = str(d.get("severity", "warn")).upper()
+                code = str(d.get("category") or d.get("code") or d.get("type") or "DEVIATION")
+                sl = d.get("slide") or d.get("slide_num")
+                sl_lbl = "全册" if not sl else f"第 {sl} 页"
+                msg = str(d.get("message") or d.get("detail") or d)
+                lines.append(f"- **[{sev}] `{code}`**（{sl_lbl}）：{msg}")
+            else:
+                lines.append(f"- {d}")
     return "\n".join(lines) + "\n"
 
 
@@ -395,7 +378,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     write_json(out / "deviation_report.json", report)
-    (out / "deviation_report.md").write_text(render_deviation_markdown(report), encoding="utf-8")
+    (out / "deviation_report.md").write_text(render_deviation_markdown(report, manifest=manifest), encoding="utf-8")
     print(f"[audit_consistency] {report['summary']['status']}: slides={report['slide_count']}, errors={report['summary']['errors']}, warnings={report['summary']['warnings']}")
     return 0 if report["summary"]["status"] == "pass" else 1
 

@@ -1,8 +1,0 @@
-sample_id,group,dose,response
-D01,ctrl,0,10.2
-D02,ctrl,2,12.4
-D03,ctrl,4,NA
-D04,treat,0,18.1
-D05,treat,2,ND
-D06,treat,4,24.6
-D06,treat,4,24.6

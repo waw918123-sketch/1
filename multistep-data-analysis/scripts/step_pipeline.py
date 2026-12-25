@@ -34,14 +34,16 @@ import step_ingest
 import svg_charts
 
 FORBIDDEN_SQL_RE = re.compile(
-    r"\b(insert|update|delete|drop|alter|create|replace|truncate|attach|detach|vacuum|reindex|load_extension|pragma\s+\w+\s*[=(])\b",
+    r"\b(insert|update|delete|drop|alter|create|replace|truncate|attach|detach|vacuum|reindex|pragma\s+\w+\s*=)\b",
     re.IGNORECASE,
 )
 DEFAULT_SENTINELS = {
     "", "na", "n/a", "null", "none", "nan", "nd", "n.d.", "nr",
     "not detected", "未检出", "缺失", "-", "--", "?",
-    "<lod", "<loq", "bdl", "blq", "-999", "-9999", "99999",
+    "<lod", "<loq", "bdl", "blq", "-999", "-999.0", "-9999", "-9999.0", "99999", "99999.0",
 }
+_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_MISSING_GROUP_TOKENS = {"", "na", "n/a", "null", "none", "nan"}
 
 
 def sha256_file(path: Path) -> str:
@@ -151,13 +153,14 @@ def parse_clean_float(raw: str, sentinel_set: set[str], keep_zero: bool = True) 
             return None, f"below_detection:{s}"
         if low in {"nd", "n.d.", "not detected", "未检出"}:
             return None, f"not_detected:{s}"
-        if s in {"-999", "-9999", "99999"}:
+        if s in {"-999", "-999.0", "-9999", "-9999.0", "99999", "99999.0"}:
             return None, f"sentinel_numeric:{s}"
         return None, "missing"
     if s.startswith(("<", ">", "≤", "≥")) and any(c.isdigit() for c in s):
         return None, f"censored:{s}"
     try:
-        val = step_ingest.parse_number_token(s)
+        cand = s.replace(",", "") if _THOUSANDS_RE.match(s) else s
+        val = float(cand)
         if not math.isfinite(val):
             return None, "non_finite"
         if val == 0.0:
@@ -384,10 +387,7 @@ def step_sql_audit(spec: dict[str, Any], out_dir: Path) -> dict[str, Any]:
                 cur = conn.execute(sql)
                 cols = [d[0] for d in (cur.description or [])]
                 fetched = cur.fetchmany(500)
-                rows = [
-                    [None if v is None else (f"<BLOB:{len(v)}B>" if isinstance(v, (bytes, bytearray)) else v) for v in r]
-                    for r in fetched
-                ]
+                rows = [[None if v is None else (f"<BLOB:{len(v)}B>" if isinstance(v, (bytes, bytearray)) else v) for v in r] for r in fetched]
                 digest = hashlib.sha256(json.dumps({"columns": cols, "rows": rows}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
                 audit["query_results"].append({
                     "name": qname,
@@ -477,7 +477,7 @@ def step_analyze(
         g_indices: dict[str, list[int]] = {}
         for idx, rec in enumerate(norm_rows):
             gv = rec[group_col].strip()
-            if gv == "":
+            if gv.lower() in _MISSING_GROUP_TOKENS:
                 continue
             g_indices.setdefault(gv, []).append(idx)
         g_names = sorted(g_indices.keys())
@@ -613,7 +613,11 @@ def step_visualize(
         return res
 
     def safe_slug(s: str) -> str:
-        return re.sub(r"[^A-Za-z0-9_-]+", "_", s).strip("_") or "col"
+        base = re.sub(r"[^A-Za-z0-9_-]+", "_", s).strip("_")
+        if not base or any(ord(ch) > 127 for ch in s):
+            h = hashlib.sha1(s.encode("utf-8")).hexdigest()[:6]
+            return f"{base or 'col'}_{h}"
+        return base
 
     num_cols = list(parsed_numeric.keys())
     max_hist = int(viz_cfg.get("max_histograms", 4))
@@ -630,8 +634,9 @@ def step_visualize(
         max_box = int(viz_cfg.get("max_boxplots", 4))
         g_indices: dict[str, list[int]] = {}
         for i, rec in enumerate(norm_rows):
-            if rec[group_col].strip():
-                g_indices.setdefault(rec[group_col].strip(), []).append(i)
+            gv = rec[group_col].strip()
+            if gv.lower() not in _MISSING_GROUP_TOKENS:
+                g_indices.setdefault(gv, []).append(i)
         g_names = sorted(g_indices.keys())
         if 2 <= len(g_names) <= 12:
             for col in [c for c in num_cols if c != group_col][:max_box]:
@@ -850,7 +855,7 @@ def step_report(
 
 def run_pipeline(spec_path: Path, out_dir_override: Path | None = None, input_override: Path | None = None) -> dict[str, Any]:
     t_all = time.perf_counter()
-    spec = json.loads(step_ingest.decode_bytes(spec_path.read_bytes())["text"])
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
     if input_override is not None:
         spec.setdefault("input", {})["path"] = str(input_override)
     out_dir = out_dir_override if out_dir_override is not None else Path((spec.get("output") or {}).get("dir") or "./out")

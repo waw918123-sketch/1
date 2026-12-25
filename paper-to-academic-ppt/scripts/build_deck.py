@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import posixpath
 import re
 import sys
@@ -31,9 +32,12 @@ from ppt_common import (
     detect_cjk_and_latin_fonts,
     detect_tools,
     estimate_text_wrap_lines,
+    extract_case_constraints,
     get_image_size,
     init_result_json,
     read_json_safe,
+    read_text_safe,
+    snapshot_input_hashes,
     utc_now_iso,
     write_json,
 )

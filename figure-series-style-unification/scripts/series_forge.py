@@ -25,6 +25,7 @@ from series_common import (  # noqa: E402
     detect_renderers,
     infer_contract_paths,
     init_result_contract,
+    inspect_png_header,
     parse_svg_metrics,
     read_json,
     utc_now_iso,
@@ -138,7 +139,44 @@ def _build_and_save_visual_audits(
                 }
             )
 
-    # 若未产生 SVG/PNG 预览，但输入目录存在已有位图（含 source_file 位图），纳入审计与联系表
+    # 若未产生 SVG/PNG 预览，优先扫描输出目录已生成的位图（避免 --audit-only 用 /input 旧图覆盖新生图结果）
+    if not audit_png_paths:
+        out_rasters: list[Path] = []
+        seen_rp: set[Path] = set()
+        for fig in expected_figs:
+            fid = fig["figure_id"]
+            for cand_name in (str(fig.get("output_filename") or f"{fid}.png"), f"{fid}.png"):
+                cn = cand_name.replace("\\", "/").lstrip("./")
+                cand_paths = [out_dir / cn] if "/" in cn else [figures_dir / cn, out_dir / cn]
+                for cp in cand_paths:
+                    if cp.is_file() and cp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                        rp = cp.resolve()
+                        if rp not in seen_rp:
+                            seen_rp.add(rp)
+                            out_rasters.append(cp)
+                        break
+        if figures_dir.is_dir():
+            skip_names = {Path(cpaths["palette_swatch"]).name, Path(cpaths["contact_sheet"]).name}
+            same_as_out = figures_dir.resolve() == out_dir.resolve()
+            for fp in sorted(figures_dir.iterdir()):
+                if same_as_out and fp.name in skip_names:
+                    continue
+                if fp.is_file() and fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and fp.resolve() not in seen_rp:
+                    seen_rp.add(fp.resolve())
+                    out_rasters.append(fp)
+        for rp in out_rasters:
+            audit_png_paths.append(rp)
+            if not any(c.get("figure_id") == rp.stem for c in fig_cards):
+                rw, rh, rori = 0, 0, "unknown"
+                if rp.suffix.lower() == ".png":
+                    try:
+                        hdr = inspect_png_header(rp)
+                        rw, rh, rori = int(hdr.get("width") or 0), int(hdr.get("height") or 0), str(hdr.get("orientation") or "unknown")
+                    except Exception:
+                        pass
+                fig_cards.append({"figure_id": rp.stem, "orientation": rori, "width": rw, "height": rh, "node_count": 0, "edge_count": 0, "embedded_asset_count": 0, "rewrite_mode": "generated_raster", "png_backend": "generated_raster", "colors": [], "png_path": str(rp)})
+
+    # 仅当输出目录完全无图时，才回退读取输入目录已有位图
     input_rasters: list[str] = list(inventory.get("existing_rasters") or [])
     for fig in expected_figs:
         sf = str(fig.get("source_file") or "").strip()
@@ -153,21 +191,14 @@ def _build_and_save_visual_audits(
             for rrel in input_rasters:
                 rp = input_dir / rrel
                 if rp.is_file():
-                    fig_cards.append(
-                        {
-                            "figure_id": rp.stem,
-                            "orientation": "unknown",
-                            "width": 0,
-                            "height": 0,
-                            "node_count": 0,
-                            "edge_count": 0,
-                            "embedded_asset_count": 0,
-                            "rewrite_mode": "input_raster_only",
-                            "png_backend": "input_raster",
-                            "colors": [],
-                            "png_path": str(rp),
-                        }
-                    )
+                    rw, rh, rori = 0, 0, "unknown"
+                    if rp.suffix.lower() == ".png":
+                        try:
+                            hdr = inspect_png_header(rp)
+                            rw, rh, rori = int(hdr.get("width") or 0), int(hdr.get("height") or 0), str(hdr.get("orientation") or "unknown")
+                        except Exception:
+                            pass
+                    fig_cards.append({"figure_id": rp.stem, "orientation": rori, "width": rw, "height": rh, "node_count": 0, "edge_count": 0, "embedded_asset_count": 0, "rewrite_mode": "input_raster_only", "png_backend": "input_raster", "colors": [], "png_path": str(rp)})
 
     raster_audit: dict[str, Any] | None = None
     raster_audit_path: Path | None = None

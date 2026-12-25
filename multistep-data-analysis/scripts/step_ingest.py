@@ -24,7 +24,12 @@ MISSING_TOKENS = {
     "not detected", "未检出", "缺失", "-", "--", "?",
 }
 CENSORED_TOKENS = {"<lod", "<loq", "bdl", "blq", "below detection"}
-SENTINEL_NUM_STRS = {"-999", "-9999", "99999", "-999.0", "-9999.0"}
+SENTINEL_NUM_STRS = {"-999", "-9999", "99999", "-999.0", "-9999.0", "99999.0"}
+_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_CONTRACT_META_KEYS = {
+    "description", "notes", "note", "format", "required_files", "comment",
+    "example", "examples", "type", "title", "additionalProperties",
+}
 ENCODINGS_TO_TRY = ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1")
 TABULAR_EXTS = {".csv", ".tsv", ".txt"}
 SQLITE_EXTS = {".db", ".sqlite", ".sqlite3"}
@@ -40,66 +45,33 @@ def sha256_file(path: Path) -> str:
 
 
 def open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
-    """以严格只读 URI 打开 SQLite 数据库，开启 query_only 与只读 authorizer 保护。"""
+    """以严格只读 URI 打开 SQLite 数据库，并开启 query_only 保护。"""
     resolved = db_path.resolve().as_posix()
     encoded = urllib.parse.quote(resolved, safe="/:")
     uri = f"file:{encoded}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
-    blocked_actions = {
-        sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
-        sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_CREATE_VIEW,
-        sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_CREATE_VTABLE,
-        sqlite3.SQLITE_CREATE_TEMP_TABLE, sqlite3.SQLITE_CREATE_TEMP_INDEX,
-        sqlite3.SQLITE_CREATE_TEMP_VIEW, sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
-        sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_DROP_VIEW,
-        sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_DROP_VTABLE,
-        sqlite3.SQLITE_DROP_TEMP_TABLE, sqlite3.SQLITE_DROP_TEMP_INDEX,
-        sqlite3.SQLITE_DROP_TEMP_VIEW, sqlite3.SQLITE_DROP_TEMP_TRIGGER,
-        sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH,
-        sqlite3.SQLITE_REINDEX, sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
-    }
-
-    readonly_pragmas = {
-        "table_info", "table_xinfo", "foreign_key_list",
-        "index_list", "index_info", "database_list", "query_only",
-    }
-
-    def _readonly_authorizer(action: int, arg1: str | None, arg2: str | None, _db: str | None, _src: str | None) -> int:
-        if action in blocked_actions:
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_PRAGMA and arg2 is not None and (arg1 or "").lower() not in readonly_pragmas:
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() == "load_extension":
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    conn.set_authorizer(_readonly_authorizer)
     return conn
 
 
 def decode_bytes(raw: bytes) -> dict[str, Any]:
     bom = None
-    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        bom = "utf-32"
-    elif raw.startswith(b"\xef\xbb\xbf"):
+    if raw.startswith(b"\xef\xbb\xbf"):
         bom = "utf-8-sig"
     elif raw.startswith(b"\xff\xfe"):
         bom = "utf-16-le"
     elif raw.startswith(b"\xfe\xff"):
         bom = "utf-16-be"
 
-    # 带 UTF-16 BOM 时用 "utf-16" 自动剥离 BOM，避免首列名残留 \ufeff
-    bom_codec = "utf-16" if bom in ("utf-16-le", "utf-16-be") else bom
-    candidates = ([bom_codec] if bom_codec else []) + list(ENCODINGS_TO_TRY)
+    candidates = ([bom] if bom else []) + list(ENCODINGS_TO_TRY)
     seen: set[str] = set()
     for enc in candidates:
         if enc in seen:
             continue
         seen.add(enc)
         try:
-            text = raw.decode(enc).lstrip("\ufeff")
+            text = raw.decode("utf-16" if enc in ("utf-16-le", "utf-16-be") else enc).lstrip("\ufeff")
             return {
                 "encoding": enc,
                 "bom_detected": bom,
@@ -113,7 +85,7 @@ def decode_bytes(raw: bytes) -> dict[str, Any]:
         "encoding": "utf-8-replace-fallback",
         "bom_detected": bom,
         "strict_ok": False,
-        "text": raw.decode("utf-8", errors="replace").lstrip("\ufeff"),
+        "text": raw.decode("utf-8", errors="replace"),
         "warning": "strict_decode_failed_fallback_used",
     }
 
@@ -133,14 +105,6 @@ def sniff_delimiter(text: str, ext: str) -> str:
     return ","
 
 
-_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
-
-
-def parse_number_token(s: str) -> float:
-    cand = s.replace(",", "") if _THOUSANDS_RE.match(s) else s
-    return float(cand)
-
-
 def classify_value_token(raw: str) -> str:
     s = raw.strip()
     low = s.lower()
@@ -151,7 +115,8 @@ def classify_value_token(raw: str) -> str:
     if s in SENTINEL_NUM_STRS:
         return "sentinel_numeric"
     try:
-        val = parse_number_token(s)
+        cand = s.replace(",", "") if _THOUSANDS_RE.match(s) else s
+        val = float(cand)
         if val == 0.0:
             return "true_zero"
         if val != val or val in (float("inf"), float("-inf")):
@@ -319,28 +284,16 @@ def inspect_sqlite(path: Path, sample_limit: int = 2000) -> dict[str, Any]:
     return info
 
 
-_CONTRACT_META_KEYS = {
-    "$schema", "$id", "$comment", "additionalproperties", "schema_version",
-    "version", "format", "description", "title", "type", "note", "notes",
-    "comment", "comments", "example", "examples", "instructions", "required_files",
-}
-
-
 def extract_contract_keys(oc: Any) -> list[str]:
     if isinstance(oc, list):
         return [str(x) for x in oc if isinstance(x, (str, int, float))]
     if isinstance(oc, dict):
-        for list_key in ("required", "required_fields", "required_keys"):
-            if isinstance(oc.get(list_key), list):
-                return [str(x) for x in oc[list_key] if isinstance(x, (str, int, float))]
-        if isinstance(oc.get("properties"), dict):
+        for rk in ("required", "required_fields", "required_keys"):
+            if rk in oc and isinstance(oc[rk], list):
+                return [str(x) for x in oc[rk] if isinstance(x, (str, int, float))]
+        if "properties" in oc and isinstance(oc["properties"], dict):
             return [str(k) for k in oc["properties"].keys()]
-        if isinstance(oc.get("fields"), dict):
-            return [str(k) for k in oc["fields"].keys()]
-        if isinstance(oc.get("fields"), list):
-            return [str(x) for x in oc["fields"] if isinstance(x, (str, int, float))]
-        # 裸映射 dict：过滤文档/Schema 元说明键，避免误报缺键
-        return [str(k) for k in oc.keys() if str(k).lower() not in _CONTRACT_META_KEYS]
+        return [str(k) for k in oc.keys() if str(k) not in _CONTRACT_META_KEYS]
     return []
 
 
@@ -364,7 +317,7 @@ def inspect_directory(input_dir: Path) -> dict[str, Any]:
                 case_meta = {
                     "case_json_path": str(p),
                     "case_json_sha256": sha256_file(p),
-                    "case_id": data.get("case_id") if data.get("case_id") is not None else data.get("id"),
+                    "case_id": data.get("case_id"),
                     "output_contract_keys": extract_contract_keys(data.get("output_contract")),
                     "top_keys": sorted(data.keys()),
                 }

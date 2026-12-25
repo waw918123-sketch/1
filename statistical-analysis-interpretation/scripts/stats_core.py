@@ -789,11 +789,9 @@ def dagostino_pearson_test(values: Sequence[float]) -> Dict[str, Any]:
             * math.sqrt((6.0 * (n + 3) * (n + 5)) / (n * (n - 2) * (n - 3)))
         )
         a_k = 6.0 + (8.0 / sqrt_b1_k) * (2.0 / sqrt_b1_k + math.sqrt(1.0 + 4.0 / (sqrt_b1_k ** 2)))
-        term = (1.0 - 2.0 / (9.0 * a_k)) / (1.0 + x_k * math.sqrt(2.0 / (a_k - 4.0)))
-        if term > 0.0:
-            z2 = ((1.0 - 2.0 / (9.0 * a_k)) - term ** (1.0 / 3.0)) / math.sqrt(2.0 / (9.0 * a_k))
-        else:
-            z2 = 0.0
+        term = (1.0 - 2.0 / a_k) / (1.0 + x_k * math.sqrt(2.0 / (a_k - 4.0)))
+        cbrt_term = math.copysign(abs(term) ** (1.0 / 3.0), term)
+        z2 = ((1.0 - 2.0 / (9.0 * a_k)) - cbrt_term) / math.sqrt(2.0 / (9.0 * a_k))
         k2 = z1 * z1 + z2 * z2
         return {
             "test": "D'Agostino-Pearson K2",
@@ -1148,8 +1146,6 @@ def _mwu_exact_two_sided_p(n1: int, n2: int, u_obs: float) -> Optional[float]:
     if abs(u_obs - u_int) > 1e-9:
         return None
     max_u = n1 * n2
-    if math.comb(n1 + n2, n1) > 200000:
-        return None
     # dp[k][s] = 从前 i 个位置选出 k 个属于组 1，且 U1 恰好为 s 的方案数
     dp = [[0] * (max_u + 1) for _ in range(n1 + 1)]
     dp[0][0] = 1

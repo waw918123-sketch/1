@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import platform
@@ -624,6 +625,8 @@ def execute_plan(plan: Dict[str, Any], out_dir: Path, plan_path: Path, case_json
                 # 为前 3 个核心指标输出直方图 + Q-Q 图避免超大报告膨胀
                 if ci_idx < 3 and len(valid_vals) >= 4:
                     safe_c = re.sub(r"[^A-Za-z0-9_\-]", "_", col)[:24]
+                    if any(ord(ch) > 127 for ch in col) or not safe_c.strip("_"):
+                        safe_c = f"{safe_c.strip('_') or 'col'}_{hashlib.sha1(col.encode('utf-8')).hexdigest()[:8]}"
                     hf = rc_mod.render_histogram(charts_dir / f"{tid}_{safe_c}_hist", out_dir, valid_vals, f"Distribution: {col}", f"{col} ({unit})")
                     _add_chart(tid, f"分布直方图（{col}）", "直观检查偏态、多峰与均值/中位数分离。", hf)
                     qf = rc_mod.render_qq(charts_dir / f"{tid}_{safe_c}_qq", out_dir, valid_vals, f"Normal Q-Q: {col}", sw)
@@ -918,6 +921,8 @@ def _auto_build_plan(in_dir: Path, insp: Dict[str, Any], case_data: Dict[str, An
         main_grp = cat_cols[0]
         for out_c in num_cols[:4]:
             safe_id = re.sub(r"[^A-Za-z0-9_]", "_", out_c)[:20]
+            if any(ord(ch) > 127 for ch in out_c) or not safe_id.strip("_"):
+                safe_id = f"{safe_id.strip('_') or 'col'}_{hashlib.sha1(out_c.encode('utf-8')).hexdigest()[:8]}"
             analyses.append({"id": f"cmp_{safe_id}", "type": "group_comparison", "outcome": out_c, "group": main_grp})
 
     # 相关矩阵 + 主相关散点回归 + 多元 OLS（含 VIF）
@@ -1031,7 +1036,7 @@ def main() -> int:
     if not args.plan:
         parser.error("推荐传入 --plan <path>；或显式使用 --auto")
     plan_path = Path(args.plan)
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
     cj = Path(args.case_json) if args.case_json else None
     results_doc = execute_plan(plan, out_dir, plan_path, case_json_path=cj)
     if cj and cj.exists():

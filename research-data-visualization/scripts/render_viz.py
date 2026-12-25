@@ -69,82 +69,38 @@ def _compute_panel_data(
         "warnings": [],
     }
 
-    if ct in ("scatter", "scatter_regression"):
+    if ct == "scatter_regression":
         xc, yc, hc = panel["x"], panel["y"], panel.get("hue")
-        reg_mode = str(panel.get("regression_mode", "pooled")).lower()
         points = []
         xs, ys = [], []
         groups: Dict[str, List[Tuple[float, float]]] = {}
-        tz_x = tz_y = 0
-        mb = {"empty_or_na": 0, "not_detected": 0, "below_detection": 0, "sentinel_numeric": 0, "non_numeric_text": 0}
         for r in rows:
             xk, xv = vc.classify_value(r.get(xc), missing_tokens)
             yk, yv = vc.classify_value(r.get(yc), missing_tokens)
             if xk == "sentinel_numeric" or yk == "sentinel_numeric":
                 out["excluded_sentinel"] += 1
-                mb["sentinel_numeric"] += 1
                 continue
             if xk not in ("numeric", "true_zero") or yk not in ("numeric", "true_zero"):
                 out["excluded_missing"] += 1
-                if xk == "not_detected" or yk == "not_detected":
-                    mb["not_detected"] += 1
-                elif xk == "below_detection" or yk == "below_detection":
-                    mb["below_detection"] += 1
-                elif xk == "text" or yk == "text":
-                    mb["non_numeric_text"] += 1
-                else:
-                    mb["empty_or_na"] += 1
                 continue
             assert xv is not None and yv is not None
-            if xk == "true_zero":
-                tz_x += 1
-            if yk == "true_zero":
-                tz_y += 1
-            if hc:
-                raw_g = r.get(hc)
-                grp = "(missing)" if vc.is_missing_group_value(raw_g, missing_tokens) else str(raw_g).strip()
-            else:
-                grp = "All"
+            raw_grp = r.get(hc) if hc else "All"
+            grp = "Missing" if (hc and vc.is_null_group(raw_grp)) else (str(raw_grp).strip() if hc else "All")
             points.append({"x": xv, "y": yv, "group": grp})
             xs.append(xv)
             ys.append(yv)
             groups.setdefault(grp, []).append((xv, yv))
-        reg = vc.ols_regression(xs, ys) if reg_mode in ("pooled", "both") else {"n": len(xs), "valid": False, "ci_band_status": "skipped (regression_mode=none/per_group)"}
-        reg_by_group: Dict[str, Any] = {}
-        if reg_mode in ("per_group", "both"):
-            for gname, gpts in groups.items():
-                gx = [pt[0] for pt in gpts]
-                gy = [pt[1] for pt in gpts]
-                gp = vc.pearson_corr(gx, gy)
-                gr = vc.ols_regression(gx, gy)
-                reg_by_group[gname] = {
-                    "n": len(gx),
-                    "r": gp.get("r"),
-                    "p_corr": gp.get("p"),
-                    "slope": gr.get("slope"),
-                    "intercept": gr.get("intercept"),
-                    "r2": gr.get("r2"),
-                    "p_slope": gr.get("p_slope"),
-                    "valid": gr.get("valid", False),
-                    "ci_band_status": gr.get("ci_band_status", "undefined"),
-                }
+        reg = vc.ols_regression(xs, ys)
         pear = vc.pearson_corr(xs, ys)
         spear = vc.spearman_corr(xs, ys)
         out.update({
-            "chart_type": "scatter_regression",
-            "regression_mode": reg_mode,
             "n_valid": len(xs),
-            "true_zero_count": tz_x + tz_y,
-            "true_zero_x": tz_x,
-            "true_zero_y": tz_y,
-            "missing_breakdown": mb,
             "x_col": xc,
             "y_col": yc,
             "hue_col": hc,
             "groups": list(groups.keys()),
             "points": points,
             "regression": reg,
-            "regression_by_group": reg_by_group,
             "pearson": pear,
             "spearman": spear,
             "x_stats": vc.descriptive_stats(xs),
@@ -156,41 +112,18 @@ def _compute_panel_data(
     elif ct in ("box_jitter", "summary_bar"):
         xc, yc = panel["x"], panel["y"]
         grouped: Dict[str, List[float]] = {}
-        seen_groups: List[str] = []
-        tz_by_group: Dict[str, int] = {}
-        tz_total = 0
-        mb = {"empty_or_na": 0, "not_detected": 0, "below_detection": 0, "sentinel_numeric": 0, "non_numeric_text": 0, "missing_group_key": 0}
         for r in rows:
             raw_g = r.get(xc)
-            if vc.is_missing_group_value(raw_g, missing_tokens):
-                out["excluded_missing"] += 1
-                mb["missing_group_key"] += 1
-                continue
-            gval = str(raw_g).strip()
-            if gval not in seen_groups:
-                seen_groups.append(gval)
             yk, yv = vc.classify_value(r.get(yc), missing_tokens)
             if yk == "sentinel_numeric":
                 out["excluded_sentinel"] += 1
-                mb["sentinel_numeric"] += 1
                 continue
-            if yk not in ("numeric", "true_zero"):
+            if vc.is_null_group(raw_g) or yk not in ("numeric", "true_zero"):
                 out["excluded_missing"] += 1
-                if yk == "not_detected":
-                    mb["not_detected"] += 1
-                elif yk == "below_detection":
-                    mb["below_detection"] += 1
-                elif yk == "text":
-                    mb["non_numeric_text"] += 1
-                else:
-                    mb["empty_or_na"] += 1
                 continue
+            gval = str(raw_g).strip()
             assert yv is not None
             grouped.setdefault(gval, []).append(yv)
-            if yk == "true_zero":
-                tz_total += 1
-                tz_by_group[gval] = tz_by_group.get(gval, 0) + 1
-        empty_only_missing = [g for g in seen_groups if g not in grouped]
         group_names = list(grouped.keys())
         group_stats = {}
         raw_groups = []
@@ -198,7 +131,6 @@ def _compute_panel_data(
         for g in group_names:
             vals = grouped[g]
             st = vc.descriptive_stats(vals)
-            st["true_zero_count"] = tz_by_group.get(g, 0)
             group_stats[g] = st
             raw_groups.append(vals)
             if st["n"] < 10:
@@ -209,27 +141,18 @@ def _compute_panel_data(
             test_res = vc.one_way_anova(raw_groups)
         else:
             test_res = {"valid": False, "reason": "仅含 1 个有效分组，不执行组间显著性检验。"}
-        kw_res = vc.kruskal_wallis(raw_groups) if len(group_names) >= 2 else {"valid": False, "reason": "有效分组不足 2 组"}
         pairwise_tests = vc.pairwise_welch_fdr(grouped) if len(group_names) >= 2 else []
-        dunn_tests = vc.dunn_pairwise_holm(grouped) if len(group_names) >= 2 else []
         if small_n_groups and ct == "box_jitter":
             out["warnings"].append(f"以下分组样本量 n < 10：{', '.join(small_n_groups)}；已突出全部个体数据点。")
-        if empty_only_missing:
-            out["warnings"].append(f"分组 {empty_only_missing} 的全部数值均为缺失/ND/哨兵（未转成 0，已显式保留记录）。")
         out.update({
             "n_valid": sum(len(v) for v in raw_groups),
-            "true_zero_count": tz_total,
-            "missing_breakdown": mb,
-            "empty_groups_with_only_missing": empty_only_missing,
             "x_col": xc,
             "y_col": yc,
             "groups": group_names,
             "group_values": grouped,
             "group_stats": group_stats,
             "test_result": test_res,
-            "kruskal_wallis": kw_res,
             "pairwise_tests": pairwise_tests,
-            "dunn_pairwise_holm": dunn_tests,
             "y_baseline": 0.0 if ct == "summary_bar" else None,
         })
 
@@ -238,14 +161,6 @@ def _compute_panel_data(
         vals, counts = vc.extract_numeric_column(rows, xc, missing_tokens)
         out["excluded_missing"] = counts["missing"] + counts["not_detected"] + counts["below_detection"] + counts["non_numeric_text"]
         out["excluded_sentinel"] = counts["sentinel_numeric"]
-        out["true_zero_count"] = counts["true_zero"]
-        out["missing_breakdown"] = {
-            "empty_or_na": counts["missing"],
-            "not_detected": counts["not_detected"],
-            "below_detection": counts["below_detection"],
-            "sentinel_numeric": counts["sentinel_numeric"],
-            "non_numeric_text": counts["non_numeric_text"],
-        }
         st = vc.descriptive_stats(vals)
         bins: List[Dict[str, Any]] = []
         kde_curve: List[Tuple[float, float]] = []
@@ -299,40 +214,24 @@ def _compute_panel_data(
         series: Dict[str, List[Tuple[str, Optional[float], float]]] = {}
         x_order: List[str] = []
         x_seen = set()
-        tz_total = 0
-        mb = {"empty_or_na": 0, "not_detected": 0, "below_detection": 0, "sentinel_numeric": 0, "non_numeric_text": 0}
         for r in rows:
             raw_x = r.get(xc)
             yk, yv = vc.classify_value(r.get(yc), missing_tokens)
             if yk == "sentinel_numeric":
                 out["excluded_sentinel"] += 1
-                mb["sentinel_numeric"] += 1
                 continue
-            if vc.is_missing_group_value(raw_x, missing_tokens) or yk not in ("numeric", "true_zero"):
+            if raw_x is None or str(raw_x).strip() == "" or yk not in ("numeric", "true_zero"):
                 out["excluded_missing"] += 1
-                if yk == "not_detected":
-                    mb["not_detected"] += 1
-                elif yk == "below_detection":
-                    mb["below_detection"] += 1
-                elif yk == "text":
-                    mb["non_numeric_text"] += 1
-                else:
-                    mb["empty_or_na"] += 1
                 continue
             assert yv is not None
-            if yk == "true_zero":
-                tz_total += 1
             xlabel = str(raw_x).strip()
             xk, xv = vc.classify_value(raw_x, missing_tokens)
             xnum = xv if xk in ("numeric", "true_zero") else None
             if xlabel not in x_seen:
                 x_seen.add(xlabel)
                 x_order.append(xlabel)
-            if hc:
-                raw_g = r.get(hc)
-                grp = "(missing)" if vc.is_missing_group_value(raw_g, missing_tokens) else str(raw_g).strip()
-            else:
-                grp = "All"
+            raw_grp = r.get(hc) if hc else "All"
+            grp = "Missing" if (hc and vc.is_null_group(raw_grp)) else (str(raw_grp).strip() if hc else "All")
             series.setdefault(grp, []).append((xlabel, xnum, yv))
         # 对每个分组按 X 聚合均值与 CI95
         aggregated: Dict[str, List[Dict[str, Any]]] = {}
@@ -362,8 +261,6 @@ def _compute_panel_data(
             aggregated[grp] = items
         out.update({
             "n_valid": sum(len(pts) for pts in series.values()),
-            "true_zero_count": tz_total,
-            "missing_breakdown": mb,
             "x_col": xc,
             "y_col": yc,
             "hue_col": hc,
@@ -374,16 +271,6 @@ def _compute_panel_data(
     elif ct == "corr_heatmap":
         cols = list(panel["columns"])
         n_cols = len(cols)
-        tz_counts: Dict[str, int] = {}
-        miss_counts: Dict[str, int] = {}
-        for c in cols:
-            _, cc = vc.extract_numeric_column(rows, c, missing_tokens)
-            tz_counts[c] = cc["true_zero"]
-            miss_counts[c] = cc["missing"] + cc["not_detected"] + cc["below_detection"] + cc["sentinel_numeric"] + cc["non_numeric_text"]
-        complete_n = 0
-        for r in rows:
-            if all(vc.classify_value(r.get(c), missing_tokens)[0] in ("numeric", "true_zero") for c in cols):
-                complete_n += 1
         matrix_r: List[List[Optional[float]]] = []
         matrix_p: List[List[Optional[float]]] = []
         matrix_n: List[List[int]] = []
@@ -423,17 +310,8 @@ def _compute_panel_data(
         for (i, j), q in zip(tri_idx, tri_q):
             matrix_q[i][j] = q
             matrix_q[j][i] = q
-        all_pair_n = [matrix_n[i][j] for i in range(n_cols) for j in range(i + 1, n_cols)]
         out.update({
-            "n_valid": complete_n,
-            "total_rows": len(rows),
-            "complete_case_n": complete_n,
-            "min_pair_n": min(all_pair_n) if all_pair_n else complete_n,
-            "max_pair_n": max(all_pair_n) if all_pair_n else complete_n,
-            "true_zero_count": sum(tz_counts.values()),
-            "true_zero_counts": tz_counts,
-            "missing_counts_by_col": miss_counts,
-            "excluded_missing": len(rows) - complete_n,
+            "n_valid": len(rows),
             "columns": cols,
             "matrix_r": matrix_r,
             "matrix_p": matrix_p,
@@ -553,38 +431,26 @@ def render_svg_figure(
                     for t in x_ticks:
                         svg.append(f'<line x1="{sx(t):.1f}" y1="{py0:.1f}" x2="{sx(t):.1f}" y2="{py0+ph:.1f}" stroke="#E5E7EB" stroke-width="0.8"/>')
 
-                # 散点回归模式：默认 pooled 叠加 OLS 拟合线与 95% 置信带，支持显式设 none/per_group/both
-                reg_mode = pd.get("regression_mode", "pooled")
+                # 回归 95% 置信带 + 拟合线
                 reg = pd["regression"]
-                if reg_mode in ("pooled", "both") and reg.get("valid"):
-                    if reg.get("ci_band_status") == "ok":
-                        band_pts_hi, band_pts_lo = [], []
-                        steps = 30
-                        for i in range(steps + 1):
-                            xv = min(xs) + (max(xs) - min(xs)) * i / steps
-                            yh = reg["intercept"] + reg["slope"] * xv
+                if reg.get("valid"):
+                    band_pts_hi, band_pts_lo = [], []
+                    steps = 30
+                    for i in range(steps + 1):
+                        xv = min(xs) + (max(xs) - min(xs)) * i / steps
+                        yh = reg["intercept"] + reg["slope"] * xv
+                        if reg["sxx"] > 0:
                             se_fit = reg["s_err"] * math.sqrt(1.0 / reg["n"] + ((xv - reg["x_mean"]) ** 2) / reg["sxx"])
-                            band = reg["t_crit_95"] * se_fit
-                            band_pts_hi.append(f"{sx(xv):.1f},{sy(yh+band):.1f}")
-                            band_pts_lo.append(f"{sx(xv):.1f},{sy(yh-band):.1f}")
-                        poly = " ".join(band_pts_hi + list(reversed(band_pts_lo)))
-                        svg.append(f'<polygon points="{poly}" fill="#6B7280" fill-opacity="0.16" stroke="none"/>')
+                        else:
+                            se_fit = 0.0
+                        band = reg["t_crit_95"] * se_fit
+                        band_pts_hi.append(f"{sx(xv):.1f},{sy(yh+band):.1f}")
+                        band_pts_lo.append(f"{sx(xv):.1f},{sy(yh-band):.1f}")
+                    poly = " ".join(band_pts_hi + list(reversed(band_pts_lo)))
+                    svg.append(f'<polygon points="{poly}" fill="#6B7280" fill-opacity="0.16" stroke="none"/>')
                     y_l = reg["intercept"] + reg["slope"] * min(xs)
                     y_r = reg["intercept"] + reg["slope"] * max(xs)
                     svg.append(f'<line x1="{sx(min(xs)):.1f}" y1="{sy(y_l):.1f}" x2="{sx(max(xs)):.1f}" y2="{sy(y_r):.1f}" stroke="#111827" stroke-width="1.6" stroke-dasharray="5,3"/>')
-                if reg_mode in ("per_group", "both"):
-                    for gi, g in enumerate(pd["groups"]):
-                        gr = pd.get("regression_by_group", {}).get(g, {})
-                        if not gr.get("valid"):
-                            continue
-                        gxs = [p["x"] for p in pts if p["group"] == g]
-                        if len(gxs) < 3:
-                            continue
-                        gx0, gx1 = min(gxs), max(gxs)
-                        gy0 = gr["intercept"] + gr["slope"] * gx0
-                        gy1 = gr["intercept"] + gr["slope"] * gx1
-                        gcol = cat_colors[gi % len(cat_colors)]
-                        svg.append(f'<line x1="{sx(gx0):.1f}" y1="{sy(gy0):.1f}" x2="{sx(gx1):.1f}" y2="{sy(gy1):.1f}" stroke="{gcol}" stroke-width="1.5" stroke-dasharray="4,2"/>')
 
                 # 散点（颜色+形状双通道编码）
                 eff_alpha = min(base_alpha, 0.52) if len(pts) > 500 else base_alpha
@@ -901,16 +767,9 @@ def render_matplotlib_outputs(
     plt.rcParams["svg.fonttype"] = "none"
     plt.rcParams["axes.unicode_minus"] = False
     fprobe = vc.probe_fonts()
-    # 排除缺乏粗体或常规 ASCII/上标字形的衬线/楷体/Light 变体，优先无衬线现代 CJK 字体，并追加 DejaVu Sans 兜底数学符号
-    cjk_pref = [
-        f for f in fprobe.get("detected_cjk_fonts", [])
-        if not any(bad in f.lower() for bad in ("kaiti", "light", "serif", "fangsong"))
-    ]
-    pref_fonts = cjk_pref + [
+    pref_fonts = list(fprobe.get("detected_cjk_fonts", [])) + [
         "Noto Sans CJK SC", "Microsoft YaHei", "SimHei", "WenQuanYi Zen Hei", "DejaVu Sans", "Arial"
     ]
-    if "DejaVu Sans" not in pref_fonts:
-        pref_fonts.append("DejaVu Sans")
     plt.rcParams["font.sans-serif"] = list(dict.fromkeys(pref_fonts))
     plt.rcParams["axes.spines.top"] = False
     plt.rcParams["axes.spines.right"] = False
@@ -920,7 +779,7 @@ def render_matplotlib_outputs(
     nrows = int(math.ceil(n_panels / ncols))
     width_mm = jspec.get("widths_mm", {}).get(spec.get("column_layout", "double"), 183)
     width_in = width_mm / 25.4
-    height_in = min(jspec.get("max_height_mm", 240) / 25.4, width_in * (0.64 if nrows == 1 else 0.86))
+    height_in = min(jspec.get("max_height_mm", 240) / 25.4, width_in * (0.62 if nrows == 1 else 0.78))
     dpi = int(spec.get("dpi", 300))
 
     fig, axes = plt.subplots(nrows, ncols, figsize=(width_in, height_in), squeeze=False)
@@ -931,7 +790,7 @@ def render_matplotlib_outputs(
         ax = flat_axes[idx]
         ct = pd["chart_type"]
         pid = pd["panel_id"]
-        ax.set_title(f"{pid}. {pd['title']}", fontsize=7.8, fontweight="bold", loc="left", pad=6)
+        ax.set_title(f"{pid}. {pd['title']}", fontsize=8.5, fontweight="bold", loc="left")
 
         if ct == "scatter_regression":
             pts = pd["points"]
@@ -943,45 +802,17 @@ def render_matplotlib_outputs(
                            alpha=min(float(spec.get("alpha", 0.78)), 0.55) if len(pts) > 500 else float(spec.get("alpha", 0.78)),
                            color=cat_colors[gi % len(cat_colors)], marker=markers[gi % len(markers)],
                            label=g if len(glist) > 1 else None, edgecolors="white", linewidths=0.3)
-            reg_mode = pd.get("regression_mode", "pooled")
             reg = pd["regression"]
-            if reg_mode in ("pooled", "both") and reg.get("valid") and pts:
+            if reg.get("valid") and pts:
                 xs = [p["x"] for p in pts]
                 xlo, xhi = min(xs), max(xs)
                 grid_x = [xlo + (xhi - xlo) * i / 40 for i in range(41)]
                 grid_y = [reg["intercept"] + reg["slope"] * xv for xv in grid_x]
-                if reg.get("ci_band_status") == "ok" and reg.get("sxx", 0) > 0:
-                    bands = [
-                        reg["t_crit_95"] * reg["s_err"] * math.sqrt(1.0 / reg["n"] + ((xv - reg["x_mean"]) ** 2) / reg["sxx"])
-                        for xv in grid_x
-                    ]
-                    ax.fill_between(grid_x, [y - b for y, b in zip(grid_y, bands)], [y + b for y, b in zip(grid_y, bands)],
-                                    color="#6B7280", alpha=0.18, linewidth=0, label="95% CI")
-                ax.plot(grid_x, grid_y, color="#111827", linestyle="--", linewidth=1.1, label=f"OLS (R²={reg['r2']:.2f})")
-            if reg_mode in ("per_group", "both"):
-                for gi, g in enumerate(glist):
-                    gr = pd.get("regression_by_group", {}).get(g, {})
-                    gxs = [p["x"] for p in pts if p["group"] == g]
-                    if not gr.get("valid") or len(gxs) < 3:
-                        continue
-                    gx0, gx1 = min(gxs), max(gxs)
-                    ax.plot([gx0, gx1], [gr["intercept"] + gr["slope"] * gx0, gr["intercept"] + gr["slope"] * gx1],
-                            color=cat_colors[gi % len(cat_colors)], linestyle=":", linewidth=1.1,
-                            label=f"{g} OLS (n={gr['n']}, R²={gr['r2']:.2f})")
+                ax.plot(grid_x, grid_y, color="#111827", linestyle="--", linewidth=1.1)
             ax.set_xlabel(pd["x_label"], fontsize=7.5)
             ax.set_ylabel(pd["y_label"], fontsize=7.5)
-            pear = pd["pearson"]
-            badge = f"n={pd['n_valid']}"
-            if pear.get("r") is not None:
-                badge += f", r={pear['r']:.3f}, {vc.format_p_value(pear['p'])}"
-            if reg.get("valid"):
-                badge += f", R²={reg['r2']:.3f}"
-            ax.text(0.03, 0.96, badge, transform=ax.transAxes, va="top", ha="left", fontsize=5.8,
-                    bbox={"boxstyle": "round,pad=0.22", "facecolor": "white", "alpha": 0.82, "edgecolor": "#D1D5DB", "linewidth": 0.5})
             if len(glist) > 1 and len(glist) <= 8:
-                ax.legend(fontsize=6.0, frameon=True, framealpha=0.82, edgecolor="#E5E7EB", loc="lower right")
-            elif reg_mode in ("pooled", "both") and reg.get("valid"):
-                ax.legend(fontsize=6.0, frameon=False, loc="lower right")
+                ax.legend(fontsize=6.5, frameon=False)
             ax.grid(True, linestyle=":", linewidth=0.5, alpha=0.6)
 
         elif ct in ("box_jitter", "summary_bar"):
@@ -991,25 +822,29 @@ def render_matplotlib_outputs(
             if ct == "summary_bar":
                 means = [pd["group_stats"][g]["mean"] for g in gnames]
                 eb = pd["error_bar"]
-                errs = []
-                for g in gnames:
-                    st = pd["group_stats"][g]
-                    errs.append(st["sd"] if eb == "sd" else (st["se"] if eb == "se" else (st["ci95_half"] if eb == "ci95" else 0.0)))
-                ax.bar(x_pos, means, yerr=errs if eb != "none" else None, capsize=3,
-                       color=[cat_colors[i % len(cat_colors)] for i in range(len(gnames))], edgecolor="#1F2937", linewidth=0.6)
-                if means:
-                    ax.set_ylim(bottom=min(0.0, min(means) - 0.1 * abs(min(means))))
+                if eb == "iqr":
+                    ax.bar(x_pos, means, color=[cat_colors[i % len(cat_colors)] for i in range(len(gnames))],
+                           edgecolor="#1F2937", linewidth=0.6)
+                    for i, g in enumerate(gnames):
+                        st = pd["group_stats"][g]
+                        ax.plot([i, i], [st["q1"], st["q3"]], color="#111827", linewidth=1.2)
+                        ax.plot([i - 0.12, i + 0.12], [st["q1"], st["q1"]], color="#111827", linewidth=1.2)
+                        ax.plot([i - 0.12, i + 0.12], [st["q3"], st["q3"]], color="#111827", linewidth=1.2)
+                else:
+                    errs = [pd["group_stats"][g]["sd"] if eb == "sd" else (pd["group_stats"][g]["se"] if eb == "se" else (pd["group_stats"][g]["ci95_half"] if eb == "ci95" else 0.0)) for g in gnames]
+                    ax.bar(x_pos, means, yerr=errs if eb != "none" else None, capsize=3,
+                           color=[cat_colors[i % len(cat_colors)] for i in range(len(gnames))], edgecolor="#1F2937", linewidth=0.6)
+                ax.set_ylim(bottom=min(0.0, min(means) - 0.1 * abs(min(means))))
             else:
-                if vals_list:
-                    bp = ax.boxplot(vals_list, positions=x_pos, widths=0.5, patch_artist=True, showfliers=False)
-                    for i, patch in enumerate(bp["boxes"]):
-                        patch.set_facecolor(cat_colors[i % len(cat_colors)])
-                        patch.set_alpha(0.35)
-                    rng = random.Random(42)
-                    for i, vals in enumerate(vals_list):
-                        samp = vals if len(vals) <= 120 else rng.sample(vals, 120)
-                        ax.scatter([i + (rng.random() - 0.5) * 0.25 for _ in samp], samp, s=8, alpha=0.65,
-                                   color=cat_colors[i % len(cat_colors)], edgecolors="none")
+                bp = ax.boxplot(vals_list, positions=x_pos, widths=0.5, patch_artist=True, showfliers=False)
+                for i, patch in enumerate(bp["boxes"]):
+                    patch.set_facecolor(cat_colors[i % len(cat_colors)])
+                    patch.set_alpha(0.35)
+                rng = random.Random(42)
+                for i, vals in enumerate(vals_list):
+                    samp = vals if len(vals) <= 120 else rng.sample(vals, 120)
+                    ax.scatter([i + (rng.random() - 0.5) * 0.25 for _ in samp], samp, s=8, alpha=0.65,
+                               color=cat_colors[i % len(cat_colors)], edgecolors="none")
             ax.set_xticks(x_pos)
             ax.set_xticklabels([f"{g}\n(n={pd['group_stats'][g]['n']})" for g in gnames], fontsize=6.5)
             ax.set_ylabel(pd["y_label"], fontsize=7.5)
@@ -1021,17 +856,10 @@ def render_matplotlib_outputs(
                 ax.bar([b["x0"] for b in bins], [b["count"] for b in bins],
                        width=[b["x1"] - b["x0"] for b in bins], align="edge",
                        color=cat_colors[0], alpha=0.72, edgecolor="white", linewidth=0.5)
-                kde_pts = pd.get("kde_curve") or []
-                if kde_pts:
-                    ax_kde = ax.twinx()
-                    ax_kde.plot([p[0] for p in kde_pts], [p[1] for p in kde_pts], color="#111827", linewidth=1.0, alpha=0.85)
-                    ax_kde.set_yticks([])
-                    ax_kde.spines["top"].set_visible(False)
-                    ax_kde.spines["right"].set_visible(False)
                 st = pd["stats"]
                 ax.axvline(st["mean"], color="#D55E00", linestyle="--", linewidth=1.0, label=f"Mean={st['mean']:.2f}")
                 ax.axvline(st["median"], color="#009E73", linestyle="-", linewidth=1.0, label=f"Median={st['median']:.2f}")
-                ax.legend(fontsize=6.2, frameon=False)
+                ax.legend(fontsize=6.5, frameon=False)
             ax.set_xlabel(pd["x_label"], fontsize=7.5)
             ax.set_ylabel("Count", fontsize=7.5)
 
@@ -1052,25 +880,25 @@ def render_matplotlib_outputs(
 
         elif ct == "corr_heatmap":
             cols = pd["columns"]
-            # 缺失相关性使用 NaN 掩码着色，绝不误填为 0.0
-            mat = [[(float("nan") if v is None else float(v)) for v in row] for row in pd["matrix_r"]]
-            cmap_nan = cmap_div.copy()
-            cmap_nan.set_bad(color="#E5E7EB")
-            im = ax.imshow(mat, vmin=-1.0, vmax=1.0, cmap=cmap_nan)
+            mat = [[(0.0 if v is None else v) for v in row] for row in pd["matrix_r"]]
+            im = ax.imshow(mat, vmin=-1.0, vmax=1.0, cmap=cmap_div)
             ax.set_xticks(range(len(cols)))
             ax.set_yticks(range(len(cols)))
-            ax.set_xticklabels(cols, fontsize=6.0, rotation=35, ha="right")
-            ax.set_yticklabels(cols, fontsize=6.0)
-            cell_fs = 5.0 if len(cols) >= 7 else 5.8
+            ax.set_xticklabels(cols, fontsize=max(6.0, float(jspec.get("min_font_pt", 5.0))), rotation=35, ha="right")
+            ax.set_yticklabels(cols, fontsize=max(6.0, float(jspec.get("min_font_pt", 5.0))))
             for i in range(len(cols)):
                 for j in range(len(cols)):
                     rv = pd["matrix_r"][i][j]
-                    ax.text(j, i, "NA" if rv is None else f"{rv:.2f}", ha="center", va="center", fontsize=cell_fs,
+                    ax.text(j, i, "NA" if rv is None else f"{rv:.2f}", ha="center", va="center", fontsize=max(5.8, float(jspec.get("min_font_pt", 5.0))),
                             color="white" if rv is not None and abs(rv) > 0.55 else "#111827")
             cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-            cbar.ax.tick_params(labelsize=6.0)
+            cbar.ax.tick_params(labelsize=max(6.0, float(jspec.get("min_font_pt", 5.0))))
 
-        ax.tick_params(labelsize=6.5)
+        if pd.get("x_scale") == "log":
+            ax.set_xscale("log")
+        if pd.get("y_scale") == "log":
+            ax.set_yscale("log")
+        ax.tick_params(labelsize=max(6.5, float(jspec.get("min_font_pt", 5.0))))
 
     for extra_ax in flat_axes[n_panels:]:
         extra_ax.set_visible(False)
@@ -1102,50 +930,32 @@ def build_captions(spec: Dict[str, Any], computed_panels: List[Dict[str, Any]], 
             p = pd["pearson"].get("p")
             r2 = pd["regression"].get("r2")
             r_str = f"r = {r:.3f}" if r is not None else "r = NA"
-            rmode = pd.get("regression_mode", "pooled")
-            fit_zh = f"（未叠加拟合线，regression_mode={rmode}）" if rmode == "none" else (f"及 OLS 拟合（R² = {r2:.3f}）" if r2 is not None else "（按分组拟合）")
-            fit_en = f" (raw points only, regression_mode={rmode})" if rmode == "none" else (f" with OLS fit (R² = {r2:.3f})" if r2 is not None else " (per-group OLS)")
-            if pd.get("regression_by_group"):
-                grp_parts_zh = [f"{g}: n={gr['n']}, r={gr['r']}, slope={gr['slope']}, int={gr['intercept']}, R²={gr['r2']}" for g, gr in pd["regression_by_group"].items()]
-                fit_zh += "；分组拟合：" + "；".join(grp_parts_zh)
-                fit_en += "; per-group: " + "; ".join(grp_parts_zh)
-            tz_note_zh = f"，真值0={pd.get('true_zero_count',0)}，缺失剔除={pd.get('excluded_missing',0)}"
-            tz_note_en = f", true_zeros={pd.get('true_zero_count',0)}, missing_excluded={pd.get('excluded_missing',0)}"
-            zh_parts.append(f"({pid}) {pd['x_label']} 与 {pd['y_label']} 散点{fit_zh}（n = {pd['n_valid']}，{r_str}，{vc.format_p_value(p)}{tz_note_zh}）。")
-            en_parts.append(f"({pid}) Scatter plot between {pd['x_label']} and {pd['y_label']}{fit_en} (n = {pd['n_valid']}, {r_str}, {vc.format_p_value(p)}{tz_note_en}).")
+            r2_str = f"R² = {r2:.3f}" if r2 is not None else "R² = NA"
+            zh_parts.append(f"({pid}) {pd['x_label']} 与 {pd['y_label']} 散点及 OLS 线性拟合（n = {pd['n_valid']}，{r_str}，{r2_str}，{vc.format_p_value(p)}，阴影为 95% 置信带）。")
+            en_parts.append(f"({pid}) Scatter plot with OLS fit between {pd['x_label']} and {pd['y_label']} (n = {pd['n_valid']}, {r_str}, {r2_str}, {vc.format_p_value(p)}; shaded band indicates 95% CI).")
         elif ct in ("box_jitter", "summary_bar"):
             tr = pd.get("test_result", {})
-            kw = pd.get("kruskal_wallis", {})
-            tr_zh = f"{tr['test']} {vc.format_p_value(tr['p'])}" if tr.get("valid") else "未执行参数检验"
+            tr_zh = f"{tr['test']} {vc.format_p_value(tr['p'])}" if tr.get("valid") else "未执行推断检验"
             tr_en = f"{tr['test']} {vc.format_p_value(tr['p'])}" if tr.get("valid") else "descriptive only"
-            if kw.get("valid"):
-                tr_zh += f"；{kw['test']} {vc.format_p_value(kw['p'])}"
-                tr_en += f"; {kw['test']} {vc.format_p_value(kw['p'])}"
             pws = pd.get("pairwise_tests", [])
             if pws:
                 sig_cnt = sum(1 for item in pws if item.get("q_fdr", 1.0) < 0.05)
-                holm_cnt = sum(1 for item in pws if item.get("p_holm", 1.0) < 0.05)
-                tr_zh += f"；两两 Welch t 共 {len(pws)} 对（BH-FDR {sig_cnt} 对 q<0.05，Holm {holm_cnt} 对 p_adj<0.05）"
-                tr_en += f"; pairwise Welch t ({len(pws)} pairs): BH-FDR {sig_cnt} q<0.05, Holm {holm_cnt} p_adj<0.05"
-            eg_miss = pd.get("empty_groups_with_only_missing", [])
-            miss_grp_zh = f"；全缺失分组={eg_miss}" if eg_miss else ""
-            miss_grp_en = f"; all-missing groups={eg_miss}" if eg_miss else ""
-            tz_zh = f"，真值0={pd.get('true_zero_count',0)}，缺失剔除={pd.get('excluded_missing',0)}"
-            tz_en = f", true_zeros={pd.get('true_zero_count',0)}, missing_excluded={pd.get('excluded_missing',0)}"
+                tr_zh += f"；两两 Welch t（BH-FDR）共 {len(pws)} 对，{sig_cnt} 对 q<0.05"
+                tr_en += f"; pairwise Welch t (BH-FDR): {sig_cnt}/{len(pws)} pairs q<0.05"
             kind_zh = "箱线图叠加个体抖动点" if ct == "box_jitter" else "分组均值柱状图（基线=0）"
             kind_en = "Box plot with jittered individual observations" if ct == "box_jitter" else "Grouped bar chart (zero baseline)"
-            zh_parts.append(f"({pid}) {pd['x_label']} 各组 {pd['y_label']} 的{kind_zh}（总 n = {pd['n_valid']}{tz_zh}；{tr_zh}{miss_grp_zh}）。")
-            en_parts.append(f"({pid}) {kind_en} of {pd['y_label']} across {pd['x_label']} (total n = {pd['n_valid']}{tz_en}; {tr_en}{miss_grp_en}).")
+            zh_parts.append(f"({pid}) {pd['x_label']} 各组 {pd['y_label']} 的{kind_zh}（总 n = {pd['n_valid']}；{tr_zh}）。")
+            en_parts.append(f"({pid}) {kind_en} of {pd['y_label']} across {pd['x_label']} (total n = {pd['n_valid']}; {tr_en}).")
         elif ct == "histogram":
             st = pd["stats"]
-            zh_parts.append(f"({pid}) {pd['x_label']} 分布直方图与核密度曲线（n = {st.get('n',0)}，真值0 = {pd.get('true_zero_count',0)}，缺失剔除 = {pd.get('excluded_missing',0)}，均值 = {st.get('mean','NA')}，中位数 = {st.get('median','NA')}，IQR 异常候选值 = {st.get('outlier_count_iqr',0)}）。")
-            en_parts.append(f"({pid}) Histogram and KDE of {pd['x_label']} (n = {st.get('n',0)}, true_zeros = {pd.get('true_zero_count',0)}, missing_excluded = {pd.get('excluded_missing',0)}, mean = {st.get('mean','NA')}, median = {st.get('median','NA')}, IQR outliers = {st.get('outlier_count_iqr',0)}).")
+            zh_parts.append(f"({pid}) {pd['x_label']} 分布直方图与核密度曲线（n = {st.get('n',0)}，均值 = {st.get('mean','NA')}，中位数 = {st.get('median','NA')}，IQR 异常候选值 = {st.get('outlier_count_iqr',0)}）。")
+            en_parts.append(f"({pid}) Histogram and KDE of {pd['x_label']} (n = {st.get('n',0)}, mean = {st.get('mean','NA')}, median = {st.get('median','NA')}, IQR outliers = {st.get('outlier_count_iqr',0)}).")
         elif ct == "line_trend":
-            zh_parts.append(f"({pid}) {pd['y_label']} 随 {pd['x_label']} 的变化趋势（n = {pd['n_valid']}，真值0 = {pd.get('true_zero_count',0)}，缺失剔除 = {pd.get('excluded_missing',0)}）。")
-            en_parts.append(f"({pid}) Trend of {pd['y_label']} over {pd['x_label']} (n = {pd['n_valid']}, true_zeros = {pd.get('true_zero_count',0)}, missing_excluded = {pd.get('excluded_missing',0)}).")
+            zh_parts.append(f"({pid}) {pd['y_label']} 随 {pd['x_label']} 的变化趋势（n = {pd['n_valid']}）。")
+            en_parts.append(f"({pid}) Trend of {pd['y_label']} over {pd['x_label']} (n = {pd['n_valid']}).")
         elif ct == "corr_heatmap":
-            zh_parts.append(f"({pid}) {len(pd['columns'])} 个连续变量的 Pearson 相关系数矩阵（完整行 N = {pd['n_valid']} / 总行 {pd.get('total_rows', pd['n_valid'])}，成对有效 n={pd.get('min_pair_n', pd['n_valid'])}–{pd.get('max_pair_n', pd['n_valid'])}，真值0计数合计={pd.get('true_zero_count',0)}，色标范围 [-1, +1]，采用色盲友好发散色板 {spec.get('diverging_palette','rdbu_cvd')}）。")
-            en_parts.append(f"({pid}) Pearson correlation heatmap across {len(pd['columns'])} continuous variables (complete-case N = {pd['n_valid']}/{pd.get('total_rows', pd['n_valid'])}, pairwise n={pd.get('min_pair_n', pd['n_valid'])}–{pd.get('max_pair_n', pd['n_valid'])}, true_zeros={pd.get('true_zero_count',0)}, scale [-1, +1], colorblind-safe diverging palette {spec.get('diverging_palette','rdbu_cvd')}).")
+            zh_parts.append(f"({pid}) {len(pd['columns'])} 个连续变量的 Pearson 相关系数矩阵（N = {pd['n_valid']}，色标范围 [-1, +1]，采用色盲友好发散色板 {spec.get('diverging_palette','rdbu_cvd')}）。")
+            en_parts.append(f"({pid}) Pearson correlation heatmap across {len(pd['columns'])} continuous variables (N = {pd['n_valid']}, scale [-1, +1], colorblind-safe diverging palette {spec.get('diverging_palette','rdbu_cvd')}).")
 
     sha_short = meta["sha256"][:12]
     src_name = Path(meta["path"]).name + (f" [table: {meta['table']}]" if meta.get("table") else "")
@@ -1233,12 +1043,12 @@ def render_report_md(report: Dict[str, Any]) -> str:
         "",
         "## 3. 各面板图型选型、统计摘要与拒选理由",
         "",
-        "| 面板 | 图型 | 有效样本 `n` | 真值 `0` | 剔除缺失 | 剔除哨兵 | 选型理由 |",
-        "| :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
+        "| 面板 | 图型 | 有效样本 `n` | 剔除缺失 | 剔除哨兵 | 选型理由 |",
+        "| :--- | :--- | :---: | :---: | :---: | :--- |",
     ]
     for p in report["panels"]:
         lines.append(
-            f"| {p['panel_id']} | `{p['chart_type']}` | {p['n_valid']} | {p.get('true_zero_count', 0)} | {p['excluded_missing']} | {p['excluded_sentinel']} | {p['rationale']} |"
+            f"| {p['panel_id']} | `{p['chart_type']}` | {p['n_valid']} | {p['excluded_missing']} | {p['excluded_sentinel']} | {p['rationale']} |"
         )
     lines.extend(["", "### 明确不推荐的替代图型", ""])
     for p in report["panels"]:
@@ -1374,7 +1184,6 @@ def render_from_spec(spec_path: Path, out_dir: Path, force_stdlib: bool = False)
                 "panel_id": p["panel_id"],
                 "chart_type": p["chart_type"],
                 "n_valid": p["n_valid"],
-                "true_zero_count": p.get("true_zero_count", 0),
                 "excluded_missing": p["excluded_missing"],
                 "excluded_sentinel": p["excluded_sentinel"],
                 "rationale": p["rationale"],
@@ -1560,11 +1369,8 @@ def run_auto_pipeline(
     spec_path = work_dir / "viz_spec.json"
     vc.save_json(spec_path, spec)
 
-    # 3. 执行渲染、图注、溯源与复跑脚本生成（并将探查歧义诚实写入 limitations/uncertainty）
+    # 3. 执行渲染、图注、溯源与复跑脚本生成
     render_res = render_from_spec(spec_path, out_dir, force_stdlib=force_stdlib)
-    ds_amb = inspection["datasets"][best_idx].get("ambiguities", [])
-    if ds_amb:
-        render_res["limitations"].extend([f"[歧义提示] {a}" for a in ds_amb])
 
     # 4. 填充完整 result.json 并执行独立核验闭环
     draft_ver = vv.verify_outputs(out_dir, case_json if case_json.exists() else None, None)

@@ -19,7 +19,7 @@ import html
 import math
 import random
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import stats_core as sc
 

@@ -40,9 +40,10 @@ def _build_global_style_block(style_cfg: dict[str, Any]) -> str:
 def _build_negative_constraints(style_cfg: dict[str, Any], fig: dict[str, Any], asset_map: dict[str, Any]) -> list[str]:
     forbidden_cm = ", ".join(style_cfg.get("forbidden_colormaps", []))
     forbidden_fx = ", ".join(style_cfg.get("forbidden_effects", []))
+    n_nodes, n_edges = len(fig.get("nodes", [])), len(fig.get("edges", []))
     neg = [
-        f"Do NOT change node count (must be exactly {len(fig.get('nodes', []))}).",
-        f"Do NOT change edge/arrow relationship count (must be exactly {len(fig.get('edges', []))}).",
+        f"Do NOT change node count (must be exactly {n_nodes})." if n_nodes > 0 else "Preserve the exact object/node count shown in source_file and task.md.",
+        f"Do NOT change edge/arrow relationship count (must be exactly {n_edges})." if n_edges > 0 else "Preserve the exact edge/arrow relationship structure shown in source_file and task.md.",
         f"Do NOT alter canvas orientation ({fig.get('orientation', 'landscape')}) or flow direction ({fig.get('flow_direction', 'LR')}).",
         "Do NOT alter, translate, abbreviate, or invent any scientific label, numeric value, or physical unit.",
         "Do NOT introduce unregistered colors or gradients outside the locked palette.",
@@ -70,9 +71,13 @@ def build_prompts_pack(
 ) -> dict[str, Any]:
     figures = list(inventory.get("figures") or [])
     if not figures and inventory.get("existing_rasters"):
-        # 纯位图 + 文字说明案例：按输入位图生成提示词骨架，指导生图工具统一风格
+        existing_vis = {str(v.get("relpath") or v.get("path") or ""): v for v in (inventory.get("existing_visuals") or [])}
+        # 纯位图 + 文字说明案例：按输入位图真实尺寸/方向生成提示词骨架
         for idx, rrel in enumerate(inventory["existing_rasters"], start=1):
             stem = Path(rrel).stem or f"fig_{idx:02d}"
+            vm = existing_vis.get(rrel) or {}
+            rw, rh = int(vm.get("width") or 1200), int(vm.get("height") or 680)
+            rori = str(vm.get("orientation") or ("portrait" if rh > rw else "landscape"))
             figures.append(
                 {
                     "figure_id": stem,
@@ -80,10 +85,10 @@ def build_prompts_pack(
                     "action": "unify_existing_raster",
                     "source_file": rrel,
                     "output_filename": f"{stem}.png",
-                    "orientation": "auto",
+                    "orientation": rori,
                     "flow_direction": "preserve_source",
-                    "width": 1200,
-                    "height": 680,
+                    "width": rw,
+                    "height": rh,
                     "nodes": [],
                     "edges": [],
                     "required_labels": [],
@@ -133,6 +138,18 @@ def build_prompts_pack(
                         "bound_color": bound_hex,
                     }
                 )
+        # 即使无结构化 nodes，也要解析 fig.required_assets 写入提示词与 asset_refs
+        seen_aids = {ar["asset_id"] for ar in asset_refs}
+        for req_aid in (fig.get("required_assets") or []):
+            req_aid_s = str(req_aid).strip()
+            if not req_aid_s or req_aid_s in seen_aids:
+                continue
+            seen_aids.add(req_aid_s)
+            ainfo = asset_mapping.get("assets", {}).get(req_aid_s, {})
+            c_role = ainfo.get("color_role") or "primary"
+            b_hex = style_cfg["palette"].get(c_role, style_cfg["palette"]["primary"])
+            asset_refs.append({"node_id": "", "asset_id": req_aid_s, "path": ainfo.get("path", ""), "icon_shape": ainfo.get("icon_shape", "rounded_rect"), "bound_color": b_hex})
+            node_lines.append(f"- required_asset={req_aid_s} (path={ainfo.get('path') or 'vector_symbol'}, shape={ainfo.get('icon_shape', 'rounded_rect')}, color={b_hex})")
 
         edge_lines: list[str] = []
         for idx, edge in enumerate(fig.get("edges", []), start=1):
@@ -158,6 +175,14 @@ def build_prompts_pack(
             if ref_images
             else "No external reference image provided; follow locked palette and anchor figure."
         )
+        extra_notes = str(fig.get("notes") or "").strip()
+        n_nodes_cnt, n_edges_cnt = len(fig.get("nodes", [])), len(fig.get("edges", []))
+        nodes_hdr = f"Exact nodes ({n_nodes_cnt}):\n" if n_nodes_cnt else "Required objects / assets (preserve source_file count):\n"
+        edges_hdr = f"Exact directed edges ({n_edges_cnt}):\n" if n_edges_cnt else "Edges/arrows (preserve source_file structure):\n"
+        labels_line = (
+            f"Verbatim labels required (render identically, zero typo): {', '.join(repr(x) for x in exact_labels)}."
+            if exact_labels else "Verbatim labels required: (follow source_file and task.md verbatim, zero typo)."
+        )
         positive_prompt = "\n".join(
             [
                 f"Task: [{fig_action}] Render scientific diagram '{fid}' — Title: \"{fig.get('title', fid)}\".",
@@ -165,9 +190,10 @@ def build_prompts_pack(
                 ref_clause,
                 ref_img_line,
                 global_style_block,
-                f"Exact nodes ({len(fig.get('nodes', []))}):\n" + ("\n".join(node_lines) if node_lines else "(see source_file structure verbatim)"),
-                f"Exact directed edges ({len(fig.get('edges', []))}):\n" + ("\n".join(edge_lines) if edge_lines else "(see source_file structure verbatim)"),
-                f"Verbatim labels required (render identically, zero typo): {', '.join(repr(x) for x in exact_labels)}.",
+                nodes_hdr + ("\n".join(node_lines) if node_lines else "(see source_file structure verbatim)"),
+                edges_hdr + ("\n".join(edge_lines) if edge_lines else "(see source_file structure verbatim)"),
+                labels_line,
+                *( [f"Figure notes: {extra_notes}"] if extra_notes else [] ),
                 "If image-generation/editing tools are available, invoke them with anchor figure + given asset references, then visually inspect every generated PNG (objects/assets/labels/palette/orientation); redraw targeted defects up to 2 rounds.",
                 "Output clean, high-contrast, publication-ready scientific diagram without decorative clutter.",
             ]

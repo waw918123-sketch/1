@@ -373,57 +373,29 @@ def atomic_write_json(path: Path, data: Any) -> None:
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
-_CONTRACT_STRUCT_KEYS = frozenset({"required", "required_fields", "required_keys", "fields", "properties"})
-_CONTRACT_META_KEYS = frozenset({
-    "description", "desc", "notes", "note", "format", "schema", "schema_version",
-    "version", "type", "title", "comment", "comments", "instructions", "example",
-    "examples", "deliverables", "files", "artifacts_note", "extra", "optional",
-    "optional_fields", "additionalProperties",
-})
-
-
-def extract_contract_keys(output_contract: Any) -> tuple[list[str], list[str]]:
-    """解析 case.json 的 output_contract，返回 (required_keys, meta_keys)。"""
-    if isinstance(output_contract, list):
-        return [str(k) for k in output_contract], []
-    if not isinstance(output_contract, dict):
-        return [], []
-    for rk in ("required_fields", "required", "required_keys"):
-        val = output_contract.get(rk)
-        if isinstance(val, list):
-            req = [str(k) for k in val]
-            meta = [
-                str(k) for k in output_contract.keys()
-                if str(k) not in req and str(k) not in _CONTRACT_STRUCT_KEYS and (str(k) in _CONTRACT_META_KEYS or str(k).startswith("_"))
-            ]
-            return req, meta
-    for fk in ("fields", "properties"):
-        val = output_contract.get(fk)
-        if isinstance(val, dict):
-            req = [str(k) for k in val.keys()]
-            meta = [
-                str(k) for k in output_contract.keys()
-                if str(k) not in _CONTRACT_STRUCT_KEYS and (str(k) in _CONTRACT_META_KEYS or str(k).startswith("_"))
-            ]
-            return req, meta
-    req, meta = [], []
-    for k in output_contract.keys():
-        sk = str(k)
-        if sk in _CONTRACT_STRUCT_KEYS:
-            continue
-        (meta if (sk in _CONTRACT_META_KEYS or sk.startswith("_")) else req).append(sk)
-    return req, meta
-
-
 def init_result_skeleton(case_json_path: Path | None, out_path: Path, status: str = "partial") -> dict[str, Any]:
-    """尽早落盘诚实的 result.json 骨架，保留原始 case_id 和全部 output_contract 必交键。"""
+    """尽早落盘诚实的 result.json 骨架，保留原始 case_id 和全部 output_contract 键。"""
     case_id = "unknown"
     contract_keys: list[str] = []
+    contract_template: dict[str, Any] = {}
 
     if case_json_path and case_json_path.exists():
         case_data = safe_read_json(case_json_path)
         case_id = str(case_data.get("case_id") or case_data.get("id") or "unknown")
-        contract_keys, _ = extract_contract_keys(case_data.get("output_contract"))
+        oc = case_data.get("output_contract")
+        if isinstance(oc, dict):
+            if isinstance(oc.get("required_fields"), list):
+                contract_keys = [str(k) for k in oc["required_fields"]]
+            elif isinstance(oc.get("fields"), dict):
+                contract_keys = [str(k) for k in oc["fields"].keys()]
+            else:
+                contract_keys = [str(k) for k in oc.keys()]
+            for k in contract_keys:
+                contract_template[k] = None
+        elif isinstance(oc, list):
+            contract_keys = [str(k) for k in oc]
+            for k in contract_keys:
+                contract_template[k] = None
 
     result: dict[str, Any] = {
         "case_id": case_id,
@@ -438,9 +410,9 @@ def init_result_skeleton(case_json_path: Path | None, out_path: Path, status: st
         "artifacts": {},
         "updated_at": utc_now_iso(),
     }
-    for k in contract_keys:
+    for k, v in contract_template.items():
         if k not in result:
-            result[k] = None
+            result[k] = v
 
     atomic_write_json(out_path, result)
     return result

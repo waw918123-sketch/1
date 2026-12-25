@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""离线回归自测（v3）：空值 vs 真值 0、per-group OLS/自由度护栏、KW+Dunn+Holm、wide-to-long、datetime、SQLite 只读、全缺失组与负向拦截。"""
+"""离线回归自测脚本（仅用临时合成数据，覆盖 UTF-16、Concrete/Iris/Wine 仿真、SQLite 只读、--auto 闭环与负向拦截）。"""
 
 from __future__ import annotations
 
@@ -24,35 +24,8 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
 
 
-def _make_blank_vs_zero_sqlite(path: Path) -> None:
-    """专项合成：同时含 SQLite NULL、空串、NA、ND、-999、真值 0/0.0、全缺失组、NULL 分组与自由度不足回归组。"""
-    conn = sqlite3.connect(str(path))
-    cur = conn.cursor()
-    cur.execute("CREATE TABLE lab (id INTEGER PRIMARY KEY, grp TEXT, x REAL, y REAL, dt TEXT)")
-    rows = [
-        (1, "A", 0.0, 0.0, "2026-01-01"),
-        (2, "A", 1.0, 2.1, "2026-01-02"),
-        (3, "A", 2.0, 3.9, "2026-01-03"),
-        (4, "A", 3.0, 6.2, "2026-01-04"),
-        (5, "A", None, 99.0, "2026-01-05"),     # x 为 NULL（绝不能转成 0）
-        (6, "B", 0.0, 10.0, "2026-01-01"),
-        (7, "B", 1.0, 11.2, "2026-01-02"),
-        (8, "B", 2.0, 11.9, "2026-01-03"),
-        (9, "B", 3.0, 13.1, "2026-01-04"),
-        (10, "B", 4.0, None, "2026-01-05"),     # y 为 NULL
-        (11, "B", 5.0, -999.0, "2026-01-06"),   # 哨兵值
-        (12, "EmptyGrp", 1.0, None, "2026-01-01"),  # 全缺失组（不得静默消失）
-        (13, "EmptyGrp", 2.0, None, "2026-01-02"),
-        (14, None, 2.0, 5.0, "2026-01-01"),     # 分组 NULL（绝不能变成字符串 'None'）
-        (15, "TinyGrp", 1.0, 2.0, "2026-01-01"),    # n=2 自由度不足（禁止硬画置信带）
-        (16, "TinyGrp", 2.0, 4.0, "2026-01-02"),
-    ]
-    cur.executemany("INSERT INTO lab VALUES (?, ?, ?, ?, ?)", rows)
-    conn.commit()
-    conn.close()
-
-
 def _make_concrete_csv(path: Path, n: int = 1030) -> None:
+    """合成与 task.md 所述结构同型的 1030 行纯连续多变量表（非真实官方测试集）。"""
     rng = random.Random(101)
     header = ["Cement_kg_m3", "Slag_kg_m3", "FlyAsh_kg_m3", "Water_kg_m3", "Superplasticizer_kg_m3", "CoarseAgg_kg_m3", "FineAgg_kg_m3", "Age_days", "Strength_MPa"]
     with path.open("w", encoding="utf-8", newline="") as f:
@@ -71,7 +44,8 @@ def _make_concrete_csv(path: Path, n: int = 1030) -> None:
             w.writerow([round(cem, 2), round(slag, 2), round(fly, 2), round(water, 2), round(sp, 2), round(ca, 2), round(fa, 2), age, round(strength, 2)])
 
 
-def _make_iris_utf16_csv(path: Path, encoding: str = "utf-16-le") -> None:
+def _make_iris_utf16_csv(path: Path, encoding: str = "utf-16") -> None:
+    """合成 150 行 3 组分类多变量 UTF-16 表（非真实官方测试集）。"""
     rng = random.Random(202)
     header = ["sepal_length (cm)", "sepal_width (cm)", "petal_length (cm)", "petal_width (cm)", "species"]
     specs = [
@@ -84,7 +58,34 @@ def _make_iris_utf16_csv(path: Path, encoding: str = "utf-16-le") -> None:
         w.writerow(header)
         for sp, sl, sw, pl, pw in specs:
             for _ in range(50):
-                w.writerow([round(rng.gauss(*sl), 2), round(rng.gauss(*sw), 2), round(rng.gauss(*pl), 2), round(rng.gauss(*pw), 2), sp])
+                w.writerow([
+                    round(rng.gauss(*sl), 2),
+                    round(rng.gauss(*sw), 2),
+                    round(rng.gauss(*pl), 2),
+                    round(rng.gauss(*pw), 2),
+                    sp,
+                ])
+
+
+def _make_wine_sqlite(path: Path) -> None:
+    """合成 178 行 13 连续特征 + 3 分类 SQLite 数据库（非真实官方测试集）。"""
+    rng = random.Random(303)
+    cols = [f"feat_{i}" for i in range(1, 14)]
+    conn = sqlite3.connect(str(path))
+    cur = conn.cursor()
+    col_defs = ", ".join(f"{c} REAL" for c in cols)
+    cur.execute(f"CREATE TABLE wine_samples (id INTEGER PRIMARY KEY, cultivar TEXT, {col_defs})")
+    counts = [("class_0", 59, 0.0), ("class_1", 71, 2.5), ("class_2", 48, 5.2)]
+    rid = 1
+    for cname, cnt, shift in counts:
+        for _ in range(cnt):
+            vals = [round(shift * (1.0 if i in (0, 6, 12) else 0.15) + 10.0 + rng.gauss(0, 1.0), 3) for i in range(13)]
+            vals[1] = round(0.8 * vals[0] + rng.gauss(0, 0.3), 3)
+            placeholders = ", ".join("?" for _ in range(15))
+            cur.execute(f"INSERT INTO wine_samples VALUES ({placeholders})", [rid, cname] + vals)
+            rid += 1
+    conn.commit()
+    conn.close()
 
 
 def main() -> int:
@@ -92,117 +93,138 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
 
-        # 1. 硬核专项：即使外部误把 "0" 传入 missing_tokens，真实 0 仍受硬保护；空/NA/ND/NULL/#N/A 绝不转 0
-        assert vc.classify_value("0", ["0", "NA"]) == ("true_zero", 0.0)
-        assert vc.classify_value("0.0", ["0", "NA"]) == ("true_zero", 0.0)
-        assert vc.classify_value("", ["NA"]) == ("missing", None)
-        assert vc.classify_value("#N/A") == ("missing", None)
-        assert vc.classify_value("BDL") == ("not_detected", None)
-        assert vc.is_missing_group_value(None) is True
-        assert vc.is_missing_group_value("NULL") is True
-        assert vc.is_missing_group_value("0") is False
-        print("[PASS] 1. 空值 vs 真值 0 硬保护单元断言通过")
+        # 测试 1：UTF-16 LE BOM / UTF-16 BE BOM / UTF-16 LE 无 BOM / GB18030 / 损坏字节披露
+        for label, enc, fname in [
+            ("UTF-16 BOM", "utf-16", "iris_u16.csv"),
+            ("UTF-16 LE no-BOM", "utf-16-le", "iris_u16le.csv"),
+            ("UTF-16 BE no-BOM", "utf-16-be", "iris_u16be.csv"),
+        ]:
+            fp = root / fname
+            _make_iris_utf16_csv(fp, encoding=enc)
+            cols, rows, meta = vc.load_table(fp)
+            assert len(rows) == 150 and "species" in cols, f"{label} 读取失败: {meta}"
+        gb_fp = root / "zh_gb.csv"
+        gb_fp.write_text("组别,产率_pct\n对照,60.1\n处理,75.4\n", encoding="gb18030")
+        cols, rows, meta = vc.load_table(gb_fp)
+        assert len(rows) == 2 and meta["encoding"] == "gb18030" and meta["encoding_warnings"], f"GB18030 告警缺失: {meta}"
+        bad_fp = root / "garbled.csv"
+        bad_fp.write_bytes(b"a,b\n1,\x80\xfe\xff\n2,3\n")
+        _, _, bad_meta = vc.load_table(bad_fp)
+        assert bad_meta["encoding_warnings"], f"损坏字节未披露警告: {bad_meta}"
+        print("[PASS] 编码探测测试通过（UTF-16 BOM / LE无BOM / BE无BOM / GB18030 / 损坏字节披露）")
 
-        # 2. wide-to-long 无损变换（空保持 None，真值 0 保留）
-        wide_rows = [{"sample": "S1", "day_0": "0", "day_1": "", "day_2": "5.2"}]
-        long_rows = vc.wide_to_long(wide_rows, ["sample"], ["day_0", "day_1", "day_2"], "day", "val")
-        assert long_rows[0]["val"] == "0" and long_rows[1]["val"] is None and long_rows[2]["val"] == "5.2"
-        print("[PASS] 2. wide_to_long 无损转长表通过（空白保留 None，真值 0 保留）")
-
-        # 3. 统计引擎：Kruskal-Wallis (tie-corrected) + Dunn/Holm + OLS df<3 禁画置信带
-        kw = vc.kruskal_wallis([[1, 2, 2, 3], [5, 5, 6, 7], [10, 11, 11, 12]])
-        assert kw["valid"] and kw["p"] < 0.05, f"KW 失败: {kw}"
-        dunn = vc.dunn_pairwise_holm({"G1": [1, 2, 2, 3], "G2": [5, 5, 6, 7], "G3": [10, 11, 11, 12]})
-        assert len(dunn) == 3 and all("p_holm" in d for d in dunn), f"Dunn/Holm 失败: {dunn}"
-        tiny_ols = vc.ols_regression([1.0, 2.0], [2.0, 4.0])
-        assert not tiny_ols["valid"] and "undefined" in tiny_ols["ci_band_status"]
-        print("[PASS] 3. Kruskal-Wallis / Dunn+Holm / OLS 自由度不足护栏通过")
-
-        # 4. 空 vs 零 + 全缺失组 + NULL 分组 + per_group OLS + SQLite 只读全链路
-        bvz_db = root / "bvz.sqlite"
-        _make_blank_vs_zero_sqlite(bvz_db)
-        bvz_work, bvz_out = root / "bvz_work", root / "bvz_out"
-        bvz_work.mkdir(); bvz_out.mkdir()
-        spec = {
-            "schema_version": "1.0",
-            "figure_id": "fig_bvz",
-            "title": "空值 vs 真值 0 专项核验",
-            "source": {"path": str(bvz_db), "format": "sqlite", "table": "lab", "expected_sha256": vc.sha256_file(bvz_db)},
-            "journal": "nature",
-            "column_layout": "double",
-            "palette": "okabe_ito",
-            "formats": ["svg"],
-            "dpi": 300,
-            "statistical_notes": {"error_bar": "ci95", "multiple_testing": "holm", "alpha_level": 0.05},
-            "panels": [
-                {"panel_id": "A", "chart_type": "scatter_regression", "regression_mode": "per_group", "title": "分组回归（含 n=2 自由度不足）", "x": "x", "y": "y", "hue": "grp", "x_label": "X", "y_label": "Y", "x_unit": "mm", "y_unit": "MPa"},
-                {"panel_id": "B", "chart_type": "box_jitter", "title": "含全缺失组与 NULL 分组", "x": "grp", "y": "y", "x_label": "组", "y_label": "Y", "y_unit": "MPa"},
-                {"panel_id": "C", "chart_type": "line_trend", "title": "时间序列（NULL 不变 None 组）", "x": "dt", "y": "y", "hue": "grp", "x_label": "日期", "y_label": "Y", "y_unit": "MPa"},
-                {"panel_id": "D", "chart_type": "corr_heatmap", "title": "相关矩阵（完整行 N 与真值0）", "columns": ["x", "y"]},
-            ],
-        }
-        sp = bvz_work / "spec.json"
-        vc.save_json(sp, spec)
-        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--spec", str(sp), "--out-dir", str(bvz_out), "--force-stdlib"])
-        assert r.returncode == 0, f"bvz 渲染失败:\n{r.stdout}\n{r.stderr}"
-        trace = vc.load_json(bvz_out / "plot_data_trace.json")
-        # 验证 Panel A：分组 OLS 中 TinyGrp n=2 标为 undefined，且 NULL 分组是 '(missing)' 不是 'None'
-        pa = trace["panels"][0]
-        assert "None" not in pa["groups"] and "(missing)" in pa["groups"], f"假分组 'None' 泄漏: {pa['groups']}"
-        assert pa["true_zero_x"] == 2 and pa["true_zero_y"] == 1, f"真值0计数错误: {pa}"
-        assert "undefined" in pa["regression_by_group"]["TinyGrp"]["ci_band_status"]
-        # 验证 Panel B：EmptyGrp 被显式记录在 empty_groups_with_only_missing
-        pb = trace["panels"][1]
-        assert pb["empty_groups_with_only_missing"] == ["EmptyGrp"], f"全缺失组未显式保留: {pb}"
-        assert "None" not in pb["groups"], f"box_jitter 出现假分组 None: {pb['groups']}"
-        # 验证 Panel D：完整行 N 严格小于总行数（NULL 未转 0）
-        pd_h = trace["panels"][3]
-        assert pd_h["complete_case_n"] < pd_h["total_rows"]
-        ver_bvz = vv.verify_outputs(bvz_out)
-        assert ver_bvz["overall_passed"], f"bvz 核验失败: {ver_bvz}"
-        print(f"[PASS] 4. 空vs零/全缺失组/NULL分组/per_group OLS/日期轴/SQLite 只读通过（{len(ver_bvz['checks'])}/{len(ver_bvz['checks'])}）")
-
-        # 5. Concrete(1030) 与 Iris(150 UTF-16 无 BOM) --auto 闭环（含歧义披露）
-        conc_in, conc_work, conc_out = root / "c_in", root / "c_work", root / "c_out"
+        # 测试 2：Concrete 仿真（1030 行纯连续）--auto 一键全流程
+        conc_in, conc_work, conc_out = root / "conc_in", root / "conc_work", root / "conc_out"
         conc_in.mkdir()
         _make_concrete_csv(conc_in / "concrete.csv", 1030)
-        vc.save_json(conc_in / "case.json", {"case_id": "sim-concrete-v3", "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"}})
-        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto", "--input-dir", str(conc_in), "--work-dir", str(conc_work), "--out-dir", str(conc_out), "--force-stdlib"])
-        assert r.returncode == 0 and vc.load_json(conc_out / "verification_report.json")["overall_passed"], r.stdout + r.stderr
-        # 验证散点默认 regression_mode == 'pooled'（恢复 v2 高分默认 OLS 拟合线+95%CI）
-        conc_trace = vc.load_json(conc_out / "plot_data_trace.json")
-        assert conc_trace["panels"][0]["regression_mode"] == "pooled"
-        assert conc_trace["panels"][0]["regression"].get("valid") is True
+        vc.save_json(conc_in / "case.json", {
+            "case_id": "sim-concrete-1030",
+            "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"},
+        })
+        (conc_in / "task.md").write_text("请使用 Nature 双栏规格分析混凝土抗压强度与组分关系。", encoding="utf-8")
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(conc_in), "--work-dir", str(conc_work), "--out-dir", str(conc_out), "--force-stdlib"])
+        assert r.returncode == 0, f"Concrete --auto 失败:\n{r.stdout}\n{r.stderr}"
+        ver_conc = vc.load_json(conc_out / "verification_report.json")
+        assert ver_conc["overall_passed"], f"Concrete 核验未通过: {ver_conc}"
+        res_conc = vc.load_json(conc_out / "result.json")
+        assert res_conc["case_id"] == "sim-concrete-1030" and res_conc["verification_passed"] is True
+        print(f"[PASS] Concrete 仿真（1030 行）--auto 闭环通过（{len(ver_conc['checks'])}/{len(ver_conc['checks'])} 检查）")
 
-        iris_in, iris_work, iris_out = root / "i_in", root / "i_work", root / "i_out"
+        # 测试 3：Iris 仿真（150 行 UTF-16 无 BOM + 3 分组 + BH-FDR）--auto 全流程
+        iris_in, iris_work, iris_out = root / "iris_in", root / "iris_work", root / "iris_out"
         iris_in.mkdir()
-        _make_iris_utf16_csv(iris_in / "iris.csv", encoding="utf-16-le")
-        vc.save_json(iris_in / "case.json", {"case_id": "sim-iris-v3", "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"}})
-        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto", "--input-dir", str(iris_in), "--work-dir", str(iris_work), "--out-dir", str(iris_out), "--force-stdlib"])
-        assert r.returncode == 0 and vc.load_json(iris_out / "verification_report.json")["overall_passed"], r.stdout + r.stderr
-        print("[PASS] 5. Concrete(1030) 与 Iris(150 UTF-16) --auto 闭环通过（默认 pooled OLS + 95%CI）")
+        _make_iris_utf16_csv(iris_in / "iris_bezdek.csv", encoding="utf-16-le")
+        vc.save_json(iris_in / "case.json", {
+            "case_id": "sim-iris-150-u16",
+            "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "trace_path": "str", "verification_passed": "bool"},
+        })
+        (iris_in / "task.md").write_text("请按 Science 双栏规格可视化三类鸢尾花差异，标注误差棒为标准误。", encoding="utf-8")
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(iris_in), "--work-dir", str(iris_work), "--out-dir", str(iris_out), "--force-stdlib"])
+        assert r.returncode == 0, f"Iris --auto 失败:\n{r.stdout}\n{r.stderr}"
+        spec_iris = vc.load_json(iris_out / "viz_spec_applied.json")
+        assert spec_iris["journal"] == "science" and spec_iris["statistical_notes"]["error_bar"] == "se"
+        ver_iris = vc.load_json(iris_out / "verification_report.json")
+        assert ver_iris["overall_passed"], f"Iris 核验未通过: {ver_iris}"
+        print(f"[PASS] Iris 仿真（150 行 UTF-16 无 BOM + Science/SE + BH-FDR）--auto 闭环通过（{len(ver_iris['checks'])}/{len(ver_iris['checks'])}）")
 
-        # 6. 负向篡改拦截（篡改 true_zero_count、篡改统计量、篡改报告、jet、截断柱）
-        t_fp = bvz_out / "plot_data_trace.json"
-        orig_t = t_fp.read_text(encoding="utf-8")
-        bad_t = json.loads(orig_t)
-        bad_t["panels"][0]["true_zero_count"] = 99
-        vc.save_json(t_fp, bad_t)
-        assert not vv.verify_outputs(bvz_out)["overall_passed"], "篡改 true_zero_count 未被拦截！"
-        t_fp.write_text(orig_t, encoding="utf-8")
+        # 测试 4：Wine 仿真（178 行 SQLite 只读库 + 中文提示 + 13 连续特征）--auto 全流程
+        wine_in, wine_work, wine_out = root / "wine_in", root / "wine_work", root / "wine_out"
+        wine_in.mkdir()
+        db_fp = wine_in / "wine.sqlite"
+        _make_wine_sqlite(db_fp)
+        vc.save_json(wine_in / "case.json", {
+            "case_id": "sim-wine-sqlite-178",
+            "output_contract": {"summary": "str", "figures": "list", "captions": "dict", "verification_passed": "bool"},
+        })
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(wine_in), "--work-dir", str(wine_work), "--out-dir", str(wine_out), "--force-stdlib"])
+        assert r.returncode == 0, f"Wine SQLite --auto 失败:\n{r.stdout}\n{r.stderr}"
+        ver_wine = vc.load_json(wine_out / "verification_report.json")
+        assert ver_wine["overall_passed"], f"Wine SQLite 核验未通过: {ver_wine}"
+        print(f"[PASS] Wine SQLite 仿真（178 行）--auto 闭环通过（{len(ver_wine['checks'])}/{len(ver_wine['checks'])}）")
 
-        rep_fp = bvz_out / "viz_report.md"
-        orig_r = rep_fp.read_text(encoding="utf-8")
-        rep_fp.write_text(orig_r.replace("`16`", "`999`"), encoding="utf-8")
-        assert not vv.verify_outputs(bvz_out)["overall_passed"], "篡改 viz_report.md 未被拦截！"
-        rep_fp.write_text(orig_r, encoding="utf-8")
+        # 测试 5：SQLite 写操作与多语句拦截
+        for bad_sql in ("DROP TABLE wine_samples;", "SELECT * FROM wine_samples; DELETE FROM wine_samples;"):
+            try:
+                vc.validate_readonly_sql(bad_sql)
+                raise AssertionError(f"SQLite 危险查询未被拦截: {bad_sql}")
+            except ValueError:
+                pass
+        print("[PASS] SQLite 只读安全拦截通过")
 
-        bad_spec = json.loads(json.dumps(spec))
+        # 测试 6：负向篡改拦截（统计量篡改 + 报告篡改 + 反模式 + 对数轴含 <=0）
+        trace_fp = wine_out / "plot_data_trace.json"
+        orig_trace = trace_fp.read_text(encoding="utf-8")
+        tampered = json.loads(orig_trace)
+        tampered["panels"][0]["n_valid"] = 9999
+        vc.save_json(trace_fp, tampered)
+        assert not vv.verify_outputs(wine_out)["overall_passed"], "篡改 plot_data_trace.json 未被拦截！"
+        trace_fp.write_text(orig_trace, encoding="utf-8")
+
+        rep_fp = wine_out / "viz_report.md"
+        orig_rep = rep_fp.read_text(encoding="utf-8")
+        rep_fp.write_text(orig_rep.replace("`178`", "`999`"), encoding="utf-8")
+        assert not vv.verify_outputs(wine_out)["overall_passed"], "篡改 viz_report.md 未被拦截！"
+        rep_fp.write_text(orig_rep, encoding="utf-8")
+
+        bad_spec = json.loads(json.dumps(spec_iris))
         bad_spec["palette"] = "jet"
-        assert not pv.audit_spec(bad_spec)["valid"]
-        print("[PASS] 6. 全部负向篡改与反模式拦截通过（true_zero_count / report / jet）")
+        assert not pv.audit_spec(bad_spec)["valid"], "jet 彩虹色标未被拦截！"
 
-    print("\nALL V3 SELF-TESTS PASSED.")
+        log_spec = json.loads(json.dumps(vc.load_json(conc_out / "viz_spec_applied.json")))
+        log_spec["panels"][0]["x"] = "Slag_kg_m3"
+        log_spec["panels"][0]["x_scale"] = "log"
+        assert not pv.audit_spec(log_spec)["valid"], "含 0 对数轴未被拦截！"
+
+        bar_spec = json.loads(json.dumps(spec_iris))
+        for p in bar_spec["panels"]:
+            if p["chart_type"] == "summary_bar":
+                p["y_baseline"] = 1.5
+        if any(p["chart_type"] == "summary_bar" for p in bar_spec["panels"]):
+            assert not pv.audit_spec(bar_spec)["valid"], "截断柱基线未被拦截！"
+        print("[PASS] 全部负向拦截通过（统计量篡改 / 报告篡改 / jet / 对数含0 / 截断柱基线）")
+
+        # 测试 7：极小样本（n=4/组）+ 真值 0 + 缺失 + 哨兵语义分离 + 物理印刷字号
+        small_in, small_work, small_out = root / "small_in", root / "small_work", root / "small_out"
+        small_in.mkdir()
+        small_csv = small_in / "small_zh.csv"
+        small_csv.write_text(
+            "组别,浓度_mg_L\n对照,0\n对照,1.2\n对照,NA\n对照,-999\n对照,2.1\n对照,1.8\n处理,5.2\n处理,6.1\n处理,5.8\n处理,6.4\n",
+            encoding="utf-8-sig",
+        )
+        r = _run([py, "-B", str(SCRIPTS_DIR / "render_viz.py"), "--auto",
+                  "--input-dir", str(small_in), "--work-dir", str(small_work), "--out-dir", str(small_out), "--force-stdlib"])
+        assert r.returncode == 0, f"极小样本 --auto 失败:\n{r.stdout}\n{r.stderr}"
+        insp_s = vc.load_json(small_work / "inspection_report.json")
+        c_prof = next(c for c in insp_s["datasets"][0]["columns"] if c["name"] == "浓度_mg_L")
+        assert c_prof["counts"]["true_zero"] == 1 and c_prof["counts"]["missing"] == 1 and c_prof["counts"]["sentinel_numeric"] == 1
+        ver_s = vc.load_json(small_out / "verification_report.json")
+        assert ver_s["overall_passed"], f"极小样本核验失败: {ver_s}"
+        print("[PASS] 极小样本（中文/BOM/真值0/缺失/哨兵/SVG印刷字号下限）--auto 闭环通过")
+
+    print("\nALL V2 SELF-TESTS PASSED.")
     return 0
 
 

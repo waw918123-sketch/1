@@ -396,6 +396,10 @@ def write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def sanitize_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", name).strip("_") or "item"
+
+
 def normalize_ref_id(raw: str) -> str:
     """将 Figure 1 / Fig.1 / 图 1 归一化为便于对账的标准 ID。"""
     s = raw.strip()
@@ -459,9 +463,14 @@ def normalize_number_token(raw: str) -> str:
 
 
 def extract_quant_numbers(text: str) -> list[str]:
-    """提取定量数值（含单位、百分比、小数、误差与 p/R² 表达式）。"""
+    """提取定量数值（含单位、百分比、小数、误差与 p/R² 表达式），跳过图表/公式引用号（如 Fig. 2a）。"""
+    src = text or ""
+    ref_spans = [rm.span() for rm in REF_ID_RE.finditer(src)]
     found: list[str] = []
-    for m in QUANT_NUMBER_RE.finditer(text or ""):
+    for m in QUANT_NUMBER_RE.finditer(src):
+        ms, me = m.span(1)
+        if any(ms < re_ and me > rs for rs, re_ in ref_spans):
+            continue
         val = re.sub(r"\s+", " ", m.group(1).strip())
         # 排除明显年份/章节号如 2.1（只保留有单位、%、p=、±、或不是独立小节编号的）
         if val and val not in found:

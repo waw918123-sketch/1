@@ -272,132 +272,6 @@ def test_edge_empty_and_single_row(root: Path) -> None:
     assert verify_pipeline.verify_output(out_o)["overall_passed"]
 
 
-def test_v4_targeted_fixes_and_nonblocking_warnings(root: Path) -> None:
-    # 1. UTF-16 LE BOM + 千分位小数 + 空串/NA 与真值 0 严格区分 + 含 "nan" 子串的列名("finance")不误报
-    in_u16 = root / "u16_in"
-    out_u16 = root / "u16_out"
-    in_u16.mkdir()
-    csv_u16 = in_u16 / "utf16_finance.csv"
-    rows = [
-        ["sample_id", "group", "finance"],
-        ["S1", "alpha", "0"],
-        ["S2", "alpha", "0.0"],
-        ["S3", "alpha", "1,234.56"],
-        ["S4", "beta", ""],
-        ["S5", "beta", "NA"],
-        ["S6", "beta", "2,000.50"],
-        ["S7", "beta", "100"],
-        ["S8", "alpha", "50"],
-    ]
-    buf = "\n".join(",".join(f'"{c}"' if "," in c else c for c in r) for r in rows) + "\n"
-    csv_u16.write_bytes(buf.encode("utf-16"))
-
-    # 自定义 output_contract 含元说明键（description/notes/format/schema_version/required_files）
-    case_u16 = in_u16 / "case.json"
-    case_u16.write_text(json.dumps({
-        "case_id": "V4-U16-001",
-        "output_contract": {
-            "description": "元说明，不应被当作 result.json 必选键",
-            "notes": "仅用于描述格式",
-            "format": "json",
-            "schema_version": "1.0",
-            "required_files": ["result.json", "analysis_report.md"],
-            "status": "completed|partial|failed",
-            "summary": "string",
-            "sources": "list",
-            "uncertainty": "list",
-        },
-    }, ensure_ascii=False), encoding="utf-8")
-
-    insp_u16 = root / "insp_u16.json"
-    res_u16 = out_u16 / "result.json"
-    assert step_ingest.main(["--input-dir", str(in_u16), "--out", str(insp_u16), "--init-result", str(res_u16)]) == 0
-    skel = json.loads(res_u16.read_text(encoding="utf-8"))
-    assert skel["case_id"] == "V4-U16-001"
-    # 元说明键不得污染骨架；真实业务键必须保留
-    for meta_k in ("description", "notes", "format", "schema_version", "required_files"):
-        assert meta_k not in skel, f"meta key leaked into skeleton: {meta_k}"
-    for real_k in ("status", "summary", "sources", "uncertainty"):
-        assert real_k in skel
-
-    spec_u16 = root / "spec_u16.json"
-    spec_u16.write_text(json.dumps({
-        "case_id": "V4-U16-001",
-        "input": {"path": str(csv_u16), "kind": "tabular", "expected_sha256": step_ingest.sha256_file(csv_u16)},
-        "cleaning": {"primary_key": ["sample_id"], "keep_zero_as_numeric": True, "never_impute_missing": True},
-        "analysis": {"group_column": "group", "target_column": "finance"},
-        "visualization": {"enabled": True, "max_histograms": 1, "max_boxplots": 1, "heatmap": False},
-        "output": {"dir": str(out_u16)},
-    }, ensure_ascii=False), encoding="utf-8")
-    step_pipeline.run_pipeline(spec_u16, out_dir_override=out_u16)
-
-    clean_u16 = json.loads((out_u16 / "cleaning_report.json").read_text(encoding="utf-8"))
-    assert "sample_id" in clean_u16["primary_key"], "UTF-16 BOM leaked into header"
-    cq = clean_u16["column_quality"]["finance"]["status_counts"]
-    assert cq.get("true_zero") == 2 and cq.get("missing") == 2 and cq.get("ok") == 4, cq
-
-    # 非致命告警（例如 partial 状态、缺 matplotlib）不阻断 verify_pipeline 退出码 0
-    rc = verify_pipeline.main(["--out-dir", str(out_u16), "--case-json", str(case_u16), "--result-json", str(res_u16)])
-    assert rc == 0, "non-fatal warnings must not block exit code 0"
-    vr_u16 = json.loads((out_u16 / "verification_report.json").read_text(encoding="utf-8"))
-    assert vr_u16["overall_passed"] and any(w["code"] == "result_status_partial" and not w["blocking"] for w in vr_u16["warnings"])
-
-    # 缺少 result.json case_id 必须阻断
-    bad_cid = root / "bad_cid.json"
-    bad_obj = dict(skel)
-    bad_obj.pop("case_id")
-    bad_cid.write_text(json.dumps(bad_obj, ensure_ascii=False), encoding="utf-8")
-    vr_cid = verify_pipeline.verify_output(out_u16, case_json=case_u16, result_json=bad_cid)
-    assert not vr_cid["overall_passed"] and any(c["check"] == "result_case_id_match" and not c["passed"] for c in vr_cid["checks"])
-
-    # 2. SVG 若出现真实独立 NaN 仍必须拦截
-    hist_svg = out_u16 / "figures" / "hist_finance.svg"
-    orig_svg = hist_svg.read_text(encoding="utf-8")
-    hist_svg.write_text(orig_svg.replace("</svg>", "<text>NaN</text></svg>"), encoding="utf-8")
-    vr_nan = verify_pipeline.verify_output(out_u16)
-    assert not vr_nan["overall_passed"] and any(c["check"] == "svg_charts_valid" and not c["passed"] for c in vr_nan["checks"])
-    hist_svg.write_text(orig_svg, encoding="utf-8")
-
-    # 3. SQLite load_extension 拦截 + authorizer 拒绝直写 + BLOB 列不崩溃
-    blob_db = root / "blob.sqlite"
-    conn = sqlite3.connect(str(blob_db))
-    try:
-        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val REAL, raw BLOB)")
-        conn.execute("INSERT INTO items VALUES (1, 3.5, ?)", (b"\x00\x01\x02",))
-        conn.execute("INSERT INTO items VALUES (2, 0.0, ?)", (b"\xff\xfe",))
-        conn.commit()
-    finally:
-        conn.close()
-    ro_conn = step_ingest.open_sqlite_readonly(blob_db)
-    try:
-        blocked = False
-        try:
-            ro_conn.execute("INSERT INTO items VALUES (3, 1.0, NULL)")
-        except sqlite3.DatabaseError:
-            blocked = True
-        assert blocked, "authorizer/readonly failed to block INSERT"
-    finally:
-        ro_conn.close()
-
-    blob_out = root / "blob_out"
-    blob_spec = root / "blob_spec.json"
-    blob_spec.write_text(json.dumps({
-        "case_id": "V4-BLOB-001",
-        "input": {"path": str(blob_db), "kind": "sqlite", "sqlite_table": "items"},
-        "sql_queries": [
-            {"name": "select_blob", "sql": "SELECT id, val, raw FROM items ORDER BY id"},
-            {"name": "block_ext", "sql": "SELECT load_extension('evil.so')"},
-            {"name": "block_pragma", "sql": "SELECT 1 WHERE 1=1; PRAGMA user_version = 1"},
-        ],
-        "output": {"dir": str(blob_out)},
-    }), encoding="utf-8")
-    step_pipeline.run_pipeline(blob_spec, out_dir_override=blob_out)
-    sa = json.loads((blob_out / "sql_audit.json").read_text(encoding="utf-8"))
-    assert len(sa["query_results"]) == 1 and sa["query_results"][0]["preview_rows"][0][2] == "<BLOB:3B>"
-    assert len(sa["blocked_queries"]) == 2
-    assert verify_pipeline.verify_output(blob_out)["overall_passed"]
-
-
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -405,8 +279,7 @@ def main() -> int:
         test_csv_e2e_and_negative_audits(root)
         test_sqlite_readonly_and_block_writes(root)
         test_edge_empty_and_single_row(root)
-        test_v4_targeted_fixes_and_nonblocking_warnings(root)
-    print("[self_test] ALL TESTS PASSED (stat_math, csv_e2e, sqlite_readonly_block, edge_cases, 4_negative_tamper_checks, idempotency, v4_fixes_and_warnings)")
+    print("[self_test] ALL TESTS PASSED (stat_math, csv_e2e, sqlite_readonly_block, edge_cases, 4_negative_tamper_checks, idempotency)")
     return 0
 
 

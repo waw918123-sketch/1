@@ -183,13 +183,15 @@ def verify_series(
         out_name = str(fig.get("output_filename") or f"{fid}.svg")
         if not out_name.lower().endswith(".svg"):
             out_name = f"{Path(out_name).stem}.svg"
-        svg_path = figures_dir / out_name
+        out_posix = out_name.replace("\\", "/").lstrip("./")
+        base_out_dir = result_path.parent if result_path is not None else figures_dir.parent
+        svg_path = (base_out_dir / out_posix) if "/" in out_posix else (figures_dir / out_posix)
         raw_nodes = fig.get("nodes") or fig.get("objects") or []
         raw_edges = fig.get("edges") or fig.get("links") or fig.get("relations") or []
         fig_src = str(fig.get("source_file") or "").strip()
         if not svg_path.is_file() or svg_path.stat().st_size == 0:
             # 纯位图或待生图说明项（无结构化 nodes、非 SVG 源图、契约未强制要求此 SVG）优雅放行
-            svg_rel_cand = f"{figures_dir.name}/{out_name}"
+            svg_rel_cand = out_posix if "/" in out_posix else f"{figures_dir.name}/{out_posix}"
             svg_is_required = out_name in contract_req_names or svg_rel_cand in contract_req_set
             has_same_stem_png = svg_path.with_suffix(".png").is_file()
             if (not raw_nodes) and (not fig_src.lower().endswith(".svg")) and (not svg_is_required or has_same_stem_png):

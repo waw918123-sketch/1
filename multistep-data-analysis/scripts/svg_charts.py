@@ -76,7 +76,7 @@ def render_histogram(values: Sequence[float], col_name: str, out_path: Path, bin
     pw, ph = w - pl - pr, h - pt - pb
     max_c = max(counts) if counts else 1
     desc = stat_math.describe(clean)
-    sd_txt = _fmt_tick(desc["sd"]) if desc["sd"] is not None else "NA"
+    sd_txt = "NA" if desc["sd"] is None else _fmt_tick(desc["sd"])
     subtitle = f"n={n} | mean={_fmt_tick(desc['mean'])} | median={_fmt_tick(desc['median'])} | SD={sd_txt}"
     lines = _svg_header(w, h, f"Distribution: {col_name}", subtitle)
     lines.append(f'<line x1="{pl}" y1="{pt + ph}" x2="{pl + pw}" y2="{pt + ph}" stroke="#374151" stroke-width="1.2"/>')

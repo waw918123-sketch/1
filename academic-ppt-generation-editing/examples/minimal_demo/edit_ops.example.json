@@ -1,9 +1,0 @@
-{
-  "_notice": "合成示例，非正式测试案例（仅演示 edit_ops.json 格式）",
-  "reason": "合成示例：压缩第 2 页、改第 3 页备注与表格文本",
-  "operations": [
-    {"op": "compress_bullets", "slide_index": 2, "max_bullets": 4, "max_chars_per_bullet": 42},
-    {"op": "retarget_audience", "slide_index": 3, "audience": "评审专家", "custom_framing": "回应公平基线与显存限制。"},
-    {"op": "replace_text", "slide_index": 3, "find": "6.8 GB", "replace": "6.8 GB (baseline)"}
-  ]
-}

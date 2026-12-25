@@ -35,6 +35,7 @@ from ppt_common import (
     normalize_number_token,
     normalize_ref_id,
     read_json_safe,
+    read_text_safe,
     sha256_file,
     utc_now_iso,
     write_json,
@@ -214,7 +215,6 @@ def verify_all(
     broken_rels: list[str] = []
     missing_ct_parts: list[str] = []
     missing_notes: list[int] = []
-    short_notes: list[int] = []
     layout_overflows: list[str] = []
     font_too_small: list[str] = []
     missing_ea_font_runs: list[str] = []
@@ -315,10 +315,8 @@ def verify_all(
                             if nroot is not None:
                                 notes_txt = _extract_notes_text(nroot)
                             break
-                if not notes_txt.strip():
+                if len(notes_txt.strip()) < 15:
                     missing_notes.append(idx)
-                elif len(notes_txt.strip()) < 15:
-                    short_notes.append(idx)
 
                 # 文本框溢出、最小字号与 CJK 字体/XML 顺序检查
                 for rpr in sroot.findall(".//a:rPr", NS):
@@ -364,13 +362,7 @@ def verify_all(
             add_check(
                 "notes_slides_present",
                 not missing_notes,
-                "全部幻灯片均包含非空演讲备注。" if not missing_notes else f"以下页面缺失演讲备注: {missing_notes}",
-            )
-            add_check(
-                "notes_length_hint",
-                not short_notes,
-                "全部演讲备注长度正常。" if not short_notes else f"以下页面演讲备注较短(<15字符，建议补充过渡与要点): {short_notes}",
-                severity="warn",
+                "全部幻灯片均包含非空演讲备注。" if not missing_notes else f"以下页面缺失或备注过短: {missing_notes}",
             )
     except zipfile.BadZipFile as exc:
         add_check("pptx_zip_crc", False, f"无效 ZIP/PPTX 文件: {exc}")
@@ -389,29 +381,21 @@ def verify_all(
         f"页数合规: {slide_count} <= {max_slides}。" if slide_count <= int(max_slides) else f"超出页数上限: 实际 {slide_count} 页 > 上限 {max_slides} 页。",
     )
 
-    # 4. 演讲备注与页内文字去重检查（几乎照抄阻断 ERROR；轻度术语重合仅提示 WARNING）
+    # 4. 演讲备注与页内文字去重检查（防复制粘贴）
     high_overlap_slides: list[str] = []
-    warn_overlap_slides: list[str] = []
     for rec in slide_records:
         # 封面文字少，放宽检查；其余页严格执行
         if rec["slide_number"] == 1 and len(rec["main_text"]) < 80:
             continue
         ov = rec["overlap"]
-        desc = f"slide {rec['slide_number']}(j={ov['jaccard']}, c={ov['containment']}, exact={ov['exact_line_ratio']})"
-        if ov["jaccard"] >= 0.70 or ov["containment"] >= 0.90 or ov["exact_line_ratio"] >= 0.65:
-            high_overlap_slides.append(desc)
-        elif ov["jaccard"] >= 0.58 or ov["containment"] >= 0.72:
-            warn_overlap_slides.append(desc)
+        if ov["jaccard"] >= 0.58 or ov["containment"] >= 0.72 or ov["exact_line_ratio"] >= 0.65:
+            high_overlap_slides.append(
+                f"slide {rec['slide_number']}(j={ov['jaccard']}, c={ov['containment']}, exact={ov['exact_line_ratio']})"
+            )
     add_check(
         "notes_deduplication",
         not high_overlap_slides,
-        "全部演讲备注均未照抄页内文字。" if not high_overlap_slides else f"演讲备注几乎照抄页内文字: {high_overlap_slides}",
-    )
-    add_check(
-        "notes_overlap_hint",
-        not warn_overlap_slides,
-        "无轻度备注重合告警。" if not warn_overlap_slides else f"备注与页内文字有轻度术语重合（不阻断）: {warn_overlap_slides}",
-        severity="warn",
+        "全部演讲备注均与页内文字有效分离。" if not high_overlap_slides else f"演讲备注疑似照抄页内文字: {high_overlap_slides}",
     )
 
     # 5. evidence_map 覆盖 + 图表编号存在性 + 定量数值保真对账
@@ -494,13 +478,7 @@ def verify_all(
                 if tok and not is_grounded_num(tok):
                     hallucinated_nums.append(f"evidence_map slide {r.get('slide_number')}: {tok}")
         for rec in slide_records:
-            # 剥离明确的章节/页码/版本引用前缀，避免如 "Section 3.2" / "v1.0" 误报为定量数字篡改
-            scrubbed = re.sub(
-                r"(?i)\b(?:section|sec\.?|chapter|ch\.?|v|ver\.?|version|p\.?)\s*\d+(?:\.\d+)*\b|§\s*\d+(?:\.\d+)*",
-                " ",
-                rec["main_text"],
-            )
-            for qn in extract_quant_numbers(scrubbed):
+            for qn in extract_quant_numbers(rec["main_text"]):
                 if not is_grounded_num(qn):
                     hallucinated_nums.append(f"slide {rec['slide_number']}: {qn}")
         hallucinated_nums = sorted(set(hallucinated_nums))
@@ -562,48 +540,29 @@ def verify_all(
         add_check("result_json_contract", False, f"缺失 {result_path}")
 
     if render_rep_path.exists():
-        def _path_exists(p_str: str) -> bool:
-            if not p_str:
-                return False
-            pp = Path(p_str)
-            return pp.exists() or (not pp.is_absolute() and (out_dir / pp).exists())
-
         rrep = read_json_safe(render_rep_path)
         rs = rrep.get("render_status", "")
         honest = True
         detail = f"render_status={rs}"
         if rs == "rendered_pdf_and_png":
-            pdf_ok = _path_exists(str(rrep.get("pdf_path") or ""))
-            pngs = rrep.get("png_paths") or []
-            pngs_ok = bool(pngs) and all(_path_exists(str(p)) for p in pngs)
+            pdf_ok = bool(rrep.get("pdf_path")) and Path(rrep["pdf_path"]).exists()
+            pngs_ok = bool(rrep.get("png_paths")) and all(Path(p).exists() for p in rrep["png_paths"])
             if not (pdf_ok and pngs_ok):
                 honest = False
                 detail = "声明 rendered_pdf_and_png 但实际 PDF 或 PNG 文件缺失！"
         elif rs == "rendered_pdf_only":
-            if not _path_exists(str(rrep.get("pdf_path") or "")):
+            if not (rrep.get("pdf_path") and Path(rrep["pdf_path"]).exists()):
                 honest = False
                 detail = "声明 rendered_pdf_only 但实际 PDF 文件缺失！"
         elif rs == "unavailable_fallback_svg":
-            svgs = rrep.get("fallback_svg_paths") or []
-            svgs_ok = bool(svgs) and all(_path_exists(str(p)) for p in svgs)
+            svgs_ok = bool(rrep.get("fallback_svg_paths")) and all(Path(p).exists() for p in rrep["fallback_svg_paths"])
             if not svgs_ok:
                 honest = False
                 detail = "声明 unavailable_fallback_svg 但 SVG 线框文件缺失！"
+        if honest and rrep.get("overview_png_path") and not Path(rrep["overview_png_path"]).exists():
+            honest = False
+            detail = f"声明 overview_png_path 但文件缺失: {rrep['overview_png_path']}"
         add_check("render_status_honesty", honest, detail)
-        ov_p = str(rrep.get("overview_png_path") or "")
-        add_check(
-            "overview_png_present",
-            (not ov_p) or _path_exists(ov_p),
-            "总览图可用或未启用。" if ((not ov_p) or _path_exists(ov_p)) else f"总览图缺失（非必需，不阻断）: {ov_p}",
-            severity="warn",
-        )
-        miss_fonts = rrep.get("missing_fonts") or []
-        add_check(
-            "render_missing_fonts",
-            not miss_fonts,
-            "无缺失字体告警。" if not miss_fonts else f"存在字体缺失/替代风险（不阻断）: {miss_fonts}",
-            severity="warn",
-        )
     else:
         add_check("render_status_honesty", True, "未提供 render_report.json，跳过渲染诚实性检查。", severity="warn")
 
@@ -654,8 +613,6 @@ def main() -> int:
     print(f"[verify_deck] overall_passed={rep['overall_passed']}, errors={rep['error_count']}, warnings={rep['warning_count']}")
     for e in rep["errors"]:
         print(f"  ERROR: {e}")
-    for w in rep["warnings"][:5]:
-        print(f"  WARNING (non-blocking): {w}")
     return 0 if rep["overall_passed"] else 1
 
 

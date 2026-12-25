@@ -13,11 +13,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -33,7 +33,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from build_deck import _try_write_pptx_python_pptx, _write_pptx_from_scratch_stdlib, run_auto_pipeline
 from extract_paper import extract_all, extract_pdf_pages
 from ppt_common import detect_cjk_and_latin_fonts, detect_tools
-from render_and_preview import analyze_pngs_and_build_overview, render_deck
+from render_and_preview import analyze_pngs_and_build_overview
 from verify_deck import verify_all
 
 SYNTHETIC_PAPER_MD = """# Sparse-Adaptive Spectral Fusion for Fast Battery SOH Forecasting
@@ -503,86 +503,6 @@ def run_all_tests() -> None:
         finfo = detect_cjk_and_latin_fonts(force_refresh=True)
         _assert(bool(finfo.get("latin")) and bool(finfo.get("ea")) and bool(finfo.get("cs")), f"边界 4 字体探测字段缺失: {finfo}")
         print(f"[PASS] 边界 4（字体探测）: latin={finfo['latin']}, ea={finfo['ea']}, source={finfo['source']}")
-        passed += 1
-
-        # ---- v4 断言 1：非致命启发式告警不阻断 verify_deck.py 返回退出码 0 ----
-        warn_ok = root / "warn_nonblocking"
-        _copy_case_outputs(out1, warn_ok)
-        pptx_w = warn_ok / "presentation.pptx"
-        with zipfile.ZipFile(pptx_w, "r") as zf:
-            s2_raw = zf.read("ppt/slides/slide2.xml").decode("utf-8")
-            n2_raw = zf.read("ppt/notesSlides/notesSlide2.xml").decode("utf-8")
-            s3_raw = zf.read("ppt/slides/slide3.xml").decode("utf-8")
-            n3_raw = zf.read("ppt/notesSlides/notesSlide3.xml").decode("utf-8")
-        # 1) 注入 Section 3.2（防 numeric_fidelity 误判）+ 触发启发式溢出 + 低于 8.5pt 字号 + 缺失 a:ea/rPr 顺序差异
-        extra_sp = (
-            '<p:sp><p:nvSpPr><p:cNvPr id="900" name="WarnTestBox"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
-            '<p:spPr><a:xfrm><a:off x="558800" y="1270000"/><a:ext cx="1270000" cy="254000"/></a:xfrm>'
-            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>'
-            '<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>'
-            '<a:p><a:r><a:rPr lang="zh-CN" sz="800"><a:latin typeface="Arial"/><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr>'
-            '<a:t>中文样式提醒 Section 3.2 足够长的启发式溢出测试文本用于触发非致命告警</a:t></a:r></a:p>'
-            '</p:txBody></p:sp>'
-        )
-        _rewrite_zip_entry(pptx_w, "ppt/slides/slide2.xml", s2_raw.replace("</p:spTree>", extra_sp + "</p:spTree>", 1).encode("utf-8"))
-        # 2) 将第 2 页备注改为非空短提示语（<15字符，应仅告警不阻断）
-        n2_short, n_ok = re.subn(
-            r'(<p:ph[^>]*type="body"[^>]*/>.*?(?:<p:spPr/>|</p:spPr>)<p:txBody>.*?<a:lstStyle/>).*?(</p:txBody>)',
-            lambda m: m.group(1) + '<a:p><a:r><a:rPr lang="en-US" sz="1200"/><a:t>Brief note.</a:t></a:r></a:p>' + m.group(2),
-            n2_raw, count=1, flags=re.S,
-        )
-        _assert(n_ok == 1, "未能构造短备注告警用例")
-        _rewrite_zip_entry(pptx_w, "ppt/notesSlides/notesSlide2.xml", n2_short.encode("utf-8"))
-        # 3) 构造第 3 页轻度术语重合备注（每行插入词打断整句照抄，仅 trigger warn 不阻断）
-        s3_root = ET.fromstring(s3_raw.encode("utf-8"))
-        ns3 = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main", "p": "http://schemas.openxmlformats.org/presentationml/2006/main"}
-        s3_words: list[str] = []
-        for sp in s3_root.findall(".//p:sp", ns3):
-            cnv = sp.find("p:nvSpPr/p:cNvPr", ns3)
-            if cnv is not None and cnv.attrib.get("name") in ("SlideNumber", "EvidenceFooter", "RoleBadge", "DeckHeaderTag"):
-                continue
-            tx = sp.find("p:txBody", ns3)
-            if tx is not None:
-                for t in tx.findall(".//a:t", ns3):
-                    if t.text:
-                        s3_words.extend(re.findall(r"[A-Za-z0-9]+", t.text))
-        bridged: list[str] = []
-        for wi, w in enumerate(s3_words):
-            bridged.append(w)
-            if wi % 4 == 2:
-                bridged.append("commentary")
-        bridged_xml = " ".join(bridged + ["context", "transition", "framing", "guidance"]).replace("&", "&amp;")
-        n3_mod, n3_ok = re.subn(
-            r'(<p:ph[^>]*type="body"[^>]*/>.*?(?:<p:spPr/>|</p:spPr>)<p:txBody>.*?<a:lstStyle/>).*?(</p:txBody>)',
-            lambda m: m.group(1) + f'<a:p><a:r><a:rPr lang="en-US" sz="1200"/><a:t>{bridged_xml}</a:t></a:r></a:p>' + m.group(2),
-            n3_raw, count=1, flags=re.S,
-        )
-        _assert(n3_ok == 1, "未能构造轻度重合备注用例")
-        _rewrite_zip_entry(pptx_w, "ppt/notesSlides/notesSlide3.xml", n3_mod.encode("utf-8"))
-        # 4) 注入缺失的装饰性 overview_png_path 与 missing_fonts
-        rr_w = json.loads((warn_ok / "render_report.json").read_text(encoding="utf-8"))
-        rr_w["overview_png_path"] = str(warn_ok / "preview" / "nonexistent_overview.png")
-        rr_w["missing_fonts"] = ["FakeMissingFont"]
-        (warn_ok / "render_report.json").write_text(json.dumps(rr_w, indent=2), encoding="utf-8")
-        proc_v = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT_DIR / "verify_deck.py"), "--out-dir", str(warn_ok), "--digest", str(digest1), "--case-json", str(cj1), "--input-dir", str(in1), "--out", str(warn_ok / "verification_report.json")],
-            capture_output=True, text=True, timeout=30,
-        )
-        rep_w = json.loads((warn_ok / "verification_report.json").read_text(encoding="utf-8"))
-        _assert(proc_v.returncode == 0 and rep_w["overall_passed"], f"非致命告警不应阻断: rc={proc_v.returncode}, errors={rep_w['errors']}")
-        w_text = "\n".join(rep_w["warnings"])
-        for tag in ("[layout_overflow_check]", "[font_size_floor]", "[cjk_dual_fonts_and_xml_order]", "[overview_png_present]", "[render_missing_fonts]", "[notes_length_hint]", "[notes_overlap_hint]"):
-            _assert(tag in w_text, f"预期非致命告警缺失 {tag}: {rep_w['warnings']}")
-        print(f"[PASS] v4 非致命告警不阻断验证: rc=0, warnings={rep_w['warning_count']}")
-        passed += 1
-
-        # ---- v4 断言 2：无 LibreOffice + 缺失字体诚实降级为 unavailable_fallback_svg ----
-        no_lo_tools = dict(tools, cli_commands={k: ("/mock/fc-list" if k == "fc-list" else "") for k in tools["cli_commands"]}, has_pdf_render_tool=False, has_office_renderer=False, has_font_discovery=True)
-        fake_fc = subprocess.CompletedProcess(args=["fc-list"], returncode=0, stdout="OnlyOtherFont\n", stderr="")
-        with mock.patch("render_and_preview.detect_tools", return_value=no_lo_tools), mock.patch("render_and_preview.subprocess.run", return_value=fake_fc):
-            rr_fb = render_deck(out1 / "presentation.pptx", root / "fallback_pv", root / "fallback_render_report.json")
-        _assert(rr_fb["render_status"] == "unavailable_fallback_svg" and rr_fb["fallback_svg_paths"] and all(Path(p).exists() for p in rr_fb["fallback_svg_paths"]) and rr_fb["missing_fonts"], f"降级异常: {rr_fb}")
-        print(f"[PASS] v4 无渲染器/缺字体诚实降级: status={rr_fb['render_status']}, svgs={len(rr_fb['fallback_svg_paths'])}, missing={len(rr_fb['missing_fonts'])}")
         passed += 1
 
         # ---- 真 python-pptx 实测（含 4:3 模板继承 + 图片 + 三线表 + KPI + 图表 + 备注 + 重开）----

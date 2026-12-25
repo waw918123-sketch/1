@@ -320,8 +320,9 @@ def levene_brown_forsythe(groups: Sequence[Sequence[float]], alpha: float = 0.05
         z_groups.append([abs(x - med) for x in g])
     all_z = [v for g in z_groups for v in g]
     grand_mean = sum(all_z) / total_n
-    ss_between = sum(len(g) * ((sum(g) / len(g)) - grand_mean) ** 2 for g in z_groups)
-    ss_within = sum(sum((v - sum(g) / len(g)) ** 2 for v in g) for g in z_groups)
+    z_means = [sum(g) / len(g) for g in z_groups]
+    ss_between = sum(len(g) * (zm - grand_mean) ** 2 for g, zm in zip(z_groups, z_means))
+    ss_within = sum(sum((v - zm) ** 2 for v in g) for g, zm in zip(z_groups, z_means))
     df1 = k - 1
     df2 = total_n - k
     if ss_within <= 0.0:

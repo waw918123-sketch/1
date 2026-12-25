@@ -34,7 +34,6 @@ from deck_io import (
     atomic_write_json,
     atomic_write_text,
     export_deck_inventory,
-    extract_contract_keys,
     init_result_skeleton,
     parse_pptx,
     probe_environment,
@@ -319,7 +318,17 @@ def _ensure_result_json(
         if case_json_path and case_json_path.exists():
             case_data = safe_read_json(case_json_path)
             doc.setdefault("case_id", str(case_data.get("case_id") or case_data.get("id") or "unknown"))
-            oc_keys, _ = extract_contract_keys(case_data.get("output_contract"))
+            oc = case_data.get("output_contract")
+            oc_keys: list[str] = []
+            if isinstance(oc, dict):
+                if isinstance(oc.get("required_fields"), list):
+                    oc_keys = [str(k) for k in oc["required_fields"]]
+                elif isinstance(oc.get("fields"), dict):
+                    oc_keys = [str(k) for k in oc["fields"].keys()]
+                else:
+                    oc_keys = [str(k) for k in oc.keys()]
+            elif isinstance(oc, list):
+                oc_keys = [str(k) for k in oc]
             for k in oc_keys:
                 doc.setdefault(k, None)
         for req_k in ("sources", "uncertainty", "change_records", "artifacts", "status"):

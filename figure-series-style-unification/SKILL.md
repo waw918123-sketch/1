@@ -38,7 +38,7 @@ python3 -B "$SKILL_DIR/scripts/series_forge.py" --auto \
 1. 读取 `/app/output/prompts_pack.json`（及 `palette_swatch.png` / `series_contact_sheet.png`）。
 2. **第 1 张作视觉锚点**，后续逐张将**锚点图 + 指定素材 + 参考图**作为参考输入调用生图/图编辑工具；原样保留 `global_style_block` 与 `negative_constraints`，**逐字锁定标签、物理单位、对象数量与横纵方向**。
 3. **逐图视觉回读核查**：对比对象/素材、标签/单位（`μM` ≠ `mM`）、色板/亮度与方向；仅对明显偏差图**定向重绘（最多 2 轮）**。
-4. 补跑 `render_series_svg.py --audit-images ... --out-audit /app/output/raster_audit.json` 与 `series_forge.py --audit-only` 刷新审计与联系表。
+4. 仅在有 SVG 稿且同步落盘同名 PNG 时才更新 `result.json` 的 `render_status.png_count`（纯位图无 SVG 场景保持 `0`，避免与 `verify_series.py` 统计口径冲突）；随后运行 `render_series_svg.py --audit-images ... --out-audit /app/output/raster_audit.json` 与 `series_forge.py --audit-only` 刷新审计与联系表。
 
 ### 4. 核对 `result.json` 契约与独立核验通过
 确认 `/app/output/result.json` 保留原始 `case_id` 与全部 `output_contract` 键，且运行退出码为 `0`：

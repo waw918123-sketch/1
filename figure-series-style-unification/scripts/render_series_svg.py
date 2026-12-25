@@ -491,9 +491,14 @@ def _compute_node_layout(fig: dict[str, Any], style_cfg: dict[str, Any]) -> dict
                 positions[n["id"]] = {"x": nx, "y": ny, "w": box_w, "h": box_h}
     else:
         max_per_col = max(len(layers[lv]) for lv in sorted_levels)
-        gap_x = max(28.0, float(style_cfg["canvas_rules"].get("min_node_gap", 36)))
+        fs_edge = float(style_cfg["typography"]["font_sizes"]["edge_label"])
+        max_edge_lbl_w = max((_display_text_width(str(e.get("label") or "").strip(), fs_edge) + 12.0 for e in (fig.get("edges") or []) if str(e.get("label") or "").strip()), default=0.0)
+        min_box_w = min(120.0, (area_w * 0.72) / num_levels)
+        max_gap_x = max(16.0, (area_w - num_levels * min_box_w) / (num_levels - 1)) if num_levels > 1 else 0.0
+        want_gap_x = max(28.0, float(style_cfg["canvas_rules"].get("min_node_gap", 36)), max_edge_lbl_w + 24.0)
+        gap_x = min(want_gap_x, max_gap_x) if num_levels > 1 else 0.0
         raw_box_w = (area_w - gap_x * max(0, num_levels - 1)) / num_levels
-        box_w = min(max(146.0, min(max_text_w + 68.0, raw_box_w)), max(120.0, raw_box_w))
+        box_w = max(40.0, min(max(146.0, min(max_text_w + 68.0, raw_box_w)), raw_box_w))
         box_h = min(110.0, max(78.0, (area_h - 24.0 * max(0, max_per_col - 1)) / max(1, max_per_col)))
         total_w = num_levels * box_w + max(0, num_levels - 1) * gap_x
         start_x = margin + (area_w - total_w) / 2.0
@@ -581,7 +586,8 @@ def render_figure_svg(
         ),
     ]
 
-    # 连线层（绘制在节点下方）
+    # 连线层（线条在节点下方，标签胶囊延迟到节点层之后绘制，避免被节点框遮挡裁切）
+    edge_label_parts: list[str] = []
     for edge in fig.get("edges", []):
         src = positions.get(edge.get("from", ""))
         dst = positions.get(edge.get("to", ""))
@@ -615,11 +621,11 @@ def render_figure_svg(
         elabel = str(edge.get("label") or "").strip()
         if elabel:
             pill_w = max(36.0, _display_text_width(elabel, fs["edge_label"]) + 12.0)
-            parts.append(
+            edge_label_parts.append(
                 f'<rect x="{lx - pill_w / 2:.1f}" y="{ly - 10:.1f}" width="{pill_w:.1f}" height="20" '
                 f'rx="{radius["badge"]}" fill="{pal["background"]}" stroke="{pal["border"]}" stroke-width="{strokes["divider"]}"/>'
             )
-            parts.append(
+            edge_label_parts.append(
                 f'<text x="{lx:.1f}" y="{ly + 4:.1f}" text-anchor="middle" font-family="{escape(font_stack)}" '
                 f'font-size="{fs["edge_label"]}" fill="{pal["text_secondary"]}">{escape(elabel)}</text>'
             )
@@ -702,6 +708,10 @@ def render_figure_svg(
                 icon_shape,
                 node_stroke,
             )
+
+    # 延迟绘制连线标签胶囊（置于节点层之上，确保不被节点框遮挡裁切）
+    if edge_label_parts:
+        parts.extend(edge_label_parts)
 
     # 底部统一图例条（保证全系列一致位置与视觉编码）
     legend_y = h - margin - 26.0
@@ -910,7 +920,8 @@ def normalize_existing_svg(
     ]
     asset_strip_parts: list[str] = []
     if inline_assets and remaining_assets:
-        sy = out_h - margin - 26.0
+        sy_start = out_h - margin - 26.0
+        sy = sy_start
         asset_strip_parts.append('<g id="normalized-asset-strip" data-forge-added="true">')
         asset_strip_parts.append(
             f'<line x1="{margin:.1f}" y1="{sy - 18:.1f}" x2="{out_w - margin:.1f}" y2="{sy - 18:.1f}" '
@@ -921,7 +932,7 @@ def normalize_existing_svg(
             f'font-size="{fs["legend"]}" font-weight="bold" fill="{pal["text_secondary"]}">复用素材:</text>'
         )
         cx_cur = margin + 78.0
-        for aid in remaining_assets:
+        for idx_rem, aid in enumerate(remaining_assets):
             ainfo = assets[aid]
             role = str(ainfo.get("color_role") or "primary")
             ncol = pal.get(role, pal["primary"])
@@ -950,9 +961,15 @@ def normalize_existing_svg(
                 f'font-size="{fs["legend"]}" fill="{pal["text_primary"]}">{escape(lbl)}</text>'
             )
             cx_cur += _display_text_width(lbl, fs["legend"]) + 52.0
-            if cx_cur > out_w - margin - 180:
-                break
+            if idx_rem < len(remaining_assets) - 1 and cx_cur > out_w - margin - 180:
+                cx_cur = margin + 96.0
+                sy += 24.0
         asset_strip_parts.append("</g>")
+        extra_strip_h = max(0.0, sy - sy_start)
+        if extra_strip_h > 0.0:
+            out_h = int(round(out_h + extra_strip_h))
+            if orient == "landscape" and out_w < out_h:
+                out_w = out_h
 
     rules_hash = style_cfg["rules_sha256"]
     op_mode = asset_mapping.get("operation_mode", "init")

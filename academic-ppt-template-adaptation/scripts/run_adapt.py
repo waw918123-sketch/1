@@ -14,14 +14,30 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from adapt_deck import adapt_deck, extract_content_from_pdf_or_txt, extract_content_from_pptx, load_content_json, load_content_markdown  # noqa: E402
+from adapt_deck import (  # noqa: E402
+    adapt_deck,
+    extract_content_from_pdf_or_txt,
+    extract_content_from_pptx,
+    load_content_json,
+    load_content_markdown,
+)
 from audit_consistency import audit_deck, render_deviation_markdown  # noqa: E402
 from inspect_template import inspect_template  # noqa: E402
 from render_verify import render_and_verify  # noqa: E402
 from template_common import (  # noqa: E402
-    NS, REL_TYPE_NOTES, extract_placeholder_meta, init_result_skeleton, is_boilerplate_text,
-    list_slides_in_order, parse_rels, read_json, read_text_safe, read_xml_part, sha256_file,
-    update_result_json, write_json,
+    NS,
+    REL_TYPE_NOTES,
+    extract_placeholder_meta,
+    init_result_skeleton,
+    is_boilerplate_text,
+    list_slides_in_order,
+    parse_rels,
+    read_json,
+    read_text_safe,
+    read_xml_part,
+    sha256_file,
+    update_result_json,
+    write_json,
 )
 from verify_adaptation import verify_adaptation  # noqa: E402
 
@@ -158,9 +174,16 @@ def _score_pptx_role(pptx_path: Path) -> Dict[str, Any]:
         reasons.append(f"has_content_pics={content_pics}(-1.5)")
 
     return {
-        "path": str(pptx_path), "name": pptx_path.name, "template_score": round(score, 2),
-        "layout_count": layout_count, "slide_count": slide_count, "avg_non_bp_chars": round(avg_chars, 1),
-        "bp_hits": bp_hits, "notes_slides": notes_slides, "content_pics": content_pics, "reasons": reasons,
+        "path": str(pptx_path),
+        "name": pptx_path.name,
+        "template_score": round(score, 2),
+        "layout_count": layout_count,
+        "slide_count": slide_count,
+        "avg_non_bp_chars": round(avg_chars, 1),
+        "bp_hits": bp_hits,
+        "notes_slides": notes_slides,
+        "content_pics": content_pics,
+        "reasons": reasons,
     }
 
 
@@ -321,11 +344,16 @@ def run_auto(args: argparse.Namespace) -> int:
     )
 
     input_manifest = {
-        "input_dir": scan["input_dir"], "file_count": len(scan["files"]), "files": scan["files"],
-        "detected_case_json": case_path.name if case_path else None, "detected_task_md": task_md.name if task_md else None,
+        "input_dir": scan["input_dir"],
+        "file_count": len(scan["files"]),
+        "files": scan["files"],
+        "detected_case_json": case_path.name if case_path else None,
+        "detected_task_md": task_md.name if task_md else None,
         "detected_template_pptx": tpl_path.relative_to(input_dir).as_posix() if (tpl_path and tpl_path.is_relative_to(input_dir)) else (str(tpl_path) if tpl_path else None),
         "detected_source_pptx": src_pptx.relative_to(input_dir).as_posix() if (src_pptx and src_pptx.is_relative_to(input_dir)) else (str(src_pptx) if src_pptx else None),
-        "pptx_role_scores": pptx_scores, "auto_no_split": auto_lock, "auto_no_split_reason": lock_reason,
+        "pptx_role_scores": pptx_scores,
+        "auto_no_split": auto_lock,
+        "auto_no_split_reason": lock_reason,
     }
     input_manifest_path = work_dir / "input_manifest.json"
     write_json(input_manifest_path, input_manifest)
@@ -437,7 +465,7 @@ def run_auto(args: argparse.Namespace) -> int:
     dev_json_path = out_dir / "deviation_report.json"
     dev_md_path = out_dir / "deviation_report.md"
     write_json(dev_json_path, dev_rep)
-    dev_md_path.write_text(render_deviation_markdown(dev_rep), encoding="utf-8")
+    dev_md_path.write_text(render_deviation_markdown(dev_rep, manifest=manifest), encoding="utf-8")
 
     # Step 4: 导出渲染核验（含 slides_overview.png 或诚实 SVG 回退）
     ren_rep = render_and_verify(out_pptx, out_dir, manifest=manifest)
@@ -461,33 +489,71 @@ def run_auto(args: argparse.Namespace) -> int:
         {"slide": s["slide_num"], "title": s["title"], "source_ref": s["source_ref"], "evidence_ids": s["evidence_ids"]}
         for s in manifest["slides"]
     ]
-    change_records = [{"engine": manifest["engine_used"], "template": tpl_path.name, "content_source": content_source_desc,
-                       "slide_count": manifest["slide_count"], "allow_split": allow_split, "deviations_count": len(manifest["adaptation_deviations"])}]
+    change_records = [
+        {
+            "engine": manifest["engine_used"],
+            "template": tpl_path.name,
+            "content_source": content_source_desc,
+            "slide_count": manifest["slide_count"],
+            "allow_split": allow_split,
+            "deviations_count": len(manifest["adaptation_deviations"]),
+        }
+    ]
+
+    # Step 5: 独立终检（含全部输入 SHA-256 不可变性）
     prelim_status = "completed" if dev_rep["summary"]["status"] == "pass" else "partial"
-    _fill_contract_slots(res_path, case_path, {
-        "status": prelim_status, "sources": [f["rel_path"] for f in scan["files"]], "uncertainty": uncertainty,
-        "change_records": change_records, "_deck_name": out_pptx.name, "_evidence_map": evidence_map,
-        "_dev_summary": dev_rep["summary"], "_render_status": ren_rep["render_status"], "_ver_status": "pending",
-    })
+    _fill_contract_slots(
+        res_path,
+        case_path,
+        {
+            "status": prelim_status,
+            "sources": [f["rel_path"] for f in scan["files"]],
+            "uncertainty": uncertainty,
+            "change_records": change_records,
+            "_deck_name": out_pptx.name,
+            "_evidence_map": evidence_map,
+            "_dev_summary": dev_rep["summary"],
+            "_render_status": ren_rep["render_status"],
+            "_ver_status": "pending",
+        },
+    )
+
     ver = verify_adaptation(
-        pptx_path=out_pptx, template_path=tpl_path, manifest_path=manifest_path, deviation_path=dev_json_path,
-        render_report_path=ren_path, case_json_path=case_path, result_json_path=res_path, input_manifest_path=input_manifest_path,
+        pptx_path=out_pptx,
+        template_path=tpl_path,
+        manifest_path=manifest_path,
+        deviation_path=dev_json_path,
+        render_report_path=ren_path,
+        case_json_path=case_path,
+        result_json_path=res_path,
+        input_manifest_path=input_manifest_path,
     )
     ver_path = out_dir / "verification_report.json"
     write_json(ver_path, ver)
 
-    if ver.get("warnings"):
-        uncertainty.extend(ver["warnings"])
     final_status = "completed" if ver["overall_status"] == "pass" else "partial"
-    _fill_contract_slots(res_path, case_path, {
-        "status": final_status, "sources": [f["rel_path"] for f in scan["files"]], "uncertainty": uncertainty,
-        "change_records": change_records, "_deck_name": out_pptx.name, "_evidence_map": evidence_map,
-        "_dev_summary": dev_rep["summary"], "_render_status": ren_rep["render_status"], "_ver_status": ver["overall_status"],
-    })
+    _fill_contract_slots(
+        res_path,
+        case_path,
+        {
+            "status": final_status,
+            "sources": [f["rel_path"] for f in scan["files"]],
+            "uncertainty": uncertainty,
+            "change_records": change_records,
+            "_deck_name": out_pptx.name,
+            "_evidence_map": evidence_map,
+            "_dev_summary": dev_rep["summary"],
+            "_render_status": ren_rep["render_status"],
+            "_ver_status": ver["overall_status"],
+        },
+    )
 
-    print(f"[run_adapt] {ver['overall_status']}: tpl={tpl_path.name}, src={content_source_desc}, "
-          f"engine={manifest['engine_used']}, slides={manifest['slide_count']}, "
-          f"no_split={not allow_split}, render={ren_rep['render_status']}, errors={ver['error_count']}")
+    print(
+        f"[run_adapt] {ver['overall_status']}: tpl={tpl_path.name}, src={content_source_desc}, "
+        f"engine={manifest['engine_used']}, slides={manifest['slide_count']}, "
+        f"no_split={not allow_split}, render={ren_rep['render_status']}, "
+        f"errors={ver['error_count']}"
+    )
     return 0 if ver["overall_status"] == "pass" else 1
 
 

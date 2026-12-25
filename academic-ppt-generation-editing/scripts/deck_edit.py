@@ -276,7 +276,12 @@ def _smart_compress_line(line: str, max_chars: int) -> str:
     compressed = re.sub(r"\s+", " ", compressed).strip()
     if len(compressed) <= max_chars:
         return compressed
-    clauses = re.split(r"[；;，,。]", compressed)
+    clauses = re.split(r"[；;。]|(?<!\d),(?!\d)|，", compressed)
+    qual_re = re.compile(
+        r"(preliminar|approx|suggest|\bmight\b|\blimit(?:ed|s|ation|ations)?\b|without\s+external|unconfirm|tentative|exploratory|caveat|"
+        r"初步|(?<![节合约])约(?![束定会])|可能|提示|小样本|尚未|未经过|风险|局限|探索阶段)",
+        re.IGNORECASE,
+    )
     kept: list[str] = []
     for cl in clauses:
         cl = cl.strip()
@@ -284,7 +289,8 @@ def _smart_compress_line(line: str, max_chars: int) -> str:
             continue
         cl_norm = re.sub(r"\s+", "", cl)
         has_anchor = any(na in cl_norm for na, _ in anchor_norm_pairs)
-        if has_anchor or not kept:
+        has_qual = bool(qual_re.search(cl)) or bool(re.search(r"\bmay\b", cl))
+        if has_anchor or has_qual or not kept:
             kept.append(cl)
     result = "；".join(kept)
     res_norm = re.sub(r"\s+", "", result)
@@ -332,11 +338,17 @@ def _ensure_notes_part(
         '</p:spTree></p:cSld></p:notes>'
     ).encode("utf-8")
     files[n_part] = n_xml
+    nm_rel = (
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="../notesMasters/notesMaster1.xml"/>'
+        if "ppt/notesMasters/notesMaster1.xml" in files
+        else ""
+    )
+    sld_rid = "rId2" if nm_rel else "rId1"
     files[n_rels_path] = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="../notesMasters/notesMaster1.xml"/>'
-        f'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/{Path(slide_part).name}"/>'
+        f'{nm_rel}'
+        f'<Relationship Id="{sld_rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/{Path(slide_part).name}"/>'
         "</Relationships>"
     ).encode("utf-8")
     rid = _next_rid(rels_root)
@@ -574,24 +586,14 @@ def _apply_ops_to_zip(
 
             s_root = ET.fromstring(files[entry["part"]])
             body_sp = None
-            fallback_sp: list[tuple[int, ET.Element]] = []
             for sp in s_root.findall(f".//{{{NS['p']}}}sp"):
                 c_nv = sp.find(f"{{{NS['p']}}}nvSpPr/{{{NS['p']}}}cNvPr")
-                sp_name = c_nv.attrib.get("name", "").lower() if c_nv is not None else ""
                 ph = sp.find(f"{{{NS['p']}}}nvSpPr/{{{NS['p']}}}nvPr/{{{NS['p']}}}ph")
-                ph_type = ph.attrib.get("type", "") if ph is not None else ""
-                if ph_type == "body" or sp_name == "body":
+                if (ph is not None and ph.attrib.get("type") == "body") or (
+                    c_nv is not None and c_nv.attrib.get("name", "").lower() == "body"
+                ):
                     body_sp = sp
                     break
-                if ph_type in ("title", "ctrTitle", "ftr", "sldNum", "dt") or sp_name.startswith(("title", "footer", "header", "chartcaption_")):
-                    continue
-                tx_c = sp.find(f"{{{NS['p']}}}txBody")
-                if tx_c is not None:
-                    tlen = sum(len(_paragraph_text(p)) for p in tx_c.findall(f"{{{NS['a']}}}p"))
-                    if tlen > 0:
-                        fallback_sp.append((tlen + (10000 if ph_type == "obj" else 0), sp))
-            if body_sp is None and fallback_sp:
-                body_sp = max(fallback_sp, key=lambda x: x[0])[1]
             if body_sp is None:
                 raise ValueError(f"第 {entry['index']} 页未找到正文 Body 文本框")
             tx = body_sp.find(f"{{{NS['p']}}}txBody")
@@ -609,7 +611,22 @@ def _apply_ops_to_zip(
                 for ti in tail_items:
                     tail_anchors.extend(extract_numeric_tokens(ti) + extract_citations(ti))
                 merged_tail = tail_items[0]
-                extra_anchors = [a for a in dict.fromkeys(tail_anchors) if a not in merged_tail]
+                merged_norm = re.sub(r"\s+", "", merged_tail).lower()
+                extra_anchors = []
+                seen_added: set[str] = set()
+                for a in dict.fromkeys(tail_anchors):
+                    an = re.sub(r"\s+", "", a).lower()
+                    if not an or an in seen_added:
+                        continue
+                    already = (
+                        bool(re.search(rf"(?<![0-9.]){re.escape(an)}(?![0-9.])", merged_norm))
+                        if an[0].isdigit()
+                        else (an in merged_norm)
+                    )
+                    if not already:
+                        extra_anchors.append(a)
+                        seen_added.add(an)
+                        merged_norm += "\x00" + an
                 if extra_anchors:
                     merged_tail += "；补充关键值: " + ", ".join(extra_anchors)
                 kept.append(merged_tail)
@@ -788,11 +805,17 @@ def _apply_ops_to_zip(
                 '</p:spTree></p:cSld></p:notes>'
             ).encode("utf-8")
             files[n_part] = _set_notes_text(notes_xml, str(op.get("notes", "")))
+            nm_rel = (
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="../notesMasters/notesMaster1.xml"/>'
+                if "ppt/notesMasters/notesMaster1.xml" in files
+                else ""
+            )
+            sld_rid = "rId2" if nm_rel else "rId1"
             files[n_rels_part] = (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="../notesMasters/notesMaster1.xml"/>'
-                f'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide{s_num}.xml"/>'
+                f'{nm_rel}'
+                f'<Relationship Id="{sld_rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide{s_num}.xml"/>'
                 "</Relationships>"
             ).encode("utf-8")
             files["ppt/presentation.xml"] = _xml_bytes(pres_root)
@@ -822,12 +845,14 @@ def _apply_ops_to_zip(
             files["ppt/presentation.xml"] = _xml_bytes(pres_root)
             files["ppt/_rels/presentation.xml.rels"] = _default_ns_xml_bytes(pres_rels_root, rel_ns)
 
-            # 删除孤立 slide 及其专属 notes 部件
+            # 删除孤立 slide 及其专属 notes / 未被引用的 chart 部件，并同步清理 chart_manifest
+            deleted_chart_parts: list[str] = []
             s_rels_part = entry["part"].replace("ppt/slides/", "ppt/slides/_rels/") + ".rels"
             if s_rels_part in files:
                 sr_root = ET.fromstring(files[s_rels_part])
                 for rel in sr_root:
-                    if rel.attrib.get("Type") == REL_TYPE_NOTES:
+                    rtype = rel.attrib.get("Type", "")
+                    if rtype == REL_TYPE_NOTES:
                         np = resolve_part_target(s_rels_part, rel.attrib.get("Target", ""))
                         np_rels = np.replace("ppt/notesSlides/", "ppt/notesSlides/_rels/") + ".rels"
                         if np in files:
@@ -837,12 +862,37 @@ def _apply_ops_to_zip(
                         if np_rels in files:
                             del files[np_rels]
                             deleted_parts.add(np_rels)
+                    elif rtype.endswith("/chart"):
+                        deleted_chart_parts.append(resolve_part_target(s_rels_part, rel.attrib.get("Target", "")))
                 del files[s_rels_part]
                 deleted_parts.add(s_rels_part)
             if entry["part"] in files:
                 del files[entry["part"]]
                 deleted_parts.add(entry["part"])
                 files["[Content_Types].xml"] = _remove_content_type_override(files["[Content_Types].xml"], entry["part"])
+            # 仅清理不再被任何剩余 slide .rels 引用的孤立图表 XML
+            still_used_charts: set[str] = set()
+            for fn, raw_b in files.items():
+                if fn.startswith("ppt/slides/_rels/") and fn.endswith(".rels"):
+                    for r_el in ET.fromstring(raw_b):
+                        if r_el.attrib.get("Type", "").endswith("/chart"):
+                            still_used_charts.add(resolve_part_target(fn, r_el.attrib.get("Target", "")))
+            for cp in deleted_chart_parts:
+                if cp not in still_used_charts:
+                    if cp in files:
+                        del files[cp]
+                        deleted_parts.add(cp)
+                        files["[Content_Types].xml"] = _remove_content_type_override(files["[Content_Types].xml"], cp)
+                    cp_rels = cp.replace("ppt/charts/", "ppt/charts/_rels/") + ".rels"
+                    if cp_rels in files:
+                        del files[cp_rels]
+                        deleted_parts.add(cp_rels)
+            if chart_manifest is not None and isinstance(chart_manifest.get("charts"), list):
+                del_sid = str(entry["slide_id"])
+                chart_manifest["charts"] = [
+                    c for c in chart_manifest["charts"]
+                    if str(c.get("slide_id", "")) != del_sid and c.get("chart_part") not in (set(deleted_chart_parts) - still_used_charts)
+                ]
             touched_parts.update({"ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "[Content_Types].xml"})
             op_summaries.append({"op": op_type, "deleted_slide_id": entry["slide_id"], "slide_index_before": entry["index"]})
 

@@ -20,8 +20,15 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from template_common import (  # noqa: E402
-    EMU_PER_INCH, NS, extract_placeholder_meta, get_xfrm_bbox, list_slides_in_order,
-    read_json, read_xml_part, write_json, xml_escape,
+    EMU_PER_INCH,
+    NS,
+    extract_placeholder_meta,
+    get_xfrm_bbox,
+    list_slides_in_order,
+    read_json,
+    read_xml_part,
+    write_json,
+    xml_escape,
 )
 
 
@@ -62,8 +69,14 @@ def _parse_pdffonts(pdf_path: Path, pdffonts_bin: str) -> List[Dict[str, str]]:
         # 去掉子集前缀 ABCDEF+
         raw_name = parts[0]
         clean_name = re.sub(r"^[A-Z]{6}\+", "", raw_name)
-        entries.append({"raw_name": raw_name, "name": clean_name, "type": parts[1] if len(parts) > 1 else "",
-                        "emb": next((tok for tok in parts[2:] if tok in ("yes", "no")), "unknown")})
+        entries.append(
+            {
+                "raw_name": raw_name,
+                "name": clean_name,
+                "type": parts[1] if len(parts) > 1 else "",
+                "emb": next((tok for tok in parts[2:] if tok in ("yes", "no")), "unknown"),
+            }
+        )
     return entries
 
 
@@ -92,16 +105,33 @@ def _check_font_substitutions(
         if "wenquanyi" in en:
             aliases.update({"wqyzenhei", "wqymicrohei"})
         if not any(any(a in pn or pn in a for a in aliases if len(a) >= 4) for pn in pdf_norms):
-            warnings.append({"code": "PDF_FONT_SUBSTITUTED", "expected_font": ef,
-                             "actual_pdf_fonts": ", ".join(sorted({e["name"] for e in pdf_font_entries})[:8]),
-                             "message": f"期望字体 {ef} 未出现在导出 PDF 字体表中，可能已发生替代渲染"})
+            warnings.append(
+                {
+                    "code": "PDF_FONT_SUBSTITUTED",
+                    "expected_font": ef,
+                    "actual_pdf_fonts": ", ".join(sorted({e["name"] for e in pdf_font_entries})[:8]),
+                    "message": f"期望字体 {ef} 未出现在导出 PDF 字体表中，LibreOffice 可能已执行替代字体渲染",
+                }
+            )
     for e in pdf_font_entries:
         if e.get("type", "").lower().startswith("type3"):
-            warnings.append({"code": "PDF_TYPE3_FONT", "expected_font": e["name"], "actual_pdf_fonts": e["name"],
-                             "message": f"导出 PDF 含 Type 3 字体 {e['name']}，存在清晰度或乱码风险"})
+            warnings.append(
+                {
+                    "code": "PDF_TYPE3_FONT",
+                    "expected_font": e["name"],
+                    "actual_pdf_fonts": e["name"],
+                    "message": f"导出 PDF 含 Type 3 位图/路径字体 {e['name']}，存在清晰度或乱码风险",
+                }
+            )
         if e.get("emb") == "no":
-            warnings.append({"code": "PDF_FONT_NOT_EMBEDDED", "expected_font": e["name"], "actual_pdf_fonts": e["name"],
-                             "message": f"导出 PDF 字体 {e['name']} 未嵌入，跨设备可能回退"})
+            warnings.append(
+                {
+                    "code": "PDF_FONT_NOT_EMBEDDED",
+                    "expected_font": e["name"],
+                    "actual_pdf_fonts": e["name"],
+                    "message": f"导出 PDF 字体 {e['name']} 未嵌入，跨设备查看可能发生回退",
+                }
+            )
     return warnings
 
 
@@ -167,10 +197,24 @@ def inspect_rendered_pngs(
                 if abs(ratio / expected_aspect - 1.0) > 0.02:
                     aspect_warnings.append({"slide": idx, "actual_ratio": round(ratio, 3), "expected_ratio": round(expected_aspect, 3)})
 
-            page_stats.append({"slide": idx, "file": p.name, "size": [w, h], "mean_stddev": round(mean_std, 2),
-                               "is_blank": is_blank, "clipped_edges": clipped_edges})
-    return {"checked": True, "blank_pages": blank_pages, "clip_warnings": clip_warnings,
-            "aspect_warnings": aspect_warnings, "page_stats": page_stats}
+            page_stats.append(
+                {
+                    "slide": idx,
+                    "file": p.name,
+                    "size": [w, h],
+                    "mean_stddev": round(mean_std, 2),
+                    "is_blank": is_blank,
+                    "clipped_edges": clipped_edges,
+                }
+            )
+
+    return {
+        "checked": True,
+        "blank_pages": blank_pages,
+        "clip_warnings": clip_warnings,
+        "aspect_warnings": aspect_warnings,
+        "page_stats": page_stats,
+    }
 
 
 def build_slides_overview_png(
@@ -262,17 +306,31 @@ def _export_svg_fallback(pptx_path: Path, previews_dir: Path) -> Dict[str, Any]:
                         is_title = meta["ph_type"] in ("ctrTitle", "title") or meta["name"].lower().startswith("title")
                         stroke = "#0B2545" if is_title else "#3B82F6"
                         fill = "rgba(11,37,69,0.06)" if is_title else "rgba(59,130,246,0.05)"
-                        elems.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1"/>')
+                        elems.append(
+                            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
+                            f'fill="{fill}" stroke="{stroke}" stroke-width="1"/>'
+                        )
                         label = (meta["text"] or meta["name"] or meta["ph_type"]).splitlines()[0][:36]
-                        elems.append(f'<text x="{x+6:.1f}" y="{y+16:.1f}" font-family="sans-serif" font-size="11" fill="#1E293B">{xml_escape(label)}</text>')
+                        elems.append(
+                            f'<text x="{x+6:.1f}" y="{y+16:.1f}" font-family="sans-serif" font-size="11" fill="#1E293B">'
+                            f'{xml_escape(label)}</text>'
+                        )
                     for pic in sp_tree.findall(f"{{{p_ns}}}pic"):
                         bb = get_xfrm_bbox(pic)
                         if not bb:
                             continue
                         x, y, w, h = bb["x"] * sx, bb["y"] * sy, bb["cx"] * sx, bb["cy"] * sy
-                        elems.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" fill="rgba(16,185,129,0.10)" stroke="#059669" stroke-width="1.5"/>'
-                                     f'<line x1="{x:.1f}" y1="{y:.1f}" x2="{x+w:.1f}" y2="{y+h:.1f}" stroke="#059669" stroke-width="0.8"/>'
-                                     f'<text x="{x+w/2:.1f}" y="{y+h/2:.1f}" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#065F46">IMAGE {bb["cx"]/EMU_PER_INCH:.2f}×{bb["cy"]/EMU_PER_INCH:.2f} in</text>')
+                        elems.append(
+                            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
+                            f'fill="rgba(16,185,129,0.10)" stroke="#059669" stroke-width="1.5"/>'
+                        )
+                        elems.append(
+                            f'<line x1="{x:.1f}" y1="{y:.1f}" x2="{x+w:.1f}" y2="{y+h:.1f}" stroke="#059669" stroke-width="0.8"/>'
+                        )
+                        elems.append(
+                            f'<text x="{x+w/2:.1f}" y="{y+h/2:.1f}" text-anchor="middle" font-family="sans-serif" '
+                            f'font-size="12" fill="#065F46">IMAGE {bb["cx"]/EMU_PER_INCH:.2f}×{bb["cy"]/EMU_PER_INCH:.2f} in</text>'
+                        )
                     for gf in sp_tree.findall(f"{{{p_ns}}}graphicFrame"):
                         xf = gf.find(f"./{{{p_ns}}}xfrm")
                         if xf is None:
@@ -282,8 +340,14 @@ def _export_svg_fallback(pptx_path: Path, previews_dir: Path) -> Dict[str, Any]:
                             continue
                         x, y = int(off.attrib["x"]) * sx, int(off.attrib["y"]) * sy
                         w, h = int(ext.attrib["cx"]) * sx, int(ext.attrib["cy"]) * sy
-                        elems.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" fill="rgba(245,158,11,0.09)" stroke="#D97706" stroke-width="1.2"/>'
-                                     f'<text x="{x+w/2:.1f}" y="{y+h/2:.1f}" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#92400E">TABLE</text>')
+                        elems.append(
+                            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
+                            f'fill="rgba(245,158,11,0.09)" stroke="#D97706" stroke-width="1.2"/>'
+                        )
+                        elems.append(
+                            f'<text x="{x+w/2:.1f}" y="{y+h/2:.1f}" text-anchor="middle" font-family="sans-serif" '
+                            f'font-size="12" fill="#92400E">TABLE</text>'
+                        )
             elems.append(
                 f'<text x="{vb_w-12}" y="{vb_h-10}" text-anchor="end" font-family="sans-serif" font-size="10" fill="#64748B">'
                 f'SVG wireframe fallback · Slide {s_num}/{len(ordered)}</text>'
@@ -356,51 +420,103 @@ def render_and_verify(
             missing.append("pdftoppm")
         svg_info = _export_svg_fallback(pptx_path, previews_dir)
         return {
-            "render_status": "unavailable_fallback_svg", "real_pdf_png_rendered": False, "missing_tools": missing,
-            "pptx_slide_count": pptx_slides, "pdf_file": None, "pdf_page_count": None, "png_pages": [],
-            "png_page_count": 0, "overview_png": None, "page_count_match": None, "pdf_fonts": [],
+            "render_status": "unavailable_fallback_svg",
+            "real_pdf_png_rendered": False,
+            "missing_tools": missing,
+            "pptx_slide_count": pptx_slides,
+            "pdf_file": None,
+            "pdf_page_count": None,
+            "png_pages": [],
+            "png_page_count": 0,
+            "overview_png": None,
+            "page_count_match": None,
+            "pdf_fonts": [],
             "font_substitution_warnings": [],
             "pil_qa": {"checked": False, "blank_pages": [], "clip_warnings": [], "aspect_warnings": []},
             "svg_fallback": svg_info,
-            "note": f"环境缺少 {', '.join(missing)}，未生成真实 PDF/PNG；已导出纯标准库 SVG 版心预览，严禁视为真实渲染完成。",
+            "note": f"环境缺少 {', '.join(missing)}，未生成真实 PDF/PNG；已导出纯标准库 SVG 版心覆盖检查图，严禁视为真实渲染完成。",
         }
 
+    # 真实 LibreOffice 转 PDF（使用独立 UserProfile 避免容器锁冲突）
     pdf_path = out_dir / f"{pptx_path.stem}.pdf"
     if pdf_path.exists():
         pdf_path.unlink()
     with tempfile.TemporaryDirectory(prefix="lo_profile_") as lo_prof:
         proc_lo = subprocess.run(
-            [lo_bin, f"-env:UserInstallation={Path(lo_prof).as_uri()}", "--headless", "--convert-to", "pdf", "--outdir", str(out_dir), str(pptx_path)],
-            capture_output=True, text=True, timeout=180, check=False,
+            [
+                lo_bin,
+                f"-env:UserInstallation={Path(lo_prof).as_uri()}",
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(out_dir),
+                str(pptx_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
         )
     if proc_lo.returncode != 0 or not pdf_path.is_file():
-        return {"render_status": "render_failed_fallback_svg", "real_pdf_png_rendered": False, "missing_tools": [],
-                "error": (proc_lo.stderr or proc_lo.stdout or "LibreOffice conversion failed")[:600],
-                "pptx_slide_count": pptx_slides, "overview_png": None, "svg_fallback": _export_svg_fallback(pptx_path, previews_dir)}
+        svg_info = _export_svg_fallback(pptx_path, previews_dir)
+        return {
+            "render_status": "render_failed_fallback_svg",
+            "real_pdf_png_rendered": False,
+            "missing_tools": [],
+            "error": (proc_lo.stderr or proc_lo.stdout or "LibreOffice conversion failed")[:600],
+            "pptx_slide_count": pptx_slides,
+            "overview_png": None,
+            "svg_fallback": svg_info,
+        }
 
     previews_dir.mkdir(parents=True, exist_ok=True)
     for old_png in previews_dir.glob("slide-*.png"):
         old_png.unlink()
-    proc_ppm = subprocess.run([ppm_bin, "-png", "-r", "120", str(pdf_path), str(previews_dir / "slide")],
-                              capture_output=True, text=True, timeout=180, check=False)
+    prefix = previews_dir / "slide"
+    proc_ppm = subprocess.run(
+        [ppm_bin, "-png", "-r", "120", str(pdf_path), str(prefix)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
     png_files = sorted(previews_dir.glob("slide-*.png"), key=_natural_page_key)
     pdf_pages = _count_pdf_pages(pdf_path)
+
     pdf_font_entries = _parse_pdffonts(pdf_path, pdffonts_bin) if pdffonts_bin else []
     font_sub_warns = _check_font_substitutions(pdf_font_entries, expected_fonts)
+
     pil_qa = inspect_rendered_pngs(png_files, expected_aspect=expected_aspect)
     flagged = set(pil_qa.get("blank_pages") or []) | {w["slide"] for w in pil_qa.get("clip_warnings") or []}
-    overview_png_path = build_slides_overview_png(png_files, previews_dir / "slides_overview.png", cols=3, flagged_slides=flagged)
+    overview_png_path = build_slides_overview_png(
+        png_files, previews_dir / "slides_overview.png", cols=3, flagged_slides=flagged
+    )
+
     match = (pdf_pages == pptx_slides) and (len(png_files) == pptx_slides)
     status = "rendered_ok" if (proc_ppm.returncode == 0 and match) else "rendered_with_mismatch"
     if status == "rendered_ok" and pil_qa.get("blank_pages"):
         status = "rendered_with_blank_pages"
     return {
-        "render_status": status, "real_pdf_png_rendered": True, "missing_tools": [], "pptx_slide_count": pptx_slides,
-        "pdf_file": pdf_path.name, "pdf_page_count": pdf_pages, "png_pages": [f"previews/{p.name}" for p in png_files],
-        "png_page_count": len(png_files), "overview_png": f"previews/{overview_png_path.name}" if overview_png_path else None,
-        "page_count_match": match, "pdf_fonts": sorted({e["name"] for e in pdf_font_entries}),
-        "pdf_font_details": pdf_font_entries, "font_substitution_warnings": font_sub_warns, "pil_qa": pil_qa,
-        "note": "已通过 LibreOffice + pdftoppm 实际导出 PDF/PNG 并完成质检。" if status == "rendered_ok" else "导出存在页数不一致或空白页预警，请查看 slides_overview.png。",
+        "render_status": status,
+        "real_pdf_png_rendered": True,
+        "missing_tools": [],
+        "pptx_slide_count": pptx_slides,
+        "pdf_file": pdf_path.name,
+        "pdf_page_count": pdf_pages,
+        "png_pages": [f"previews/{p.name}" for p in png_files],
+        "png_page_count": len(png_files),
+        "overview_png": f"previews/{overview_png_path.name}" if overview_png_path else None,
+        "page_count_match": match,
+        "pdf_fonts": sorted({e["name"] for e in pdf_font_entries}),
+        "pdf_font_details": pdf_font_entries,
+        "font_substitution_warnings": font_sub_warns,
+        "pil_qa": pil_qa,
+        "note": (
+            "已通过 LibreOffice + pdftoppm 实际导出 PDF/PNG、合成 slides_overview.png 并完成页数与图像质检。"
+            if status == "rendered_ok"
+            else "导出存在页数不一致或空白页异常，请查看 slides_overview.png 与 pil_qa 明细！"
+        ),
     }
 
 

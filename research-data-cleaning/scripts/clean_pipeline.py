@@ -68,6 +68,7 @@ DEFAULT_SENTINELS = {
 EMBEDDED_NUM_UNIT_RE = re.compile(
     r"^([+\-−]?\d[\d,.]*(?:[eE][+\-]?\d+)?)\s*([a-zA-Zµμ°%‰/²³^·\-][a-zA-Z0-9µμ°%‰/²³^·\-_]*)$"
 )
+_FLEX_YMD_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$")
 
 ROUNDING_MODES = {
     "ROUND_HALF_EVEN": ROUND_HALF_EVEN,
@@ -143,6 +144,17 @@ def build_unit_table(raw_map: dict[str, Any]) -> tuple[dict[tuple[str, str], Aff
     return exact, lower
 
 
+def _si_prefix_flipped(src: str, dst: str) -> bool:
+    """防止大小写回退翻转 SI 前缀（如 M↔m、P↔p、T↔t、G↔g 造成 10^9 倍错误）。"""
+    sp, dp = src.split("/"), dst.split("/")
+    if len(sp) != len(dp):
+        return False
+    for ta, tb in zip(sp, dp):
+        if ta and tb and ta[0] != tb[0] and ta[0].lower() in {"m", "p", "t", "g", "z", "y"}:
+            return True
+    return False
+
+
 def lookup_unit_rule(
     src_unit: str,
     dst_unit: str,
@@ -157,12 +169,15 @@ def lookup_unit_rule(
     if (ns, nd) in exact_map:
         rule = exact_map[(ns, nd)]
         return rule, rule.kind if rule.kind == "non_affine_blocked" else "exact_rule"
-    if ns.lower() == nd.lower():
+    if ns.lower() == nd.lower() and not _si_prefix_flipped(ns, nd):
         if ns.lower() in {"mg/l", "ug/l", "ng/l", "g/l", "ug/ml", "ng/ml", "mg/ml", "ml", "l", "ul", "%", "°c", "c", "k"}:
             return AffineRule(Decimal("1"), Decimal("0"), "identity"), "case_normalized_identity"
     if (ns.lower(), nd.lower()) in lower_map:
-        rule = lower_map[(ns.lower(), nd.lower())]
-        return rule, rule.kind if rule.kind == "non_affine_blocked" else "case_insensitive_rule"
+        for (ek_s, ek_d), erule in exact_map.items():
+            if ek_s.lower() == ns.lower() and ek_d.lower() == nd.lower():
+                if not _si_prefix_flipped(ns, ek_s) and not _si_prefix_flipped(nd, ek_d):
+                    return erule, erule.kind if erule.kind == "non_affine_blocked" else "case_insensitive_rule"
+        return None, f"unknown_conversion:{ns}->{nd}"
     return None, f"unknown_conversion:{ns}->{nd}"
 
 
@@ -219,8 +234,18 @@ def build_sentinel_lookup(global_cfg: dict[str, Any]) -> dict[str, str]:
     lookup: dict[str, str] = {}
     for cat, items in vocab_src.items():
         for item in items:
-            lookup[unicodedata.normalize("NFKC", str(item)).strip().lower()] = cat
+            norm_k = _norm_sentinel_key(str(item))
+            if norm_k:
+                lookup[norm_k] = cat
     return lookup
+
+
+def _norm_sentinel_key(text: str) -> str:
+    t = CONTROL_CHAR_RE.sub("", text)
+    t = INVISIBLE_CHARS_RE.sub("", t)
+    for ch in UNICODE_MINUS_CHARS:
+        t = t.replace(ch, "-")
+    return unicodedata.normalize("NFKC", t).strip().lower()
 
 
 def classify_sentinel(raw: str, lookup: dict[str, str], extra_numeric_sentinels: list[str] | None = None) -> tuple[str | None, str]:
@@ -228,9 +253,11 @@ def classify_sentinel(raw: str, lookup: dict[str, str], extra_numeric_sentinels:
         return "empty", ""
     if raw.strip() == "":
         return "whitespace_only", raw
-    norm = unicodedata.normalize("NFKC", raw).strip().lower()
+    norm = _norm_sentinel_key(raw)
+    if norm == "":
+        return "whitespace_only", raw
     if extra_numeric_sentinels:
-        extra_set = {unicodedata.normalize("NFKC", str(x)).strip().lower() for x in extra_numeric_sentinels}
+        extra_set = {_norm_sentinel_key(str(x)) for x in extra_numeric_sentinels}
         if norm in extra_set:
             return "sentinel_numeric", raw.strip()
     if norm in lookup:
@@ -348,8 +375,8 @@ def parse_decimal_strict(
                     "extracted_unit": m_msd.group(3).strip() or unit_override,
                     "note": "汇总均值(SD)表达式，支持仿射安全换算（偏移量仅作用于均值）",
                 }
-        # 避免把 ISO 日期 2024-05-01 误判为区间
-        if not any(pat.match(s) for pat in DATE_PATTERNS.values()):
+        # 避免把 ISO/斜杠/单数字月日日期（如 2024-05-01 / 2025-1-3）误判为区间
+        if not _FLEX_YMD_RE.match(s) and not any(pat.match(s) for k, pat in DATE_PATTERNS.items() if k != "year_only"):
             m_rng = RANGE_DASH_RE.match(s)
             if m_rng:
                 lo = _parse_single_number_str(m_rng.group(1), col_cfg)
@@ -393,8 +420,9 @@ def parse_decimal_strict(
         s = f"{mantissa}E{exp}"
         flags.append("unicode_scientific_notation")
 
-    # 内嵌单位 12.5 mg/L
-    if not SIMPLE_NUM_RE.match(s) and not US_THOUSANDS_RE.match(s) and not EURO_DEC_RE.match(s):
+    # 内嵌单位 12.5 mg/L（先排除日期字符串，避免 2025-01-03 / 2025/1/3 被截断成 2025）
+    _is_date_str = bool(_FLEX_YMD_RE.match(s)) or any(pat.match(s) for k, pat in DATE_PATTERNS.items() if k != "year_only")
+    if not _is_date_str and not SIMPLE_NUM_RE.match(s) and not US_THOUSANDS_RE.match(s) and not EURO_DEC_RE.match(s):
         m_unit = EMBEDDED_NUM_UNIT_RE.match(s)
         if m_unit and col_cfg.get("allow_embedded_unit", True):
             s = m_unit.group(1)
@@ -1255,11 +1283,12 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
             out_columns.append(f"{c}{status_suffix}")
 
     table_filename = out_cfg.get("table_filename", "cleaned_table.csv")
-    json_table_filename = Path(table_filename).with_suffix(".json").name
+    json_table_filename = Path(table_filename).with_suffix(".json").as_posix()
     quarantine_filename = out_cfg.get("quarantine_filename", "quarantine_rows.csv")
     csv_encoding = "utf-8-sig" if out_cfg.get("emit_utf8_bom", False) else "utf-8"
 
     cleaned_csv_path = out_dir / table_filename
+    cleaned_csv_path.parent.mkdir(parents=True, exist_ok=True)
     with cleaned_csv_path.open("w", encoding=csv_encoding, newline="") as f:
         writer = csv.DictWriter(f, fieldnames=out_columns, extrasaction="ignore")
         writer.writeheader()
@@ -1267,6 +1296,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
             writer.writerow({k: rec.get(k, "") for k in out_columns})
 
     cleaned_json_path = out_dir / json_table_filename
+    cleaned_json_path.parent.mkdir(parents=True, exist_ok=True)
     json_rows = []
     for rec in cleaned_records:
         jr: dict[str, Any] = {"__source_line": rec["__source_line"]}
@@ -1280,6 +1310,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
     cleaned_json_path.write_text(json.dumps(json_rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     quarantine_path = out_dir / quarantine_filename
+    quarantine_path.parent.mkdir(parents=True, exist_ok=True)
     with quarantine_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["source_line_1based", "quarantine_reason", "raw_record_json"])
         writer.writeheader()
@@ -1406,7 +1437,7 @@ def run_cleaning(rules_path: Path, out_dir_override: Path | None = None, input_o
     # 生成可复跑清单
     output_files = {}
     for p in (cleaned_csv_path, cleaned_json_path, quarantine_path, change_log_path, rules_applied_path, qr_json_path, qr_md_path):
-        output_files[p.name] = {"size_bytes": p.stat().st_size, "sha256": sha256_file(p)}
+        output_files[p.relative_to(out_dir).as_posix()] = {"size_bytes": p.stat().st_size, "sha256": sha256_file(p)}
 
     manifest = {
         "schema_version": "research-data-cleaning/manifest/v1",

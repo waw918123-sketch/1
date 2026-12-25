@@ -28,11 +28,33 @@ from layout_solver import (  # noqa: E402
     solve_safe_canvas,
 )
 from template_common import (  # noqa: E402
-    EMU_PER_INCH, NS, REL_TYPE_IMAGE, REL_TYPE_LAYOUT, REL_TYPE_NOTES, REL_TYPE_NOTES_MASTER, REL_TYPE_SLIDE,
-    contains_cjk, discover_installed_fonts, extract_placeholder_meta, extract_text_from_pdf,
-    fit_font_size_to_box, get_image_size, is_boilerplate_text, list_slides_in_order, parse_rels,
-    pick_high_contrast_scheme_color, read_json, read_text_safe, read_xml_part, select_font_pair,
-    sha256_bytes, sha256_file, template_parts_hashes, wcag_contrast, write_json, xml_escape,
+    EMU_PER_INCH,
+    NS,
+    REL_TYPE_IMAGE,
+    REL_TYPE_LAYOUT,
+    REL_TYPE_NOTES,
+    REL_TYPE_NOTES_MASTER,
+    REL_TYPE_SLIDE,
+    contains_cjk,
+    discover_installed_fonts,
+    extract_placeholder_meta,
+    extract_text_from_pdf,
+    fit_font_size_to_box,
+    get_image_size,
+    is_boilerplate_text,
+    list_slides_in_order,
+    parse_rels,
+    pick_high_contrast_scheme_color,
+    read_json,
+    read_text_safe,
+    read_xml_part,
+    select_font_pair,
+    sha256_bytes,
+    sha256_file,
+    template_parts_hashes,
+    wcag_contrast,
+    write_json,
+    xml_escape,
 )
 
 IMG_CONTENT_TYPES = {
@@ -170,6 +192,10 @@ def extract_content_from_pptx(source_pptx: Path, extract_dir: Path) -> Dict[str,
     p_ns, a_ns, r_ns = NS["p"], NS["a"], NS["r"]
     slides, meta = [], {}
     with zipfile.ZipFile(source_pptx, "r") as zf:
+        pres_root = read_xml_part(zf, "ppt/presentation.xml")
+        sld_sz = pres_root.find(f"{{{p_ns}}}sldSz") if pres_root is not None else None
+        canvas_w = int(sld_sz.attrib.get("cx", 0)) if sld_sz is not None else 0
+        canvas_h = int(sld_sz.attrib.get("cy", 0)) if sld_sz is not None else 0
         for item in list_slides_in_order(zf):
             root = read_xml_part(zf, item["part"])
             if root is None:
@@ -213,11 +239,21 @@ def extract_content_from_pptx(source_pptx: Path, extract_dir: Path) -> Dict[str,
                         rel = rels.get(blip.attrib.get(f"{{{r_ns}}}embed", "")) if blip is not None else None
                         if not rel or rel["external"] or rel["resolved"] not in zf.namelist():
                             continue
+                        ext_el = elem.find(f"./{{{p_ns}}}spPr/{{{a_ns}}}xfrm/{{{a_ns}}}ext")
+                        pw = int(ext_el.attrib.get("cx", 0)) if ext_el is not None else 0
+                        ph = int(ext_el.attrib.get("cy", 0)) if ext_el is not None else 0
+                        if pw > 0 and ph > 0:
+                            if pw < int(0.55 * EMU_PER_INCH) and ph < int(0.55 * EMU_PER_INCH):
+                                continue
+                            if canvas_w > 0 and canvas_h > 0 and (pw * ph) >= 0.78 * (canvas_w * canvas_h):
+                                continue
                         pic_n += 1
                         out_img = extract_dir / f"s{item['index']:02d}_pic{pic_n}{Path(rel['resolved']).suffix or '.png'}"
                         out_img.write_bytes(zf.read(rel["resolved"]))
                         c_nv = elem.find(f"./{{{p_ns}}}nvPicPr/{{{p_ns}}}cNvPr")
-                        descr = (c_nv.attrib.get("descr") or c_nv.attrib.get("title") or "") if c_nv is not None else ""
+                        descr = (c_nv.attrib.get("descr") or c_nv.attrib.get("title") or "").strip() if c_nv is not None else ""
+                        if re.search(r"\.(png|jpe?g|gif|bmp|webp|svg)$", descr, re.IGNORECASE):
+                            descr = ""
                         figs.append({"path": str(out_img), "id": "", "caption": descr})
                     elif elem.tag == f"{{{p_ns}}}graphicFrame":
                         if (tb := _extract_table_from_frame(elem, a_ns)):
@@ -329,7 +365,8 @@ def _split_bullets_to_fit(
     if cur:
         chunks.append(cur)
     if len(chunks) > max_chunks:
-        return chunks[: max_chunks - 1] + [[x for ch in chunks[max_chunks - 1 :] for x in ch]]
+        tail = [x for ch in chunks[max_chunks - 1 :] for x in ch]
+        return chunks[: max_chunks - 1] + [tail]
     return chunks
 
 
@@ -561,7 +598,7 @@ def _compute_slide_plan(
         if tb_id and tb_id.lower() not in tb_cap.lower():
             tb_cap = f"{tb_id}: {tb_cap}".strip(": ")
         tb_x = safe["body_box"]["x"] if not body_box else min(body_box["x"], safe["body_box"]["x"])
-        tb_w = safe["body_box"]["cx"]
+        tb_w = body_box["cx"] if (fig_area and body_box) else safe["body_box"]["cx"]
         tb_y = (body_box["y"] + body_box["cy"] + int(0.16 * EMU_PER_INCH)) if body_box else full_body["y"]
         tb_bottom = safe["footer_y"] - int(0.12 * EMU_PER_INCH) - source_h
         if tb_cap:
@@ -569,6 +606,9 @@ def _compute_slide_plan(
             table_caption, table_caption_box = tb_cap, {"x": tb_x, "y": tb_y, "cx": tb_w, "cy": cap_sp}
             tb_y += cap_sp + int(0.04 * EMU_PER_INCH)
         table_box = {"x": tb_x, "y": tb_y, "cx": tb_w, "cy": max(int(1.0 * EMU_PER_INCH), tb_bottom - tb_y)}
+        nrows_tb = (1 if tb0.get("headers") else 0) + len(tb0.get("rows") or [])
+        if nrows_tb > 0 and nrows_tb * int(0.18 * EMU_PER_INCH) > table_box["cy"]:
+            deviations.append({"slide": slide_num, "code": "table_overflow", "severity": "warning", "message": f"表格共 {nrows_tb} 行，可用高度 {table_box['cy']/EMU_PER_INCH:.2f}in，已压缩行高至下限 0.18in，可能仍偏紧。"})
 
     plan: Dict[str, Any] = {
         "slide_num": slide_num, "role": slide_data["role"], "archetype": archetype,
@@ -662,7 +702,7 @@ def _table_xml(
     nrows = (1 if headers else 0) + len(rows)
     if nrows == 0:
         return ""
-    col_w, row_h = bbox["cx"] // ncols, max(int(0.32 * EMU_PER_INCH), bbox["cy"] // nrows)
+    col_w, row_h = bbox["cx"] // ncols, max(int(0.18 * EMU_PER_INCH), bbox["cy"] // nrows)
     sz = int(round(max(10.0, min(12.5, font_pt)) * 100))
 
     def _cell(val: str, is_hdr: bool) -> str:
@@ -932,13 +972,6 @@ def _restore_untouched_template_parts(template_path: Path, out_pptx: Path) -> Li
     return restored
 
 
-def _build_deck_oxml_el(tag: str, ox: Any, **attrs: str) -> Any:
-    el = ox(tag)
-    for k, v in attrs.items():
-        el.set(k, v)
-    return el
-
-
 def _write_deck_python_pptx(template_path: Path, out_pptx: Path, plans: List[Dict[str, Any]]) -> List[str]:
     """使用 python-pptx 在原始模板上真实继承版式写入（严格 OOXML 顺序、原生表格、清理残留空占位符）。"""
     from pptx import Presentation  # type: ignore
@@ -973,12 +1006,25 @@ def _write_deck_python_pptx(template_path: Path, out_pptx: Path, plans: List[Dic
             if ch.tag in fill_tags or ch.tag in (qn("a:latin"), qn("a:ea")):
                 rPr.remove(ch)
         sf = OxmlElement("a:solidFill")
-        sf.append(_build_deck_oxml_el("a:srgbClr", OxmlElement, val=direct_hex.lstrip("#").upper()) if direct_hex else _build_deck_oxml_el("a:schemeClr", OxmlElement, val=slot))
+        if direct_hex:
+            c_el = OxmlElement("a:srgbClr")
+            c_el.set("val", direct_hex.lstrip("#").upper())
+        else:
+            c_el = OxmlElement("a:schemeClr")
+            c_el.set("val", slot)
+        sf.append(c_el)
         ln_el = rPr.find(qn("a:ln"))
-        rPr.insert(list(rPr).index(ln_el) + 1 if ln_el is not None else next((i for i, ch in enumerate(list(rPr)) if ch.tag in after_fill), len(list(rPr))), sf)
+        if ln_el is not None:
+            rPr.insert(list(rPr).index(ln_el) + 1, sf)
+        else:
+            ins = next((i for i, ch in enumerate(list(rPr)) if ch.tag in after_fill), len(list(rPr)))
+            rPr.insert(ins, sf)
+        le, ee = OxmlElement("a:latin"), OxmlElement("a:ea")
+        le.set("typeface", latin)
+        ee.set("typeface", ea)
         pos = next((i for i, ch in enumerate(list(rPr)) if ch.tag in after_latin), len(list(rPr)))
-        rPr.insert(pos, _build_deck_oxml_el("a:latin", OxmlElement, typeface=latin))
-        rPr.insert(pos + 1, _build_deck_oxml_el("a:ea", OxmlElement, typeface=ea))
+        rPr.insert(pos, le)
+        rPr.insert(pos + 1, ee)
 
     def _fill_box(shp: Any, name: str, paras: List[str], font_pt: float, latin: str, ea: str, slot: str,
                   direct_hex: Optional[str], bold: bool, align: Any, anchor: Any,
@@ -996,14 +1042,20 @@ def _write_deck_python_pptx(template_path: Path, out_pptx: Path, plans: List[Dic
             for tg in ("a:lnSpc", "a:spcAft", "a:buNone", "a:buChar", "a:buAutoNum"):
                 if (old := pPr.find(qn(tg))) is not None:
                     pPr.remove(old)
-            ls, sa = OxmlElement("a:lnSpc"), OxmlElement("a:spcAft")
-            ls.append(_build_deck_oxml_el("a:spcPct", OxmlElement, val=str(line_spc)))
-            sa.append(_build_deck_oxml_el("a:spcPts", OxmlElement, val=str(int(round(space_after * 100)))))
-            pPr.extend([ls, sa])
+            ls, sp = OxmlElement("a:lnSpc"), OxmlElement("a:spcPct")
+            sp.set("val", str(line_spc))
+            ls.append(sp)
+            pPr.append(ls)
+            sa, pts = OxmlElement("a:spcAft"), OxmlElement("a:spcPts")
+            pts.set("val", str(int(round(space_after * 100))))
+            sa.append(pts)
+            pPr.append(sa)
             if bullet:
                 pPr.set("marL", "228600")
                 pPr.set("indent", "-171450")
-                pPr.append(_build_deck_oxml_el("a:buChar", OxmlElement, char="•"))
+                bu = OxmlElement("a:buChar")
+                bu.set("char", "•")
+                pPr.append(bu)
             else:
                 pPr.append(OxmlElement("a:buNone"))
             r = p.add_run()
@@ -1060,7 +1112,9 @@ def _write_deck_python_pptx(template_path: Path, out_pptx: Path, plans: List[Dic
             if (c_nv := pic._element.find(f"./{qn('p:nvPicPr')}/{qn('p:cNvPr')}")) is not None and fg.get("caption"):
                 c_nv.set("descr", fg["caption"])
             if (c_nvp := pic._element.find(f"./{qn('p:nvPicPr')}/{qn('p:cNvPicPr')}")) is not None and c_nvp.find(qn("a:picLocks")) is None:
-                c_nvp.append(_build_deck_oxml_el("a:picLocks", OxmlElement, noChangeAspect="1"))
+                lk = OxmlElement("a:picLocks")
+                lk.set("noChangeAspect", "1")
+                c_nvp.append(lk)
             claimed.add(pic.shape_id)
             if fg.get("caption") and fg.get("caption_box"):
                 _fill_box(_slot_or_box(None, fg["caption_box"]), f"Caption_{fg.get('id') or idx}", [fg["caption"]], plan["caption_pt"],
@@ -1078,7 +1132,7 @@ def _write_deck_python_pptx(template_path: Path, out_pptx: Path, plans: List[Dic
             nrows = (1 if headers else 0) + len(rows)
             if nrows > 0:
                 tbb = plan["table_box"]
-                row_h = max(int(0.32 * EMU_PER_INCH), tbb["cy"] // nrows)
+                row_h = max(int(0.18 * EMU_PER_INCH), tbb["cy"] // nrows)
                 gf = slide.shapes.add_table(nrows, ncols, Emu(tbb["x"]), Emu(tbb["y"]), Emu(tbb["cx"]), Emu(row_h * nrows))
                 gf.name = "DataTable"
                 tbl = gf.table
@@ -1192,18 +1246,17 @@ def adapt_deck(
     if chosen == "python-pptx" and not has_pptx:
         raise RuntimeError("请求 --engine python-pptx，但环境未安装 python-pptx")
 
-    def _add_note(cat: str, sev: str, msg: str) -> None:
-        all_devs.append({"slide": 0, "category": cat, "severity": sev, "message": msg})
     restored_parts: List[str] = []
     if chosen == "python-pptx":
         try:
             restored_parts = _write_deck_python_pptx(template_path, out_pptx, plans)
             if restored_parts:
-                _add_note("template_bytes_restored", "info", f"已按原字节还原 {len(restored_parts)} 个母版/版式/主题 XML")
+                all_devs.append({"slide": 0, "category": "template_bytes_restored", "severity": "info",
+                                 "message": f"已按原字节还原 {len(restored_parts)} 个未改动的母版/版式/主题 XML"})
         except Exception as exc:
             if engine != "auto":
                 raise
-            _add_note("engine_fallback", "warning", f"python-pptx 异常（{exc}），回退 OpenXML")
+            all_devs.append({"slide": 0, "category": "engine_fallback", "severity": "warning", "message": f"python-pptx 异常（{exc}），回退 OpenXML"})
             chosen = "openxml"
             _write_deck_openxml(template_path, out_pptx, plans, profile)
     else:
@@ -1219,10 +1272,16 @@ def adapt_deck(
         "template_file": template_path.name,
         "template_sha256": tpl_sha_before,
         "template_part_hashes": profile.get("part_hashes") or template_parts_hashes(template_path),
-        "input_hashes": input_hashes, "output_pptx": out_pptx.name, "output_pptx_sha256": sha256_file(out_pptx),
-        "footer_text": footer_text, "slide_count": len(plans), "allow_split": allow_split,
-        "fonts_used": resolved_font_pack["fonts"], "font_substitutions": resolved_font_pack["substitutions"],
-        "template_parts_restored": restored_parts, "high_risk_missing_fonts": profile.get("high_risk_missing_fonts") or [],
+        "input_hashes": input_hashes,
+        "output_pptx": out_pptx.name,
+        "output_pptx_sha256": sha256_file(out_pptx),
+        "footer_text": footer_text,
+        "slide_count": len(plans),
+        "allow_split": allow_split,
+        "fonts_used": resolved_font_pack["fonts"],
+        "font_substitutions": resolved_font_pack["substitutions"],
+        "template_parts_restored": restored_parts,
+        "high_risk_missing_fonts": profile.get("high_risk_missing_fonts") or [],
         "solver_metrics": {
             "font_ladder": font_ladder,
             "role_layout_assignments": {r: lo["name"] for r, (lo, _, _) in role_map.items()},
@@ -1231,14 +1290,21 @@ def adapt_deck(
         },
         "adaptation_deviations": all_devs,
         "slides": [
-            {"slide_num": p["slide_num"], "role": p["role"], "archetype": p["archetype"],
-             "layout_part": p["layout_part"], "layout_name": p["layout_name"], "layout_fallback": p["layout_fallback"],
-             "title": p["title"]["text"], "title_pt": p["title"]["font_pt"], "body_pt": p["body"]["font_pt"] if p.get("body") else None,
-             "caption_pt": p["caption_pt"], "footer_pt": p["footer"]["font_pt"], "show_footer": p["show_footer"],
-             "figure_ids": [fg["id"] for fg in p.get("figures") or [] if fg.get("id")],
-             "figure_fits": [{"id": fg["id"], "file": Path(fg["path"]).name, "src_size": [fg["src_w"], fg["src_h"]],
-                              "distortion_pct": fg["fit"]["distortion_pct"], "mode": fg["fit"]["mode"]} for fg in p.get("figures") or []],
-             "source_ref": p["source_ref"]["text"] if p.get("source_ref") else "", "evidence_ids": p.get("evidence_ids") or []}
+            {
+                "slide_num": p["slide_num"], "role": p["role"], "archetype": p["archetype"],
+                "layout_part": p["layout_part"], "layout_name": p["layout_name"], "layout_fallback": p["layout_fallback"],
+                "title": p["title"]["text"], "title_pt": p["title"]["font_pt"],
+                "body_pt": p["body"]["font_pt"] if p.get("body") else None,
+                "caption_pt": p["caption_pt"], "footer_pt": p["footer"]["font_pt"], "show_footer": p["show_footer"],
+                "figure_ids": [fg["id"] for fg in p.get("figures") or [] if fg.get("id")],
+                "figure_fits": [
+                    {"id": fg["id"], "file": Path(fg["path"]).name, "src_size": [fg["src_w"], fg["src_h"]],
+                     "distortion_pct": fg["fit"]["distortion_pct"], "mode": fg["fit"]["mode"]}
+                    for fg in p.get("figures") or []
+                ],
+                "source_ref": p["source_ref"]["text"] if p.get("source_ref") else "",
+                "evidence_ids": p.get("evidence_ids") or [],
+            }
             for p in plans
         ],
     }

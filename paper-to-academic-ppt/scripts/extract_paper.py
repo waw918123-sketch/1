@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -24,6 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from ppt_common import (
+    REF_ID_RE,
     SECTION_ROLE_KEYWORDS,
     classify_visual_type,
     detect_language,
@@ -475,16 +477,18 @@ def parse_paper_structure(
                     heading_text = tex_m.group(1).strip()
                 else:
                     num_m = NUM_HEADING_RE.match(ln)
-                    if num_m and len(ln) <= 72 and not ln.endswith((".", "。", ",", "，", "%")):
+                    if num_m and len(ln) <= 72 and not re.search(r"\s{3,}", ln) and not ln.endswith((".", "。", ",", "，", "%")):
                         cand = num_m.group(2).strip()
-                        if classify_section_role(cand) != "other" or re.match(r"^\d+\s", ln):
+                        if classify_section_role(cand) != "other" or (re.match(r"^\d+\s", ln) and not re.search(r"\d+%|显著|降低|提升|放大|忽略", ln)):
                             heading_text = f"{num_m.group(1)} {cand}"
                     elif (
-                        len(ln) <= 45
+                        len(ln) <= 24
+                        and not re.search(r"\s{3,}", ln)
                         and not ln.startswith(("|", "-", "*", "•", ">", "`"))
                         and ln.count("|") < 2
                         and classify_section_role(ln) != "other"
                         and not re.search(r"\d+%|\.\d", ln)
+                        and not re.search(r"(忽略|显著|降低|提升|放大|增强|减弱|导致|表明|\byields?\b|\bproposes?\b|\breduces?\b|\bimproves?\b|\bshows?\b)", ln, re.I)
                         and not ln.endswith((".", "。", ",", "，", ";", "；"))
                         and not CAPTION_LINE_RE.match(ln)
                     ):

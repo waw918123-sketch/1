@@ -200,9 +200,10 @@ def _format_table_for_slide(raw_table: dict[str, Any] | None) -> dict[str, Any] 
     ]
     if len(headers) < 2 or not rows:
         return None
-    # 控制可读性：最多 5 列、6 行数据
+    # 控制可读性：最多 5 列、6 行数据；超 6 行时保留前 5 行与末行（常见 Ours/本文方法 行）
     headers = headers[:5]
-    rows = [r[:5] for r in rows[:6]]
+    raw_cap = (rows[:5] + rows[-1:]) if len(rows) > 6 else rows
+    rows = [r[:5] for r in raw_cap]
     return {
         "headers": headers,
         "rows": rows,

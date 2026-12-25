@@ -49,22 +49,15 @@ def _has_nan_inf(obj: Any) -> bool:
     return False
 
 
-_SVG_NAN_RE = re.compile(r"\bnan\b", re.IGNORECASE)
-
-
 def verify_output(
     out_dir: Path,
     case_json: Path | None = None,
     result_json: Path | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
 
     def record(name: str, passed: bool, detail: Any = None) -> None:
         checks.append({"check": name, "passed": bool(passed), "detail": detail})
-
-    def warn(code: str, detail: Any = None) -> None:
-        warnings.append({"code": code, "severity": "WARNING", "blocking": False, "detail": detail})
 
     manifest_path = out_dir / "run_manifest.json"
     if not manifest_path.exists():
@@ -124,9 +117,7 @@ def verify_output(
     recompute_diffs: list[dict[str, Any]] = []
     if inp_path and inp_path.exists():
         try:
-            spec_inp = dict(spec_applied["input"])
-            spec_inp["path"] = str(inp_path)
-            headers, raw_rows, _ = step_pipeline.load_input_table(spec_inp)
+            headers, raw_rows, _ = step_pipeline.load_input_table(spec_applied["input"])
             hmap = (spec_applied.get("input") or {}).get("header_mapping") or {}
             mapped = [hmap.get(h, h) for h in headers]
             raw_sentinels = (spec_applied.get("cleaning") or {}).get("sentinel_tokens")
@@ -178,15 +169,9 @@ def verify_output(
             bad_svgs.append(f"missing:{p.name}")
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
-        if "<svg" not in txt or "</svg>" not in txt or _SVG_NAN_RE.search(txt):
+        if "<svg" not in txt or "</svg>" not in txt or re.search(r"\bnan\b", txt, re.IGNORECASE):
             bad_svgs.append(f"invalid:{p.name}")
     record("svg_charts_valid", not bad_svgs, {"bad_svgs": bad_svgs})
-
-    # 非致命启发式提示（仅记 WARNING，不阻断退出码 0）
-    if importlib_missing_matplotlib():
-        warn("optional_matplotlib_missing_svg_only", "未检测到 matplotlib，仅输出纯标准库矢量 SVG 图表")
-    if not report_md.lstrip().startswith("#"):
-        warn("report_heading_style_hint", "analysis_report.md 首行非 Markdown 标题")
 
     # 8. step_ledger.jsonl 完整性
     ledger_path = out_dir / "step_ledger.jsonl"
@@ -208,35 +193,19 @@ def verify_output(
         res_data = json.loads(step_ingest.decode_bytes(result_json.read_bytes())["text"])
         req_keys = step_ingest.extract_contract_keys(case_data.get("output_contract"))
         miss_keys = [k for k in req_keys if k not in res_data]
-        expected_cid = case_data.get("case_id") if case_data.get("case_id") is not None else case_data.get("id")
-        actual_cid = res_data.get("case_id")
-        if expected_cid is not None:
-            cid_ok = actual_cid == expected_cid
-        else:
-            cid_ok = True
-            if not (isinstance(actual_cid, str) and actual_cid.strip()):
-                warn("result_case_id_missing_hint", "case.json 与 result.json 均未提供非空 case_id")
+        cid_ok = res_data.get("case_id") == case_data.get("case_id")
         record("result_case_id_match", cid_ok, {
-            "expected": expected_cid, "actual": actual_cid,
+            "expected": case_data.get("case_id"), "actual": res_data.get("case_id"),
         })
         record("result_output_contract_keys", not miss_keys, {"missing_keys": miss_keys, "required_count": len(req_keys)})
-        if res_data.get("status") == "partial":
-            warn("result_status_partial", "result.json 状态为 partial，请确认已在 uncertainty 中说明限制")
 
     passed_cnt = sum(1 for c in checks if c["passed"])
     return {
         "overall_passed": passed_cnt == len(checks),
         "passed_count": passed_cnt,
         "total_count": len(checks),
-        "warning_count": len(warnings),
-        "warnings": warnings,
         "checks": checks,
     }
-
-
-def importlib_missing_matplotlib() -> bool:
-    import importlib.util
-    return importlib.util.find_spec("matplotlib") is None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -255,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     out_path = Path(args.out) if args.out else (out_dir / "verification_report.json")
     out_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[verify] overall_passed={res['overall_passed']} ({res['passed_count']}/{res['total_count']}) warnings={res.get('warning_count', 0)} out={out_path}")
+    print(f"[verify] overall_passed={res['overall_passed']} ({res['passed_count']}/{res['total_count']}) out={out_path}")
     return 0 if res["overall_passed"] else 1
 
 

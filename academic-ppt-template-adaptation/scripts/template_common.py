@@ -15,10 +15,15 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as _sax_escape
 
-EMU_PER_INCH, EMU_PER_PT, EMU_PER_CM = 914400, 12700, 360000
+# OOXML 单位换算
+EMU_PER_INCH = 914400
+EMU_PER_PT = 12700
+EMU_PER_CM = 360000
+
+# 核心命名空间
 NS = {
     "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
@@ -27,34 +32,74 @@ NS = {
     "ct": "http://schemas.openxmlformats.org/package/2006/content-types",
     "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
 }
-_OXML = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
-REL_TYPE_SLIDE, REL_TYPE_LAYOUT, REL_TYPE_MASTER = f"{_OXML}slide", f"{_OXML}slideLayout", f"{_OXML}slideMaster"
-REL_TYPE_THEME, REL_TYPE_IMAGE, REL_TYPE_NOTES, REL_TYPE_NOTES_MASTER = f"{_OXML}theme", f"{_OXML}image", f"{_OXML}notesSlide", f"{_OXML}notesMaster"
 
+REL_TYPE_SLIDE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+REL_TYPE_LAYOUT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
+REL_TYPE_MASTER = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
+REL_TYPE_THEME = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
+REL_TYPE_IMAGE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+REL_TYPE_NOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide"
+REL_TYPE_NOTES_MASTER = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster"
+
+# 常见残余占位符模板词（用于拦截未替换内容）
 BOILERPLATE_PATTERNS = [
     re.compile(r"^\s*click to add (title|text|subtitle|notes)\s*$", re.I),
     re.compile(r"click to add (title|text|subtitle)", re.I),
-    re.compile(r"(单击|点击)此处添加(标题|文本|副标题|备注)"),
+    re.compile(r"单击此处添加(标题|文本|副标题|备注)"),
+    re.compile(r"点击此处添加(标题|文本|副标题|备注)"),
     re.compile(r"\blorem ipsum\b", re.I),
     re.compile(r"^\s*\[?\s*(insert|placeholder|todo|tbd)\b.{0,40}\]?\s*$", re.I),
 ]
-FIG_DECL_RE = re.compile(r"(?:(?<![A-Za-z0-9_])(Figs?\.?|Figures?|Tables?)\s*(\d+)|(图|表)\s*(\d+))(?![\d.])", re.I)
-FIG_REF_RANGE_RE = re.compile(r"(Figs?\.?|Figures?|图|Tables?|表)\s*(\d+)\s*[-–—~至到]\s*(\d+)", re.I)
 
-PREFERRED_EA_FONTS = ("Noto Sans CJK SC", "WenQuanYi Zen Hei", "Source Han Sans SC", "Microsoft YaHei", "SimHei", "DengXian", "SimSun", "PingFang SC")
-PREFERRED_LATIN_FONTS = ("Calibri", "Liberation Sans", "DejaVu Sans", "Arial", "Helvetica")
+# 图号与正文引用识别（支持英文 Fig./Figs./Figure/Table 与中文 图/表，兼容“如图1/见表2”）
+FIG_DECL_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])(Figs?\.?|Figures?|Tables?)\s*(\d+)|(图|表)\s*(\d+))(?![\d.])",
+    re.I,
+)
+FIG_REF_RANGE_RE = re.compile(
+    r"(Figs?\.?|Figures?|图|Tables?|表)\s*(\d+)\s*[-–—~至到]\s*(\d+)",
+    re.I,
+)
+
+# 字体自动探测优先序（先匹配已安装，消除 Linux LibreOffice 中文方块乱码）
+PREFERRED_EA_FONTS = (
+    "Noto Sans CJK SC",
+    "WenQuanYi Zen Hei",
+    "Source Han Sans SC",
+    "Microsoft YaHei",
+    "SimHei",
+    "DengXian",
+    "SimSun",
+    "PingFang SC",
+)
+PREFERRED_LATIN_FONTS = (
+    "Calibri",
+    "Liberation Sans",
+    "DejaVu Sans",
+    "Arial",
+    "Helvetica",
+)
+
+# 常见字体族名到系统字体文件名的映射提示
 FONT_TOKEN_HINTS = {
-    "calibri": ["calibri"], "arial": ["arial", "liberation sans", "liberationsans"],
+    "calibri": ["calibri"],
+    "arial": ["arial", "liberation sans", "liberationsans"],
     "times new roman": ["times", "liberation serif", "liberationserif"],
-    "helvetica": ["helvetica", "arial", "nimbus sans"], "georgia": ["georgia"], "consolas": ["consolas", "consola"],
-    "microsoft yahei": ["msyh", "microsoft yahei", "yahei"], "microsoft jhenghei": ["msjh", "microsoft jhenghei"],
-    "simhei": ["simhei", "heiti"], "simsun": ["simsun", "nsimsun", "songti"], "dengxian": ["deng", "dengxian"],
+    "helvetica": ["helvetica", "arial", "nimbus sans"],
+    "georgia": ["georgia"],
+    "consolas": ["consolas", "consola"],
+    "microsoft yahei": ["msyh", "microsoft yahei", "yahei"],
+    "microsoft jhenghei": ["msjh", "microsoft jhenghei"],
+    "simhei": ["simhei", "heiti"],
+    "simsun": ["simsun", "nsimsun", "songti"],
+    "dengxian": ["deng", "dengxian"],
     "noto sans cjk sc": ["notosanscjksc", "notosanscjk", "noto sans cjk", "sourcehansans"],
     "noto sans cjk": ["notosanscjk", "noto sans cjk"],
     "source han sans sc": ["sourcehansanssc", "sourcehansans", "source han sans", "notosanscjk"],
     "source han sans": ["sourcehansans", "source han sans", "notosanscjk"],
     "wenquanyi zen hei": ["wenquanyi", "wqyzenhei", "wqy-zenhei", "wqy-microhei"],
-    "dejavu sans": ["dejavusans", "dejavu sans"], "liberation sans": ["liberationsans", "liberation sans"],
+    "dejavu sans": ["dejavusans", "dejavu sans"],
+    "liberation sans": ["liberationsans", "liberation sans"],
 }
 
 _ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
@@ -108,48 +153,111 @@ def write_json(path: Path | str, data: Any) -> Path:
 
 
 def discover_installed_fonts() -> Tuple[str, List[str]]:
-    """探测本机已安装字体（优先 fc-list，回退系统字体目录）。"""
+    """探测本机已安装字体（优先 fc-list，回退系统字体目录，不泄露用户目录）。"""
     fc_bin = shutil.which("fc-list")
     if fc_bin:
         try:
-            proc = subprocess.run([fc_bin, ":", "family"], capture_output=True, text=True, timeout=10, check=False)
+            proc = subprocess.run(
+                [fc_bin, ":", "family"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
             if proc.returncode == 0 and proc.stdout.strip():
-                return "fc-list", sorted({p.strip().lower() for ln in proc.stdout.splitlines() for p in ln.split(",") if p.strip()})
+                fams = sorted(
+                    {
+                        part.strip().lower()
+                        for line in proc.stdout.splitlines()
+                        for part in line.split(",")
+                        if part.strip()
+                    }
+                )
+                return "fc-list", fams
         except (OSError, subprocess.SubprocessError):
             pass
-    font_dirs = [Path(w) / "Fonts"] if (sys.platform.startswith("win") and (w := (os.environ.get("WINDIR") or os.environ.get("SystemRoot")))) else [Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
+
+    font_dirs: List[Path] = []
+    if sys.platform.startswith("win"):
+        windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+        if windir:
+            font_dirs.append(Path(windir) / "Fonts")
+    else:
+        font_dirs.extend([Path("/usr/share/fonts"), Path("/usr/local/share/fonts")])
+
     tokens: set[str] = set()
     for d in font_dirs:
         if d.is_dir():
             try:
-                tokens.update(p.stem.lower() for p in d.rglob("*") if p.suffix.lower() in {".ttf", ".otf", ".ttc", ".otc"})
+                for p in d.rglob("*"):
+                    if p.suffix.lower() in {".ttf", ".otf", ".ttc", ".otc"}:
+                        tokens.add(p.stem.lower())
             except OSError:
                 continue
-    return ("system_fonts_dir", sorted(tokens)) if tokens else ("unavailable", [])
+    if tokens:
+        return "system_fonts_dir", sorted(tokens)
+    return "unavailable", []
 
 
 def check_font_availability(family: str, method: str, installed_tokens: Sequence[str]) -> Dict[str, Any]:
-    """评估指定字体可用性与回退风险。"""
+    """评估指定字体在本机/容器环境中的可用性与回退风险。"""
     fam = (family or "").strip()
     if not fam:
-        return {"family": "", "available": False, "match_method": method, "fallback_risk": "unknown", "note": "模板未声明该字体槽位"}
+        return {
+            "family": "",
+            "available": False,
+            "match_method": method,
+            "fallback_risk": "unknown",
+            "note": "模板未声明该字体槽位",
+        }
     if method == "unavailable":
-        return {"family": fam, "available": None, "match_method": "unavailable", "fallback_risk": "medium", "note": "无法探测系统字体目录，导出时需复核"}
-    low, compact = fam.lower(), re.sub(r"[\s_-]+", "", fam.lower())
+        return {
+            "family": fam,
+            "available": None,
+            "match_method": "unavailable",
+            "fallback_risk": "medium",
+            "note": "环境无 fc-list 且无法枚举系统字体目录，导出时需复核替换情况",
+        }
+    low = fam.lower()
+    compact = re.sub(r"[\s_-]+", "", low)
     hints = FONT_TOKEN_HINTS.get(low, [low, compact])
+    # 精确匹配优先；避免 "sans" 等泛词误判
     matched = None
     for tok in installed_tokens:
-        tlow, tc = tok.lower(), re.sub(r"[\s_-]+", "", tok.lower())
-        if tlow == low or tc == compact or any(len(hc := re.sub(r"[\s_-]+", "", h.lower())) >= 4 and (tlow == h.lower() or tc.startswith(hc) or hc in tlow) for h in hints):
+        tlow = tok.lower()
+        tcompact = re.sub(r"[\s_-]+", "", tlow)
+        if tlow == low or tcompact == compact:
             matched = tok
             break
+        for h in hints:
+            hc = re.sub(r"[\s_-]+", "", h.lower())
+            if len(hc) >= 4 and (tlow == h.lower() or tcompact.startswith(hc) or hc in tlow):
+                matched = tok
+                break
+        if matched:
+            break
+
     is_cjk = any(k in low for k in ("yahei", "jhenghei", "simhei", "simsun", "deng", "cjk", "han", "song", "hei", "kaiti", "fangsong", "pingfang", "wenquanyi"))
     if matched:
         risk = "low" if (low in matched.lower() or compact in re.sub(r"[\s_-]+", "", matched.lower())) else "medium"
-        return {"family": fam, "available": True, "match_method": method, "matched_token": matched, "fallback_risk": risk, "is_cjk": is_cjk,
-                "suggested_fallback": fam if risk == "low" else ("Noto Sans CJK SC" if is_cjk else "Liberation Sans")}
-    return {"family": fam, "available": False, "match_method": method, "matched_token": None, "fallback_risk": "high", "is_cjk": is_cjk,
-            "suggested_fallback": "Noto Sans CJK SC" if is_cjk else "Liberation Sans / DejaVu Sans"}
+        return {
+            "family": fam,
+            "available": True,
+            "match_method": method,
+            "matched_token": matched,
+            "fallback_risk": risk,
+            "is_cjk": is_cjk,
+            "suggested_fallback": fam if risk == "low" else ("Noto Sans CJK SC" if is_cjk else "Liberation Sans"),
+        }
+    return {
+        "family": fam,
+        "available": False,
+        "match_method": method,
+        "matched_token": None,
+        "fallback_risk": "high",
+        "is_cjk": is_cjk,
+        "suggested_fallback": "Noto Sans CJK SC" if is_cjk else "Liberation Sans / DejaVu Sans",
+    }
 
 
 def _pick_first_installed(candidates: Sequence[str], method: str, installed_tokens: Sequence[str], default: str) -> Tuple[str, bool]:
@@ -163,20 +271,6 @@ def _pick_first_installed(candidates: Sequence[str], method: str, installed_toke
     return default, False
 
 
-def _select_font_slot(
-    raw: str, slot: str, candidates: Sequence[str], fallback: str, has_inst: bool,
-    method: str, installed_tokens: Sequence[str], substitute_missing: bool,
-    substitutions: List[Dict[str, str]],
-) -> str:
-    if not raw:
-        substitutions.append({"slot": slot, "from": "(empty)", "to": fallback, "reason": "template_empty"})
-        return fallback
-    if substitute_missing and has_inst and check_font_availability(raw, method, installed_tokens).get("available") is False:
-        substitutions.append({"slot": slot, "from": raw, "to": fallback, "reason": "missing_on_host"})
-        return fallback
-    return raw
-
-
 def select_font_pair(
     theme_fonts: Dict[str, Dict[str, str]],
     method: Optional[str] = None,
@@ -186,14 +280,43 @@ def select_font_pair(
     """确定 major/minor 的拉丁与东亚双字体，消除空 ea 或缺失字体导致的方块乱码。"""
     if method is None or installed_tokens is None:
         method, installed_tokens = discover_installed_fonts()
+
     inst_latin, has_inst_latin = _pick_first_installed(PREFERRED_LATIN_FONTS, method, installed_tokens, "Calibri")
     inst_ea, has_inst_ea = _pick_first_installed(PREFERRED_EA_FONTS, method, installed_tokens, "Noto Sans CJK SC")
+
     out: Dict[str, str] = {}
     substitutions: List[Dict[str, str]] = []
     for grp in ("major", "minor"):
-        tf_g = theme_fonts.get(grp, {})
-        out[f"{grp}_latin"] = _select_font_slot((tf_g.get("latin") or "").strip(), f"{grp}.latin", PREFERRED_LATIN_FONTS, inst_latin, has_inst_latin, method, installed_tokens, substitute_missing, substitutions)
-        out[f"{grp}_ea"] = _select_font_slot((tf_g.get("ea") or "").strip(), f"{grp}.ea", PREFERRED_EA_FONTS, inst_ea, has_inst_ea, method, installed_tokens, substitute_missing, substitutions)
+        raw_latin = (theme_fonts.get(grp, {}).get("latin") or "").strip()
+        raw_ea = (theme_fonts.get(grp, {}).get("ea") or "").strip()
+
+        # Latin 槽位
+        if not raw_latin:
+            chosen_latin = inst_latin
+            substitutions.append({"slot": f"{grp}.latin", "from": "(empty)", "to": chosen_latin, "reason": "template_empty"})
+        else:
+            fa = check_font_availability(raw_latin, method, installed_tokens)
+            if substitute_missing and fa.get("available") is False and has_inst_latin:
+                chosen_latin = inst_latin
+                substitutions.append({"slot": f"{grp}.latin", "from": raw_latin, "to": chosen_latin, "reason": "missing_on_host"})
+            else:
+                chosen_latin = raw_latin
+
+        # East Asian 槽位：绝不回退成纯拉丁字体（如 Calibri）
+        if not raw_ea:
+            chosen_ea = inst_ea
+            substitutions.append({"slot": f"{grp}.ea", "from": "(empty)", "to": chosen_ea, "reason": "template_empty"})
+        else:
+            fa_ea = check_font_availability(raw_ea, method, installed_tokens)
+            if substitute_missing and fa_ea.get("available") is False and has_inst_ea:
+                chosen_ea = inst_ea
+                substitutions.append({"slot": f"{grp}.ea", "from": raw_ea, "to": chosen_ea, "reason": "missing_on_host"})
+            else:
+                chosen_ea = raw_ea
+
+        out[f"{grp}_latin"] = chosen_latin
+        out[f"{grp}_ea"] = chosen_ea
+
     return {
         "fonts": out,
         "substitutions": substitutions,
@@ -209,63 +332,76 @@ def contains_cjk(text: str) -> bool:
 
 
 def extract_text_from_pdf(pdf_path: Path | str) -> Tuple[List[Dict[str, Any]], str, Optional[str]]:
-    """按 pypdf -> pymupdf -> pdftotext 顺序提取 PDF 逐页文本。"""
-    p, errs = Path(pdf_path), []
+    """按 pypdf -> pymupdf -> pdftotext 顺序提取 PDF 逐页文本，不编造缺失内容。"""
+    p = Path(pdf_path)
     if importlib.util.find_spec("pypdf") is not None:
         try:
             from pypdf import PdfReader  # type: ignore
-            return [{"page": i, "text": (pg.extract_text() or "").strip()} for i, pg in enumerate(PdfReader(str(p)).pages, 1)], "pypdf", None
+
+            reader = PdfReader(str(p))
+            pages = [{"page": i, "text": (pg.extract_text() or "").strip()} for i, pg in enumerate(reader.pages, start=1)]
+            return pages, "pypdf", None
         except Exception as exc:
-            errs.append(f"pypdf: {exc}")
+            err_pypdf = f"pypdf 读取失败: {exc}"
+    else:
+        err_pypdf = ""
+
     if importlib.util.find_spec("fitz") is not None:
         try:
             import fitz  # type: ignore
+
             doc = fitz.open(str(p))
             try:
-                return [{"page": i, "text": pg.get_text("text").strip()} for i, pg in enumerate(doc, 1)], "pymupdf", None
+                pages = [{"page": i, "text": pg.get_text("text").strip()} for i, pg in enumerate(doc, start=1)]
             finally:
                 doc.close()
+            return pages, "pymupdf", None
         except Exception as exc:
-            errs.append(f"pymupdf: {exc}")
-    if (bin_p := shutil.which("pdftotext")):
+            err_pypdf = f"{err_pypdf}; pymupdf 读取失败: {exc}".strip("; ")
+
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
         try:
-            proc = subprocess.run([bin_p, "-layout", str(p), "-"], capture_output=True, text=True, timeout=60, check=False)
+            proc = subprocess.run([pdftotext_bin, "-layout", str(p), "-"], capture_output=True, text=True, timeout=60, check=False)
             if proc.returncode == 0:
-                return [{"page": i, "text": ch.strip()} for i, ch in enumerate(proc.stdout.split("\x0c"), 1) if ch.strip()], "pdftotext", None
+                chunks = proc.stdout.split("\x0c")
+                pages = [{"page": i, "text": ch.strip()} for i, ch in enumerate(chunks, start=1) if ch.strip()]
+                return pages, "pdftotext", None
         except (OSError, subprocess.SubprocessError) as exc:
-            errs.append(f"pdftotext: {exc}")
-    msg = "环境缺少 pypdf/pymupdf/pdftotext 或 PDF 无法解析" + (f"（{'; '.join(errs)}）" if errs else "")
+            err_pypdf = f"{err_pypdf}; pdftotext 失败: {exc}".strip("; ")
+
+    msg = "环境缺少 pypdf/pymupdf/pdftotext 或 PDF 无法解析，未能自动提取 PDF 正文"
+    if err_pypdf:
+        msg = f"{msg}（{err_pypdf}）"
     return [], "unavailable", msg
 
 
 def probe_environment() -> Dict[str, Any]:
     """探测 Python 扩展库、渲染工具及字体发现能力。"""
-    mods = {k: importlib.util.find_spec(m) is not None for k, m in (("python_pptx", "pptx"), ("pil", "PIL"), ("pypdf", "pypdf"), ("pymupdf", "fitz"))}
-    bins = {k: shutil.which(k.replace("_", "-")) is not None for k in ("libreoffice", "soffice", "pdftoppm", "pdftotext", "pdffonts", "fc_list")}
-    fm, ft = discover_installed_fonts()
-    return {"python_version": sys.version.split()[0], "modules": mods, "binaries": bins, "font_discovery_method": fm,
-            "font_count": len(ft), "recommended_engine": "python-pptx" if mods["python_pptx"] else "openxml",
-            "can_render_pdf_png": (bins["libreoffice"] or bins["soffice"]) and bins["pdftoppm"]}
-
-
-def extract_contract_keys(contract: Any) -> List[str]:
-    """从常见 output_contract 形态提取必交键列表（避免把元描述字段误判为必交键）。"""
-    if isinstance(contract, list):
-        return [k for k in contract if isinstance(k, str) and k]
-    if not isinstance(contract, dict):
-        return []
-    for lk in ("required_keys", "required_fields", "keys", "required"):
-        val = contract.get(lk)
-        if isinstance(val, list) and all(isinstance(x, str) for x in val):
-            return [x for x in val if x]
-    if isinstance(contract.get("properties"), dict):
-        return [k for k in contract["properties"] if isinstance(k, str) and k]
-    if isinstance(contract.get("result_json"), dict):
-        return extract_contract_keys(contract["result_json"])
-    meta_only = {"required_files", "files", "description", "format", "notes", "version", "deliverables", "schema"}
-    if contract and set(contract) <= meta_only:
-        return []
-    return [k for k in contract if isinstance(k, str) and k]
+    mods = {
+        "python_pptx": importlib.util.find_spec("pptx") is not None,
+        "pil": importlib.util.find_spec("PIL") is not None,
+        "pypdf": importlib.util.find_spec("pypdf") is not None,
+        "pymupdf": importlib.util.find_spec("fitz") is not None,
+    }
+    bins = {
+        "libreoffice": shutil.which("libreoffice") is not None,
+        "soffice": shutil.which("soffice") is not None,
+        "pdftoppm": shutil.which("pdftoppm") is not None,
+        "pdftotext": shutil.which("pdftotext") is not None,
+        "pdffonts": shutil.which("pdffonts") is not None,
+        "fc_list": shutil.which("fc-list") is not None,
+    }
+    font_method, font_tokens = discover_installed_fonts()
+    return {
+        "python_version": sys.version.split()[0],
+        "modules": mods,
+        "binaries": bins,
+        "font_discovery_method": font_method,
+        "font_count": len(font_tokens),
+        "recommended_engine": "python-pptx" if mods["python_pptx"] else "openxml",
+        "can_render_pdf_png": (bins["libreoffice"] or bins["soffice"]) and bins["pdftoppm"],
+    }
 
 
 def init_result_skeleton(
@@ -275,7 +411,7 @@ def init_result_skeleton(
     status: str = "partial",
     overwrite: bool = False,
 ) -> Dict[str, Any]:
-    """尽早落盘诚实 partial result.json，完整保留原始 case_id 与 output_contract 必交键。"""
+    """尽早落盘诚实 partial result.json，完整保留原始 case_id 与 output_contract 键。"""
     out_p = Path(out_path)
     if out_p.exists() and not overwrite:
         try:
@@ -284,10 +420,14 @@ def init_result_skeleton(
                 return existing
         except Exception:
             pass
+
     payload: Dict[str, Any] = {
-        "case_id": None, "status": status, "skill": skill_name,
+        "case_id": None,
+        "status": status,
+        "skill": skill_name,
         "uncertainty": ["任务尚处于初始化/部分完成阶段，待全册套模、渲染核验与终检完成后更新。"],
-        "sources": [], "change_records": [],
+        "sources": [],
+        "change_records": [],
     }
     if case_json_path and Path(case_json_path).is_file():
         case_data = read_json(case_json_path)
@@ -295,12 +435,17 @@ def init_result_skeleton(
             if "case_id" in case_data:
                 payload["case_id"] = case_data["case_id"]
             contract = case_data.get("output_contract")
-            keys = extract_contract_keys(contract)
-            for k in keys:
-                if k not in payload:
-                    v = contract.get(k) if isinstance(contract, dict) else None
-                    payload[k] = [] if isinstance(v, list) else ({} if isinstance(v, dict) else None)
-            payload["output_contract_keys"] = keys
+            if isinstance(contract, dict):
+                for k, v in contract.items():
+                    if k not in payload:
+                        payload[k] = None if not isinstance(v, (list, dict)) else ([] if isinstance(v, list) else {})
+            elif isinstance(contract, list):
+                for k in contract:
+                    if isinstance(k, str) and k not in payload:
+                        payload[k] = None
+            payload["output_contract_keys"] = (
+                list(contract.keys()) if isinstance(contract, dict) else (list(contract) if isinstance(contract, list) else [])
+            )
             payload["sources"].append(str(Path(case_json_path).name))
     write_json(out_p, payload)
     return payload
@@ -311,19 +456,29 @@ def update_result_json(
     updates: Dict[str, Any],
     case_json_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
-    """增量更新 result.json，始终保留原有 case_id 与 output_contract 必交键。"""
+    """增量更新 result.json，始终保留原有 case_id 与 output_contract 键。"""
     out_p = Path(out_path)
-    data = read_json(out_p) if out_p.is_file() else init_result_skeleton(case_json_path, out_p, overwrite=True)
-    if not isinstance(data, dict):
-        data = {}
+    if out_p.is_file():
+        data = read_json(out_p)
+        if not isinstance(data, dict):
+            data = {}
+    else:
+        data = init_result_skeleton(case_json_path, out_p, overwrite=True)
+
+    # 确保 contract 键不丢失
     if case_json_path and Path(case_json_path).is_file():
         case_data = read_json(case_json_path)
         if isinstance(case_data, dict):
             if case_data.get("case_id") is not None:
                 data["case_id"] = case_data["case_id"]
-            for k in extract_contract_keys(case_data.get("output_contract")):
-                data.setdefault(k, None)
-    data.update(updates)
+            contract = case_data.get("output_contract")
+            keys = contract.keys() if isinstance(contract, dict) else (contract if isinstance(contract, list) else [])
+            for k in keys:
+                if isinstance(k, str) and k not in data:
+                    data[k] = None
+
+    for k, v in updates.items():
+        data[k] = v
     write_json(out_p, data)
     return data
 
@@ -356,37 +511,65 @@ def read_xml_part(zf: zipfile.ZipFile, part_path: str) -> Optional[ET.Element]:
 
 def parse_rels(zf: zipfile.ZipFile, part_path: str) -> List[Dict[str, Any]]:
     """解析某 part 的 .rels 文件。"""
-    root = read_xml_part(zf, rels_path_for(part_path))
+    rp = rels_path_for(part_path)
+    root = read_xml_part(zf, rp)
     if root is None:
         return []
     out: List[Dict[str, Any]] = []
     for elem in root.findall(f"{{{NS['rel']}}}Relationship"):
-        target, external = elem.attrib.get("Target", ""), elem.attrib.get("TargetMode", "").lower() == "external"
-        out.append({"id": elem.attrib.get("Id", ""), "type": elem.attrib.get("Type", ""), "target": target,
-                    "resolved": target if external else resolve_pptx_path(part_path, target), "external": external})
+        mode = elem.attrib.get("TargetMode", "")
+        target = elem.attrib.get("Target", "")
+        external = mode.lower() == "external"
+        resolved = target if external else resolve_pptx_path(part_path, target)
+        out.append(
+            {
+                "id": elem.attrib.get("Id", ""),
+                "type": elem.attrib.get("Type", ""),
+                "target": target,
+                "resolved": resolved,
+                "external": external,
+            }
+        )
     return out
 
 
 def list_slides_in_order(zf: zipfile.ZipFile) -> List[Dict[str, Any]]:
     """按 presentation.xml p:sldIdLst 顺序返回所有幻灯片条目。"""
     pres = read_xml_part(zf, "ppt/presentation.xml")
-    sld_lst = pres.find(f"{{{NS['p']}}}sldIdLst") if pres is not None else None
-    if sld_lst is None:
+    if pres is None:
         return []
     rels = {r["id"]: r for r in parse_rels(zf, "ppt/presentation.xml")}
-    znames = set(zf.namelist())
-    return [
-        {"index": idx, "id": sld.attrib.get("id", ""), "rid": (rid := sld.attrib.get(f"{{{NS['r']}}}id", "")),
-         "part": (pt := rels.get(rid, {}).get("resolved", "")), "exists": pt in znames}
-        for idx, sld in enumerate(sld_lst.findall(f"{{{NS['p']}}}sldId"), start=1)
-    ]
+    sld_lst = pres.find(f"{{{NS['p']}}}sldIdLst")
+    if sld_lst is None:
+        return []
+    slides: List[Dict[str, Any]] = []
+    for idx, sld in enumerate(sld_lst.findall(f"{{{NS['p']}}}sldId"), start=1):
+        rid = sld.attrib.get(f"{{{NS['r']}}}id", "")
+        rel_info = rels.get(rid, {})
+        slides.append(
+            {
+                "index": idx,
+                "id": sld.attrib.get("id", ""),
+                "rid": rid,
+                "part": rel_info.get("resolved", ""),
+                "exists": rel_info.get("resolved", "") in zf.namelist(),
+            }
+        )
+    return slides
 
 
 def template_parts_hashes(pptx_path: Path | str) -> Dict[str, str]:
-    """计算 pptx 内 slideMasters/slideLayouts/theme 的原始字节 SHA-256。"""
+    """计算 pptx 内部所有 slideMasters/slideLayouts/theme 的原始字节 SHA-256。"""
+    hashes: Dict[str, str] = {}
     with zipfile.ZipFile(pptx_path, "r") as zf:
-        return {nm: sha256_bytes(zf.read(nm)) for nm in sorted(zf.namelist())
-                if nm.startswith(("ppt/slideMasters/", "ppt/slideLayouts/", "ppt/theme/")) and nm.endswith(".xml") and "/_rels/" not in nm}
+        for name in sorted(zf.namelist()):
+            if (
+                (name.startswith("ppt/slideMasters/") or name.startswith("ppt/slideLayouts/") or name.startswith("ppt/theme/"))
+                and name.endswith(".xml")
+                and "/_rels/" not in name
+            ):
+                hashes[name] = sha256_bytes(zf.read(name))
+    return hashes
 
 
 # -------------------- 颜色解析与 WCAG 对比度 --------------------
@@ -450,10 +633,11 @@ def _hsl_to_rgb(h: float, s: float, l: float) -> Tuple[float, float, float]:
 
 
 def apply_color_transforms(hex_rgb: str, color_elem: ET.Element) -> str:
-    """应用 DrawingML 亮度/色调修饰子元素（tint/shade 按 sRGB，lumMod/lumOff 按 HSL）。"""
+    """应用 DrawingML 常见亮度/色调修饰子元素（tint/shade 按 sRGB，lumMod/lumOff 按 HSL）。"""
     r, g, b = (float(c) for c in _hex_to_rgb(hex_rgb))
     for child in color_elem:
-        tag, raw_val = child.tag.split("}")[-1], child.attrib.get("val")
+        tag = child.tag.split("}")[-1]
+        raw_val = child.attrib.get("val")
         if raw_val is None:
             continue
         try:
@@ -461,12 +645,18 @@ def apply_color_transforms(hex_rgb: str, color_elem: ET.Element) -> str:
         except ValueError:
             continue
         if tag == "tint":
-            r, g, b = r + (255.0 - r) * (1.0 - v), g + (255.0 - g) * (1.0 - v), b + (255.0 - b) * (1.0 - v)
+            r = r + (255.0 - r) * (1.0 - v)
+            g = g + (255.0 - g) * (1.0 - v)
+            b = b + (255.0 - b) * (1.0 - v)
         elif tag == "shade":
-            r, g, b = r * v, g * v, b * v
+            r *= v
+            g *= v
+            b *= v
         elif tag in ("lumMod", "lumOff"):
             h, s, l = _rgb_to_hsl(max(0.0, min(255.0, r)), max(0.0, min(255.0, g)), max(0.0, min(255.0, b)))
-            r, g, b = _hsl_to_rgb(h, s, max(0.0, min(1.0, l * v if tag == "lumMod" else l + v)))
+            l = l * v if tag == "lumMod" else l + v
+            l = max(0.0, min(1.0, l))
+            r, g, b = _hsl_to_rgb(h, s, l)
     return _rgb_to_hex(r, g, b)
 
 
@@ -497,10 +687,18 @@ def wcag_pass(ratio: float, font_pt: float = 14.0, bold: bool = False) -> Tuple[
 
 
 DEFAULT_CLR_MAP = {
-    "bg1": "lt1", "tx1": "dk1", "bg2": "lt2", "tx2": "dk2",
-    "accent1": "accent1", "accent2": "accent2", "accent3": "accent3",
-    "accent4": "accent4", "accent5": "accent5", "accent6": "accent6",
-    "hlink": "hlink", "folHlink": "folHlink",
+    "bg1": "lt1",
+    "tx1": "dk1",
+    "bg2": "lt2",
+    "tx2": "dk2",
+    "accent1": "accent1",
+    "accent2": "accent2",
+    "accent3": "accent3",
+    "accent4": "accent4",
+    "accent5": "accent5",
+    "accent6": "accent6",
+    "hlink": "hlink",
+    "folHlink": "folHlink",
 }
 
 
@@ -617,8 +815,12 @@ def parse_theme_info(zf: zipfile.ZipFile, theme_part: str) -> Dict[str, Any]:
                     sn = node.find(f"{{{a}}}{script}")
                     fonts[key][script] = sn.attrib.get("typeface", "") if sn is not None else ""
     return {
-        "part": theme_part, "name": root.attrib.get("name", ""), "color_scheme_name": clr_scheme_name,
-        "font_scheme_name": font_scheme_name, "colors": colors, "fonts": fonts,
+        "part": theme_part,
+        "name": root.attrib.get("name", ""),
+        "color_scheme_name": clr_scheme_name,
+        "font_scheme_name": font_scheme_name,
+        "colors": colors,
+        "fonts": fonts,
     }
 
 
@@ -643,39 +845,59 @@ def extract_bg_hex(root: Optional[ET.Element], theme_colors: Dict[str, str], clr
     return None
 
 
-def parse_master_tx_styles(master_root: Optional[ET.Element], theme_colors: Dict[str, str], clr_map: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
-    """提取 slideMaster txStyles 默认字号与颜色。"""
+def parse_master_tx_styles(
+    master_root: Optional[ET.Element],
+    theme_colors: Dict[str, str],
+    clr_map: Dict[str, str],
+) -> Dict[str, Dict[str, Any]]:
+    """提取 slideMaster txStyles（title/body/other）默认字号与颜色。"""
     result: Dict[str, Dict[str, Any]] = {}
+    if master_root is None:
+        return result
     a, p = NS["a"], NS["p"]
-    tx = master_root.find(f"{{{p}}}txStyles") if master_root is not None else None
+    tx = master_root.find(f"{{{p}}}txStyles")
     if tx is None:
         return result
     for key, tag in (("title", "titleStyle"), ("body", "bodyStyle"), ("other", "otherStyle")):
-        def_rpr = tx.find(f"{{{p}}}{tag}/{{{a}}}lvl1pPr/{{{a}}}defRPr")
-        sz = color = None
+        node = tx.find(f"{{{p}}}{tag}")
+        if node is None:
+            continue
+        lvl1 = node.find(f"{{{a}}}lvl1pPr")
+        def_rpr = lvl1.find(f"{{{a}}}defRPr") if lvl1 is not None else None
+        sz = None
+        color = None
         if def_rpr is not None:
             if "sz" in def_rpr.attrib:
                 try:
                     sz = float(def_rpr.attrib["sz"]) / 100.0
                 except ValueError:
                     pass
-            if (solid := def_rpr.find(f"{{{a}}}solidFill")) is not None:
+            solid = def_rpr.find(f"{{{a}}}solidFill")
+            if solid is not None:
                 color = resolve_color_elem(_extract_color_node(solid), theme_colors, clr_map)
         result[key] = {"font_pt": sz, "color": color}
     return result
 
 
 def get_xfrm_bbox(elem: ET.Element) -> Optional[Dict[str, int]]:
-    """读取形状 xfrm 的 bbox（EMU）。"""
+    """读取形状 <p:spPr>/<a:xfrm> 的 bbox（EMU）。"""
     a, p = NS["a"], NS["p"]
     xfrm = elem.find(f"./{{{p}}}spPr/{{{a}}}xfrm")
     if xfrm is None:
         xfrm = elem.find(f"./{{{p}}}xfrm")
-    off, ext = (xfrm.find(f"{{{a}}}off"), xfrm.find(f"{{{a}}}ext")) if xfrm is not None else (None, None)
+    if xfrm is None:
+        return None
+    off = xfrm.find(f"{{{a}}}off")
+    ext = xfrm.find(f"{{{a}}}ext")
     if off is None or ext is None:
         return None
     try:
-        return {"x": int(off.attrib["x"]), "y": int(off.attrib["y"]), "cx": int(ext.attrib["cx"]), "cy": int(ext.attrib["cy"])}
+        return {
+            "x": int(off.attrib["x"]),
+            "y": int(off.attrib["y"]),
+            "cx": int(ext.attrib["cx"]),
+            "cy": int(ext.attrib["cy"]),
+        }
     except (KeyError, ValueError):
         return None
 
@@ -691,7 +913,11 @@ def extract_shape_text(sp_elem: ET.Element) -> str:
         parts: List[str] = []
         for child in para:
             tag = child.tag.split("}")[-1]
-            if tag in ("r", "fld"):
+            if tag == "r":
+                t = child.find(f"{{{a}}}t")
+                if t is not None and t.text:
+                    parts.append(t.text)
+            elif tag == "fld":
                 t = child.find(f"{{{a}}}t")
                 if t is not None and t.text:
                     parts.append(t.text)
@@ -716,32 +942,46 @@ def extract_placeholder_meta(sp_elem: ET.Element) -> Dict[str, Any]:
     return {
         "id": c_nv_pr.attrib.get("id", "") if c_nv_pr is not None else "",
         "name": c_nv_pr.attrib.get("name", "") if c_nv_pr is not None else "",
-        "is_ph": is_ph, "ph_type": ph_type, "ph_idx": ph_idx,
-        "bbox": get_xfrm_bbox(sp_elem), "text": extract_shape_text(sp_elem),
+        "is_ph": is_ph,
+        "ph_type": ph_type,
+        "ph_idx": ph_idx,
+        "bbox": get_xfrm_bbox(sp_elem),
+        "text": extract_shape_text(sp_elem),
     }
 
 
 def extract_shape_def_style(sp_elem: ET.Element, theme_colors: Dict[str, str], clr_map: Dict[str, str]) -> Dict[str, Any]:
     """提取占位符默认字号、颜色与字体。"""
     a, p = NS["a"], NS["p"]
-    sz = color = None
-    latin = ea = ""
-    for xpath in (f"./{{{p}}}txBody/{{{a}}}lstStyle/{{{a}}}lvl1pPr/{{{a}}}defRPr",
-                  f"./{{{p}}}txBody/{{{a}}}p/{{{a}}}r/{{{a}}}rPr",
-                  f"./{{{p}}}txBody/{{{a}}}p/{{{a}}}pPr/{{{a}}}defRPr"):
-        if (node := sp_elem.find(xpath)) is None:
+    sz = None
+    color = None
+    latin = ""
+    ea = ""
+    for xpath in (
+        f"./{{{p}}}txBody/{{{a}}}lstStyle/{{{a}}}lvl1pPr/{{{a}}}defRPr",
+        f"./{{{p}}}txBody/{{{a}}}p/{{{a}}}r/{{{a}}}rPr",
+        f"./{{{p}}}txBody/{{{a}}}p/{{{a}}}pPr/{{{a}}}defRPr",
+    ):
+        node = sp_elem.find(xpath)
+        if node is None:
             continue
         if sz is None and "sz" in node.attrib:
             try:
                 sz = float(node.attrib["sz"]) / 100.0
             except ValueError:
                 pass
-        if color is None and (solid := node.find(f"{{{a}}}solidFill")) is not None:
-            color = resolve_color_elem(_extract_color_node(solid), theme_colors, clr_map)
-        if not latin and (ln := node.find(f"{{{a}}}latin")) is not None:
-            latin = ln.attrib.get("typeface", "")
-        if not ea and (en := node.find(f"{{{a}}}ea")) is not None:
-            ea = en.attrib.get("typeface", "")
+        if color is None:
+            solid = node.find(f"{{{a}}}solidFill")
+            if solid is not None:
+                color = resolve_color_elem(_extract_color_node(solid), theme_colors, clr_map)
+        if not latin:
+            ln = node.find(f"{{{a}}}latin")
+            if ln is not None:
+                latin = ln.attrib.get("typeface", "")
+        if not ea:
+            en = node.find(f"{{{a}}}ea")
+            if en is not None:
+                ea = en.attrib.get("typeface", "")
     return {"font_pt": sz, "color": color, "latin": latin, "ea": ea}
 
 
@@ -749,8 +989,13 @@ def extract_shape_def_style(sp_elem: ET.Element, theme_colors: Dict[str, str], c
 
 def _is_cjk_char(ch: str) -> bool:
     cp = ord(ch)
-    return (0x2E80 <= cp <= 0x9FFF or 0xF900 <= cp <= 0xFAFF or 0x3000 <= cp <= 0x303F
-            or 0xFF00 <= cp <= 0xFFEF or 0xAC00 <= cp <= 0xD7AF)
+    return (
+        0x2E80 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x3000 <= cp <= 0x303F
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0xAC00 <= cp <= 0xD7AF
+    )
 
 
 def estimate_text_width_pt(text: str, font_pt: float, bold: bool = False, fallback_risk: bool = False) -> float:
@@ -833,36 +1078,70 @@ def estimate_text_box_height_pt(
 
 
 def fit_font_size_to_box(
-    paragraphs: Sequence[str], box_w_emu: int, box_h_emu: int, start_pt: float, min_pt: float,
-    line_spacing: float = 1.25, space_after_pt: float = 4.0, bold: bool = False,
-    fallback_risk: bool = False, pad_lr_emu: int = 91440, pad_tb_emu: int = 45720,
+    paragraphs: Sequence[str],
+    box_w_emu: int,
+    box_h_emu: int,
+    start_pt: float,
+    min_pt: float,
+    line_spacing: float = 1.25,
+    space_after_pt: float = 4.0,
+    bold: bool = False,
+    fallback_risk: bool = False,
+    pad_lr_emu: int = 91440,
+    pad_tb_emu: int = 45720,
 ) -> Dict[str, Any]:
     """在字号阶梯内自动微调字号，绝不压到 min_pt 以下硬塞溢出。"""
-    eff_w_pt, eff_h_pt = max(18.0, (box_w_emu - 2 * pad_lr_emu) / EMU_PER_PT), max(10.0, (box_h_emu - 2 * pad_tb_emu) / EMU_PER_PT)
+    eff_w_pt = max(18.0, (box_w_emu - 2 * pad_lr_emu) / EMU_PER_PT)
+    eff_h_pt = max(10.0, (box_h_emu - 2 * pad_tb_emu) / EMU_PER_PT)
+
     cand = float(start_pt)
     while cand >= min_pt - 1e-6:
-        req_h, lines = estimate_text_box_height_pt(paragraphs, eff_w_pt, cand, line_spacing, space_after_pt, bold, fallback_risk)
+        req_h, lines = estimate_text_box_height_pt(
+            paragraphs, eff_w_pt, cand, line_spacing=line_spacing,
+            space_after_pt=space_after_pt, bold=bold, fallback_risk=fallback_risk,
+        )
         if req_h <= eff_h_pt:
-            return {"font_pt": round(cand, 1), "overflows": False, "required_h_pt": round(req_h, 1),
-                    "box_h_pt": round(eff_h_pt, 1), "lines": lines, "action_recommendation": "none"}
+            return {
+                "font_pt": round(cand, 1),
+                "overflows": False,
+                "required_h_pt": round(req_h, 1),
+                "box_h_pt": round(eff_h_pt, 1),
+                "lines": lines,
+                "action_recommendation": "none",
+            }
         cand -= 1.0 if cand - min_pt >= 1.0 else 0.5
         if cand < min_pt and abs(cand - min_pt) > 0.49:
             break
-    req_h, lines = estimate_text_box_height_pt(paragraphs, eff_w_pt, min_pt, line_spacing, space_after_pt, bold, fallback_risk)
+
+    req_h, lines = estimate_text_box_height_pt(
+        paragraphs, eff_w_pt, min_pt, line_spacing=line_spacing,
+        space_after_pt=space_after_pt, bold=bold, fallback_risk=fallback_risk,
+    )
     ratio = req_h / eff_h_pt if eff_h_pt > 0 else 2.0
     rec = "split_slide" if ratio > 1.35 else ("two_column_or_condense" if ratio > 1.15 else "condense_text")
-    return {"font_pt": round(float(min_pt), 1), "overflows": True, "required_h_pt": round(req_h, 1),
-            "box_h_pt": round(eff_h_pt, 1), "lines": lines, "overflow_ratio": round(ratio, 2), "action_recommendation": rec}
+    return {
+        "font_pt": round(float(min_pt), 1),
+        "overflows": True,
+        "required_h_pt": round(req_h, 1),
+        "box_h_pt": round(eff_h_pt, 1),
+        "lines": lines,
+        "overflow_ratio": round(ratio, 2),
+        "action_recommendation": rec,
+    }
 
 
 # -------------------- 图像尺寸与等比缩放 --------------------
 
 def _parse_png_size(data: bytes) -> Optional[Tuple[int, int]]:
-    return struct.unpack(">II", data[16:24]) if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR" else None
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        return struct.unpack(">II", data[16:24])
+    return None
 
 
 def _parse_gif_size(data: bytes) -> Optional[Tuple[int, int]]:
-    return struct.unpack("<HH", data[6:10]) if len(data) >= 10 and data[:6] in (b"GIF87a", b"GIF89a") else None
+    if len(data) >= 10 and data[:6] in (b"GIF87a", b"GIF89a"):
+        return struct.unpack("<HH", data[6:10])
+    return None
 
 
 def _parse_bmp_size(data: bytes) -> Optional[Tuple[int, int]]:
@@ -903,38 +1182,54 @@ def _parse_jpeg_size(data: bytes) -> Optional[Tuple[int, int]]:
 
 def _parse_svg_size(data: bytes) -> Optional[Tuple[float, float]]:
     try:
-        root = ET.fromstring(data.decode("utf-8", errors="ignore"))
+        text = data.decode("utf-8", errors="ignore")
+        root = ET.fromstring(text)
     except ET.ParseError:
         return None
     vb = root.attrib.get("viewBox") or root.attrib.get("viewbox")
-    if vb and len(parts := [p for p in re.split(r"[\s,]+", vb.strip()) if p]) == 4:
-        try:
-            w, h = float(parts[2]), float(parts[3])
-            if w > 0 and h > 0:
-                return w, h
-        except ValueError:
-            pass
-    _num = lambda s: float(m.group(1)) if (s and (m := re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)", s))) else None
+    if vb:
+        parts = [p for p in re.split(r"[\s,]+", vb.strip()) if p]
+        if len(parts) == 4:
+            try:
+                w, h = float(parts[2]), float(parts[3])
+                if w > 0 and h > 0:
+                    return w, h
+            except ValueError:
+                pass
+    def _num(s: Optional[str]) -> Optional[float]:
+        if not s:
+            return None
+        m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)", s)
+        return float(m.group(1)) if m else None
     w, h = _num(root.attrib.get("width")), _num(root.attrib.get("height"))
-    return (w, h) if (w and h and w > 0 and h > 0) else None
+    if w and h and w > 0 and h > 0:
+        return w, h
+    return None
 
 
 def get_image_size(path_or_bytes: Path | str | bytes, ext_hint: str = "") -> Optional[Tuple[float, float]]:
-    """读取图像像素/逻辑尺寸（纯标准库头解析 + PIL 回退）。"""
+    """读取图像像素/逻辑尺寸（优先 PIL，回退纯标准库头解析）。"""
     if isinstance(path_or_bytes, (bytes, bytearray)):
-        data, ext = bytes(path_or_bytes), ext_hint.lower().lstrip(".")
+        data = bytes(path_or_bytes)
+        ext = ext_hint.lower().lstrip(".")
     else:
         p = Path(path_or_bytes)
-        data, ext = p.read_bytes(), (ext_hint or p.suffix).lower().lstrip(".")
+        data = p.read_bytes()
+        ext = (ext_hint or p.suffix).lower().lstrip(".")
+
     if ext == "svg":
         return _parse_svg_size(data)
-    for fn in (_parse_png_size, _parse_jpeg_size, _parse_gif_size, _parse_bmp_size):
-        if (res := fn(data)) and res[0] > 0 and res[1] > 0:
+
+    for parser in (_parse_png_size, _parse_jpeg_size, _parse_gif_size, _parse_bmp_size):
+        res = parser(data)
+        if res and res[0] > 0 and res[1] > 0:
             return float(res[0]), float(res[1])
+
     if importlib.util.find_spec("PIL") is not None:
         try:
             from io import BytesIO
             from PIL import Image  # type: ignore
+
             with Image.open(BytesIO(data)) as im:
                 return float(im.width), float(im.height)
         except Exception:
@@ -942,26 +1237,54 @@ def get_image_size(path_or_bytes: Path | str | bytes, ext_hint: str = "") -> Opt
     return None
 
 
-def compute_contain_fit(src_w: float, src_h: float, box_x: int, box_y: int, box_w: int, box_h: int) -> Dict[str, Any]:
+def compute_contain_fit(
+    src_w: float, src_h: float, box_x: int, box_y: int, box_w: int, box_h: int
+) -> Dict[str, Any]:
     """按 contain 模式等比缩放并居中嵌入目标容器（畸变率 < 1%）。"""
     if src_w <= 0 or src_h <= 0 or box_w <= 0 or box_h <= 0:
         raise ValueError("图像或容器尺寸必须大于 0")
     scale = min(box_w / src_w, box_h / src_h)
-    dst_w, dst_h = max(1, int(round(src_w * scale))), max(1, int(round(src_h * scale)))
-    sr, dr = src_w / src_h, dst_w / dst_h
-    return {"x": box_x + (box_w - dst_w) // 2, "y": box_y + (box_h - dst_h) // 2, "cx": dst_w, "cy": dst_h,
-            "scale_emu_per_px": round(scale, 2), "src_ratio": round(sr, 4), "dst_ratio": round(dr, 4),
-            "distortion_pct": round(abs(dr / sr - 1.0) * 100.0, 4), "mode": "contain"}
+    dst_w = max(1, int(round(src_w * scale)))
+    dst_h = max(1, int(round(src_h * scale)))
+    x = box_x + (box_w - dst_w) // 2
+    y = box_y + (box_h - dst_h) // 2
+    src_ratio = src_w / src_h
+    dst_ratio = dst_w / dst_h
+    distortion = abs(dst_ratio / src_ratio - 1.0) * 100.0
+    return {
+        "x": x,
+        "y": y,
+        "cx": dst_w,
+        "cy": dst_h,
+        "scale_emu_per_px": round(scale, 2),
+        "src_ratio": round(src_ratio, 4),
+        "dst_ratio": round(dst_ratio, 4),
+        "distortion_pct": round(distortion, 4),
+        "mode": "contain",
+    }
 
 
-def compute_distortion_pct(src_w: float, src_h: float, dst_cx: int, dst_cy: int, src_rect: Optional[Dict[str, int]] = None) -> float:
+def compute_distortion_pct(
+    src_w: float,
+    src_h: float,
+    dst_cx: int,
+    dst_cy: int,
+    src_rect: Optional[Dict[str, int]] = None,
+) -> float:
     """计算目标 EMU 框相对原始图像（含 srcRect 裁切）的宽高比畸变百分比。"""
     if src_w <= 0 or src_h <= 0 or dst_cx <= 0 or dst_cy <= 0:
         return 0.0
-    sr = src_rect or {}
-    g = lambda k: max(0.0, float(sr.get(k, 0)) / 100000.0)
-    eff_w, eff_h = src_w * max(0.01, 1.0 - g("l") - g("r")), src_h * max(0.01, 1.0 - g("t") - g("b"))
-    return round(abs((dst_cx / dst_cy) / (eff_w / eff_h) - 1.0) * 100.0, 3)
+    l = t = r = b = 0.0
+    if src_rect:
+        l = max(0.0, float(src_rect.get("l", 0)) / 100000.0)
+        t = max(0.0, float(src_rect.get("t", 0)) / 100000.0)
+        r = max(0.0, float(src_rect.get("r", 0)) / 100000.0)
+        b = max(0.0, float(src_rect.get("b", 0)) / 100000.0)
+    eff_w = src_w * max(0.01, 1.0 - l - r)
+    eff_h = src_h * max(0.01, 1.0 - t - b)
+    src_ratio = eff_w / eff_h
+    dst_ratio = dst_cx / dst_cy
+    return round(abs(dst_ratio / src_ratio - 1.0) * 100.0, 3)
 
 
 # -------------------- 图表编号与交叉引用提取 --------------------
